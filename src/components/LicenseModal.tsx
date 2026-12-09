@@ -22,7 +22,6 @@ import {
   MessageSquarePlus,
 } from 'lucide-react';
 import {
-  APP_DEFINITIONS,
   ActivationResult,
   CALCULATION_DEFINITIONS,
   CURRENT_APP_SUBJECT,
@@ -31,15 +30,20 @@ import {
   LicenseSubject,
   SCOPES_INFO,
   SUBJECTS_INFO,
+  StandardCalculationKey,
   clearAllLicenses,
   clearLicense,
   getAnyActiveSessionForSubject,
+  getAppById,
   getLicenseStatus,
   isMasterLicenseActive,
   subjectToAppId,
   subscribeLicenseChanges,
 } from '../logic/license';
-import { activateLicenseWithCloud } from '../logic/firebaseLicense';
+import {
+  activateLicenseWithCloud,
+  subscribeActiveLicenseCloud,
+} from '../logic/firebaseLicense';
 
 interface LicenseModalProps {
   isOpen: boolean;
@@ -72,15 +76,30 @@ export const LicenseModal: React.FC<LicenseModalProps> = ({
 
   const subjectInfo = SUBJECTS_INFO[subject];
 
-  // Синхронизация статусов лицензий
+  // Синхронизация статусов лицензий (локальная + живая подписка Firestore onSnapshot)
   useEffect(() => {
     setLicenseStatus(getLicenseStatus(subject));
     setIsMaster(isMasterLicenseActive(subject));
-    const unsubscribe = subscribeLicenseChanges(() => {
+    const unsubscribeLocal = subscribeLicenseChanges(() => {
       setLicenseStatus(getLicenseStatus(subject));
       setIsMaster(isMasterLicenseActive(subject));
     });
-    return unsubscribe;
+    const unsubscribeCloud = subscribeActiveLicenseCloud(
+      subject,
+      () => {
+        setLicenseStatus(getLicenseStatus(subject));
+        setIsMaster(isMasterLicenseActive(subject));
+      },
+      (reason) => {
+        setErrorMessage(reason);
+        setLicenseStatus(getLicenseStatus(subject));
+        setIsMaster(isMasterLicenseActive(subject));
+      }
+    );
+    return () => {
+      unsubscribeLocal();
+      unsubscribeCloud();
+    };
   }, [subject]);
 
   // Сброс состояния только при открытии модалки
@@ -126,7 +145,7 @@ export const LicenseModal: React.FC<LicenseModalProps> = ({
   const isCurrentActive = isSingleKey ? licenseStatus.cipher || licenseStatus.basement : licenseStatus[activeScope];
   const appId = subjectToAppId(subject);
   const activeSession = getAnyActiveSessionForSubject(subject);
-  const appCalcKeys = APP_DEFINITIONS[appId].calculationKeys;
+  const appCalcKeys = getAppById(appId).calculationKeys;
 
   const handleActivate = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -354,6 +373,7 @@ export const LicenseModal: React.FC<LicenseModalProps> = ({
               <div className="flex flex-wrap gap-1.5">
                 {appCalcKeys.map((ck) => {
                   const enabled = isMaster || Boolean(activeSession.enabledCalculations?.[ck]);
+                  const calcDef = CALCULATION_DEFINITIONS[ck as StandardCalculationKey];
                   return (
                     <span
                       key={ck}
@@ -363,7 +383,7 @@ export const LicenseModal: React.FC<LicenseModalProps> = ({
                           : 'bg-slate-900 text-slate-500 border-slate-800'
                       }`}
                     >
-                      {CALCULATION_DEFINITIONS[ck].shortLabel}: {enabled ? 'Открыт' : 'Закрыт'}
+                      {calcDef ? calcDef.shortLabel : ck}: {enabled ? 'Открыт' : 'Закрыт'}
                     </span>
                   );
                 })}
@@ -386,7 +406,7 @@ export const LicenseModal: React.FC<LicenseModalProps> = ({
                     'Примечание: экспорт расчётной книги Excel (.xlsm) дополнительно защищён паролем',
                   ]
                 : currentScopeInfo.features
-              ).map((feat, idx) => (
+              ).map((feat: string, idx: number) => (
                 <li key={idx} className="flex items-center gap-2">
                   <span className="text-blue-400 font-bold shrink-0">•</span>
                   <span>{feat}</span>

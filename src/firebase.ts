@@ -31,12 +31,18 @@ export interface FirebaseAppletConfig {
 }
 
 export const ADMIN_EMAIL = 'vladsinkevich3@gmail.com';
-export const ADMIN_EMAILS = ['vladsinkevich3@gmail.com', 'vladautodesk2024@gmail.com'] as const;
+export const ADMIN_EMAILS = [
+  'vladsinkevich3@gmail.com',
+  'vladautodesk2024@gmail.com',
+  'vladantigravity05122026@gmail.com',
+] as const;
 
 let appInstance: FirebaseApp | null = null;
 let dbInstance: Firestore | null = null;
 let authInstance: Auth | null = null;
 let activeProjectId = '';
+let activeDatabaseId = '';
+let activeApiKey = '';
 let connectionTested = false;
 
 export let isFirebaseConfigured = false;
@@ -46,6 +52,28 @@ export let firebaseApp: FirebaseApp | null = null;
 export let db: Firestore | null = null;
 export let auth: Auth | null = null;
 
+let activeConfig: FirebaseAppletConfig | null = null;
+let lastConnectionStatus: FirebaseConnectionStatus = 'unconfigured';
+let lastConnectionError = '';
+
+export type FirebaseConnectionStatus =
+  | 'unconfigured'
+  | 'checking'
+  | 'connected'
+  | 'offline'
+  | 'permission-denied'
+  | 'error';
+
+export interface FirebaseConnectionDiagnostic {
+  configured: boolean;
+  status: FirebaseConnectionStatus;
+  projectId: string;
+  databaseId: string;
+  hostname: string;
+  authSettingsUrl: string;
+  message: string;
+}
+
 export function getFirebaseDb(): Firestore | null {
   return dbInstance;
 }
@@ -54,23 +82,55 @@ export function getFirebaseAuth(): Auth | null {
   return authInstance;
 }
 
+export function getCurrentFirebaseConfig(): FirebaseAppletConfig | null {
+  return activeConfig;
+}
+
 export function initLicenseFirebase(config: FirebaseAppletConfig): void {
   if (!config?.projectId || config.projectId === 'remixed-project-id' || !config.apiKey) {
     return;
   }
 
+  const nextDbId = config.firestoreDatabaseId || '';
+  const configChanged =
+    activeProjectId !== config.projectId ||
+    activeApiKey !== config.apiKey ||
+    activeDatabaseId !== nextDbId;
+
+  activeConfig = { ...config };
   activeProjectId = config.projectId;
+  activeDatabaseId = nextDbId;
+  activeApiKey = config.apiKey;
   FIREBASE_PROJECT_ID = activeProjectId;
   FIREBASE_AUTH_SETTINGS_URL = `https://console.firebase.google.com/project/${activeProjectId}/authentication/settings`;
   isFirebaseConfigured = true;
 
   if (typeof window !== 'undefined') {
-    if (!appInstance) {
-      appInstance = getApps().length > 0 ? getApps()[0] : initializeApp(config);
+    if (!appInstance || configChanged) {
+      const appName = `license-core-${config.projectId}-${nextDbId || 'default'}`;
+      const existingNamed = getApps().find((item) => item.name === appName);
+      if (existingNamed) {
+        appInstance = existingNamed;
+      } else if (getApps().length === 0) {
+        appInstance = initializeApp(config);
+      } else {
+        const defaultApp = getApps().find((item) => item.name === '[DEFAULT]');
+        const defaultOpts = defaultApp?.options;
+        if (
+          defaultApp &&
+          defaultOpts?.projectId === config.projectId &&
+          defaultOpts?.apiKey === config.apiKey
+        ) {
+          appInstance = defaultApp;
+        } else {
+          appInstance = initializeApp(config, appName);
+        }
+      }
       dbInstance = config.firestoreDatabaseId
         ? getFirestore(appInstance, config.firestoreDatabaseId)
         : getFirestore(appInstance);
       authInstance = getAuth(appInstance);
+      connectionTested = false;
     }
 
     firebaseApp = appInstance;
@@ -87,20 +147,45 @@ export function tryAutoInitFirebase(): boolean {
   if (isFirebaseConfigured) return true;
   if (typeof window === 'undefined') return false;
 
-  const envProject = (import.meta as any).env?.VITE_FIREBASE_PROJECT_ID;
-  const envApiKey = (import.meta as any).env?.VITE_FIREBASE_API_KEY;
-  if (envProject && envApiKey && envProject !== 'remixed-project-id') {
-    initLicenseFirebase({
-      projectId: envProject,
-      apiKey: envApiKey,
-      appId: (import.meta as any).env?.VITE_FIREBASE_APP_ID || `${envProject}-app`,
-      authDomain: (import.meta as any).env?.VITE_FIREBASE_AUTH_DOMAIN || `${envProject}.firebaseapp.com`,
-      firestoreDatabaseId: (import.meta as any).env?.VITE_FIREBASE_DATABASE_ID,
-      storageBucket: (import.meta as any).env?.VITE_FIREBASE_STORAGE_BUCKET,
-    });
-    return true;
+  // 1. Проверка firebase-applet-config.json в корне проекта (Vite static glob)
+  try {
+    const configModules = import.meta.glob<{ default?: FirebaseAppletConfig } & FirebaseAppletConfig>(
+      ['../firebase-applet-config.json', '/firebase-applet-config.json'],
+      { eager: true }
+    );
+    const mod = Object.values(configModules)[0];
+    const fileConfig = (mod && 'default' in mod && mod.default ? mod.default : mod) as
+      | FirebaseAppletConfig
+      | undefined;
+    if (fileConfig?.projectId && fileConfig?.apiKey && fileConfig.projectId !== 'remixed-project-id') {
+      initLicenseFirebase(fileConfig);
+      return true;
+    }
+  } catch {
+    // ignore in non-Vite runtimes (e.g. Node tests)
   }
 
+  // 2. Переменные окружения Vite (VITE_FIREBASE_*)
+  try {
+    const env = import.meta.env as Record<string, string | undefined> | undefined;
+    const envProject = env?.VITE_FIREBASE_PROJECT_ID;
+    const envApiKey = env?.VITE_FIREBASE_API_KEY;
+    if (envProject && envApiKey && envProject !== 'remixed-project-id') {
+      initLicenseFirebase({
+        projectId: envProject,
+        apiKey: envApiKey,
+        appId: env?.VITE_FIREBASE_APP_ID || `${envProject}-app`,
+        authDomain: env?.VITE_FIREBASE_AUTH_DOMAIN || `${envProject}.firebaseapp.com`,
+        firestoreDatabaseId: env?.VITE_FIREBASE_DATABASE_ID,
+        storageBucket: env?.VITE_FIREBASE_STORAGE_BUCKET,
+      });
+      return true;
+    }
+  } catch {
+    // ignore
+  }
+
+  // 3. Конфигурация из localStorage (сохранённая через модальное окно)
   try {
     const raw = window.localStorage.getItem('unified_license_firebase_config_v1');
     if (raw) {
@@ -120,6 +205,7 @@ export function tryAutoInitFirebase(): boolean {
 export function saveCustomFirebaseConfig(config: FirebaseAppletConfig): void {
   if (typeof window === 'undefined') return;
   window.localStorage.setItem('unified_license_firebase_config_v1', JSON.stringify(config));
+  connectionTested = false;
   initLicenseFirebase(config);
 }
 
@@ -127,8 +213,19 @@ export function clearCustomFirebaseConfig(): void {
   if (typeof window === 'undefined') return;
   window.localStorage.removeItem('unified_license_firebase_config_v1');
   isFirebaseConfigured = false;
+  activeConfig = null;
   activeProjectId = '';
+  activeDatabaseId = '';
+  activeApiKey = '';
+  appInstance = null;
+  dbInstance = null;
+  authInstance = null;
+  firebaseApp = null;
+  db = null;
+  auth = null;
   FIREBASE_PROJECT_ID = '';
+  lastConnectionStatus = 'unconfigured';
+  lastConnectionError = '';
 }
 
 export type GoogleAuthErrorKind =
@@ -243,9 +340,12 @@ export function isSignedInAdmin(user: User | null | undefined): boolean {
 }
 
 export async function signInAdminWithGoogle(): Promise<User> {
+  if (!getFirebaseAuth()) {
+    tryAutoInitFirebase();
+  }
   const currentAuth = getFirebaseAuth();
   if (!currentAuth) {
-    throw new Error('Firebase Auth не инициализирован.');
+    throw new Error('Firebase Auth не инициализирован. Откройте настройки Firebase и подключите проект.');
   }
   const provider = new GoogleAuthProvider();
   provider.setCustomParameters({ prompt: 'select_account' });
@@ -297,15 +397,80 @@ export function isPermissionOrOfflineError(error: unknown): {
   };
 }
 
+export async function verifyFirestoreConnection(): Promise<FirebaseConnectionDiagnostic> {
+  const hostname = typeof window !== 'undefined' ? window.location.hostname : '';
+  const databaseId = activeConfig?.firestoreDatabaseId || '(default)';
+
+  if (!isFirebaseConfigured || !dbInstance) {
+    lastConnectionStatus = 'unconfigured';
+    lastConnectionError = 'Firebase не настроен — работает локальный режим (localStorage).';
+    return {
+      configured: false,
+      status: 'unconfigured',
+      projectId: '',
+      databaseId,
+      hostname,
+      authSettingsUrl: FIREBASE_AUTH_SETTINGS_URL,
+      message: lastConnectionError,
+    };
+  }
+
+  lastConnectionStatus = 'checking';
+  try {
+    await getDocFromServer(doc(dbInstance, 'test', 'connection'));
+    lastConnectionStatus = 'connected';
+    lastConnectionError = 'Синхронизация с Firestore активна и работает без ошибок прав доступа.';
+  } catch (error) {
+    const { isPermissionDenied, isOffline } = isPermissionOrOfflineError(error);
+    if (isPermissionDenied) {
+      lastConnectionStatus = 'permission-denied';
+      lastConnectionError =
+        'Ошибка прав доступа к Firestore (permission-denied). Проверьте публикацию firestore.rules.';
+    } else if (isOffline) {
+      lastConnectionStatus = 'offline';
+      lastConnectionError =
+        'Firestore недоступен (client is offline). Приложение работает по локальному кешу.';
+    } else {
+      lastConnectionStatus = 'error';
+      lastConnectionError =
+        error instanceof Error ? error.message : 'Не удалось проверить подключение к Firestore.';
+    }
+  }
+
+  return {
+    configured: true,
+    status: lastConnectionStatus,
+    projectId: activeProjectId,
+    databaseId,
+    hostname,
+    authSettingsUrl: FIREBASE_AUTH_SETTINGS_URL,
+    message: lastConnectionError,
+  };
+}
+
+export function getLastConnectionDiagnostic(): FirebaseConnectionDiagnostic {
+  const hostname = typeof window !== 'undefined' ? window.location.hostname : '';
+  return {
+    configured: isFirebaseConfigured,
+    status: isFirebaseConfigured ? lastConnectionStatus : 'unconfigured',
+    projectId: activeProjectId,
+    databaseId: activeConfig?.firestoreDatabaseId || '(default)',
+    hostname,
+    authSettingsUrl: FIREBASE_AUTH_SETTINGS_URL,
+    message:
+      lastConnectionError ||
+      (isFirebaseConfigured
+        ? 'Ожидание проверки Firestore...'
+        : 'Firebase не настроен — используется локальное хранилище.'),
+  };
+}
+
 export async function testConnection(): Promise<void> {
   const currentDb = getFirebaseDb();
   if (!currentDb || connectionTested || typeof window === 'undefined') return;
   connectionTested = true;
-  try {
-    await getDocFromServer(doc(currentDb, 'test', 'connection'));
-  } catch (error) {
-    if (error instanceof Error && error.message.includes('the client is offline')) {
-      console.error('Please check your Firebase configuration (Firestore client is offline).');
-    }
+  const diag = await verifyFirestoreConnection();
+  if (diag.status === 'offline') {
+    console.error('Please check your Firebase configuration (Firestore client is offline).');
   }
 }

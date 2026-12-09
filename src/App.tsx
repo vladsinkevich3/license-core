@@ -20,9 +20,11 @@ import { EditLicenseModal } from './components/EditLicenseModal';
 import { FirebaseConfigModal } from './components/FirebaseConfigModal';
 
 import {
+  ADMIN_EMAILS,
   auth,
   db,
-  isFirebaseConfigured as initialFirebaseConfigured,
+  getFirebaseAuth,
+  isFirebaseConfigured as checkFirebaseConfigured,
   FIREBASE_PROJECT_ID,
   isSignedInAdmin,
   signInAdminWithGoogle,
@@ -56,6 +58,7 @@ import {
   setLicensesArchivedCloud,
   setMasterKeysForAppCloud,
   subscribeAdminCloudLicenses,
+  subscribeConnectedAppsCloud,
   toggleMasterKeyForAppCloud,
   updateLicenseCalculationsCloud,
   updateLicensePermissionsAndContactsCloud,
@@ -91,6 +94,13 @@ export default function App() {
   const [isCreateModalOpen, setIsCreateModalOpen] = useState(false);
   const [editingLicense, setEditingLicense] = useState<ManagedLicenseRecord | null>(null);
   const [isFirebaseModalOpen, setIsFirebaseModalOpen] = useState(false);
+  const [cloudErrorBanner, setCloudErrorBanner] = useState<string | null>(null);
+  const [pendingConfirm, setPendingConfirm] = useState<{
+    title: string;
+    message: string;
+    confirmLabel: string;
+    onConfirm: () => Promise<void>;
+  } | null>(null);
 
   // Всплывающее уведомление (Toast)
   const [toast, setToast] = useState<{ message: string; type: 'success' | 'error' | 'info' } | null>(
@@ -110,8 +120,12 @@ export default function App() {
 
   // Слушатель состояния авторизации Google Auth
   useEffect(() => {
-    if (!auth) return;
-    const unsub = onAuthStateChanged(auth, (user) => {
+    const activeAuth = getFirebaseAuth();
+    if (!activeAuth) {
+      setCurrentUser(null);
+      return;
+    }
+    const unsub = onAuthStateChanged(activeAuth, (user) => {
       setCurrentUser(user);
       if (user && isSignedInAdmin(user)) {
         showToast(`Выполнен вход администратора: ${user.email}`, 'success');
@@ -120,22 +134,34 @@ export default function App() {
     return unsub;
   }, [isFirebaseReady]);
 
-  // Слушатель реестра подключённых приложений
+  // Слушатель реестра подключённых приложений (локальный + Firestore /app_settings/github_apps)
   useEffect(() => {
-    return subscribeConnectedApps((apps) => {
+    const unsubLocal = subscribeConnectedApps((apps) => {
       setRegisteredApps(apps);
     });
-  }, []);
+    const unsubCloud = subscribeConnectedAppsCloud((err) => {
+      console.warn('Ошибка синхронизации списка GitHub-приложений:', err);
+    });
+    return () => {
+      unsubLocal();
+      unsubCloud();
+    };
+  }, [isFirebaseReady]);
 
   // Синхронизация лицензий (Cloud или Local)
   useEffect(() => {
+    setCloudErrorBanner(null);
     if (isCloudAdmin && db) {
       const unsub = subscribeAdminCloudLicenses(
         (cloudRecords) => {
+          setCloudErrorBanner(null);
           setLicenses(cloudRecords);
         },
         (err) => {
           console.warn('Ошибка загрузки лицензий из Firestore:', err);
+          setCloudErrorBanner(
+            'Не удалось загрузить облачный реестр из Firestore (проверьте правила доступа firestore.rules или сеть). Показаны локальные данные.'
+          );
           setLicenses(getAllLocalManagedLicenses());
         }
       );
@@ -157,6 +183,9 @@ export default function App() {
       },
       (err) => {
         console.warn('Ошибка загрузки заявок:', err);
+        setCloudErrorBanner(
+          'Ошибка синхронизации заявок с Firestore. Используется локальный кеш.'
+        );
         setRequests(getLocalChangeRequests());
       }
     );
@@ -238,21 +267,20 @@ export default function App() {
   };
 
   const handleDeleteLicense = async (license: ManagedLicenseRecord) => {
-    if (
-      !confirm(
-        `Вы уверены, что хотите безвозвратно удалить лицензию ${license.keyCode} (${license.ownerName})?`
-      )
-    ) {
-      return;
-    }
-
-    if (isCloudAdmin && db) {
-      await deleteLicensesCloud([license.keyHash]);
-      showToast(`Лицензия ${license.keyCode} удалена из Firebase.`, 'success');
-    } else {
-      deleteLocalLicense(license.keyHash);
-      showToast(`Лицензия ${license.keyCode} удалена локально.`, 'info');
-    }
+    setPendingConfirm({
+      title: 'Удаление лицензии',
+      message: `Вы уверены, что хотите безвозвратно удалить лицензию ${license.keyCode} (${license.ownerName})?`,
+      confirmLabel: 'Удалить лицензию',
+      onConfirm: async () => {
+        if (isCloudAdmin && db) {
+          await deleteLicensesCloud([license.keyHash]);
+          showToast(`Лицензия ${license.keyCode} удалена из Firebase.`, 'success');
+        } else {
+          deleteLocalLicense(license.keyHash);
+          showToast(`Лицензия ${license.keyCode} удалена локально.`, 'info');
+        }
+      },
+    });
   };
 
   const handleUpdateCalculations = async (
@@ -321,18 +349,38 @@ export default function App() {
   };
 
   const handleDeleteChangeRequest = async (requestId: string) => {
-    if (confirm('Удалить эту заявку из реестра?')) {
-      await deleteChangeRequest(requestId);
-      showToast('Заявка удалена.', 'info');
-    }
+    setPendingConfirm({
+      title: 'Удаление заявки',
+      message: 'Удалить эту заявку пользователя из реестра?',
+      confirmLabel: 'Удалить заявку',
+      onConfirm: async () => {
+        await deleteChangeRequest(requestId);
+        showToast('Заявка удалена.', 'info');
+      },
+    });
   };
 
   // Вход / Выход через Google
   const handleGoogleSignIn = async () => {
+    if (!getFirebaseAuth()) {
+      const initialized = tryAutoInitFirebase();
+      setIsFirebaseReady(initialized || checkFirebaseConfigured);
+      if (!getFirebaseAuth()) {
+        setIsFirebaseModalOpen(true);
+        showToast(
+          'Firebase ещё не настроен — укажите конфигурацию проекта в открывшемся окне.',
+          'info'
+        );
+        return;
+      }
+    }
     try {
       await signInAdminWithGoogle();
     } catch (err) {
       const details = getGoogleAuthErrorDetails(err);
+      if (details.kind === 'unauthorized-domain') {
+        setIsFirebaseModalOpen(true);
+      }
       showToast(details.message, 'error');
     }
   };
@@ -376,6 +424,34 @@ export default function App() {
 
       {/* Основной контент */}
       <main className="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 lg:px-8 py-6">
+        {cloudErrorBanner && (
+          <div
+            role="alert"
+            className="mb-4 flex items-center justify-between gap-3 px-4 py-3 rounded-xl bg-rose-950/60 border border-rose-700/60 text-xs text-rose-200"
+          >
+            <div className="flex items-center gap-2">
+              <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0" />
+              <span>{cloudErrorBanner}</span>
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => setIsFirebaseModalOpen(true)}
+                className="px-2.5 py-1 rounded-lg bg-rose-800/60 hover:bg-rose-700 text-white font-semibold cursor-pointer"
+              >
+                Диагностика Firebase
+              </button>
+              <button
+                type="button"
+                onClick={() => setCloudErrorBanner(null)}
+                aria-label="Скрыть предупреждение"
+                className="p-1 rounded text-rose-300 hover:text-white cursor-pointer"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          </div>
+        )}
         {activeTab === 'licenses' && (
           <LicensesView
             licenses={licenses}
@@ -429,9 +505,14 @@ export default function App() {
                 </h3>
               </div>
               <p className="text-xs text-slate-300 leading-relaxed max-w-3xl">
-                Реестр лицензий защищён правилом <code className="text-sky-300 font-mono">isAdmin()</code> (вход через Google с разрешённых адресов{' '}
-                <span className="font-mono text-emerald-300">vladsinkevich3@gmail.com</span> и{' '}
-                <span className="font-mono text-emerald-300">vladautodesk2024@gmail.com</span>). Личные контакты пользователей (телефон, Telegram) хранятся исключительно в изолированной коллекции{' '}
+                Реестр лицензий защищён правилом <code className="text-sky-300 font-mono">isAdmin()</code> (вход через Google с разрешённых адресов:{' '}
+                {ADMIN_EMAILS.map((email, idx) => (
+                  <React.Fragment key={email}>
+                    {idx > 0 ? ', ' : ''}
+                    <span className="font-mono text-emerald-300">{email}</span>
+                  </React.Fragment>
+                ))}
+                ). Личные контакты пользователей (телефон, Telegram) хранятся исключительно в изолированной коллекции{' '}
                 <code className="text-sky-300 font-mono">/admin_licenses</code> и недоступны обычным клиентам калькуляторов.
               </p>
             </div>
@@ -470,10 +551,52 @@ export default function App() {
         isOpen={isFirebaseModalOpen}
         onClose={() => setIsFirebaseModalOpen(false)}
         onConfigSaved={() => {
-          setIsFirebaseReady(true);
-          showToast('Конфигурация Firebase обновлена.', 'success');
+          const ready = checkFirebaseConfigured;
+          setIsFirebaseReady(ready);
+          if (!ready) {
+            setCurrentUser(null);
+            showToast('Переключено в локальный режим.', 'info');
+          } else {
+            showToast('Конфигурация Firebase обновлена.', 'success');
+          }
         }}
       />
+
+      {pendingConfirm && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/80 backdrop-blur-sm"
+          role="dialog"
+          aria-modal="true"
+        >
+          <div className="bg-slate-900 border border-slate-700 rounded-2xl max-w-sm w-full p-5 space-y-4 shadow-2xl text-xs">
+            <div className="flex items-center gap-2 text-rose-300 font-bold text-sm">
+              <AlertTriangle className="w-4 h-4 shrink-0" />
+              <span>{pendingConfirm.title}</span>
+            </div>
+            <p className="text-slate-300 leading-relaxed">{pendingConfirm.message}</p>
+            <div className="flex justify-end gap-2 pt-2 border-t border-slate-800">
+              <button
+                type="button"
+                onClick={() => setPendingConfirm(null)}
+                className="px-3.5 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 cursor-pointer"
+              >
+                Отмена
+              </button>
+              <button
+                type="button"
+                onClick={async () => {
+                  const action = pendingConfirm.onConfirm;
+                  setPendingConfirm(null);
+                  await action();
+                }}
+                className="px-4 py-1.5 rounded-xl bg-rose-600 hover:bg-rose-500 text-white font-bold cursor-pointer"
+              >
+                {pendingConfirm.confirmLabel}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Всплывающий тост (Toast) */}
       {toast && (

@@ -1,0 +1,108 @@
+{
+  "entities": {
+    "LicenseState": {
+      "title": "LicenseState",
+      "description": "Operational license state synced across client engineering calculators without PII.",
+      "type": "object",
+      "properties": {
+        "keyHash": { "type": "string", "minLength": 16, "maxLength": 128 },
+        "scope": { "type": "string", "enum": ["cipher", "basement", "all"] },
+        "subject": { "type": "string", "enum": ["teplofiz", "ecology", "tgu", "all"] },
+        "pairId": { "type": "string", "maxLength": 64 },
+        "active": { "type": "boolean" },
+        "activated": { "type": "boolean" },
+        "locked": { "type": "boolean" },
+        "rawCipherPreview": { "type": "string", "maxLength": 200 },
+        "isMaster": { "type": "boolean" },
+        "masterApps": { "type": "array" },
+        "enabledCalculations": { "type": "object" },
+        "adminRevision": { "type": "integer" },
+        "createdBy": { "type": "string", "maxLength": 128 }
+      },
+      "required": ["keyHash", "scope", "pairId", "active", "activated", "locked", "adminRevision"]
+    },
+    "AdminLicenseMeta": {
+      "title": "AdminLicenseMeta",
+      "description": "Confidential license owner profile, key code, and contacts accessible only to admins.",
+      "type": "object",
+      "properties": {
+        "keyHash": { "type": "string", "minLength": 16, "maxLength": 128 },
+        "keyCode": { "type": "string", "maxLength": 128 },
+        "ownerName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "telegram": { "type": "string", "maxLength": 80 },
+        "phone": { "type": "string", "maxLength": 40 },
+        "scope": { "type": "string", "enum": ["cipher", "basement", "all"] },
+        "subject": { "type": "string", "enum": ["teplofiz", "ecology", "tgu", "all"] },
+        "pairId": { "type": "string", "maxLength": 64 },
+        "active": { "type": "boolean" },
+        "notes": { "type": "string", "maxLength": 300 },
+        "isBuiltIn": { "type": "boolean" },
+        "archived": { "type": "boolean" },
+        "isMaster": { "type": "boolean" },
+        "masterApps": { "type": "array" },
+        "enabledCalculations": { "type": "object" },
+        "createdBy": { "type": "string", "maxLength": 128 }
+      },
+      "required": ["keyHash", "keyCode", "ownerName", "scope", "pairId", "active"]
+    },
+    "ChangeRequest": {
+      "title": "ChangeRequest",
+      "description": "User-submitted parameter or permission change request tagged with source appId.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "appId": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "requesterName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "telegram": { "type": "string", "maxLength": 80 },
+        "phone": { "type": "string", "maxLength": 40 },
+        "keyHash": { "type": "string", "maxLength": 128 },
+        "keyPreview": { "type": "string", "maxLength": 64 },
+        "message": { "type": "string", "maxLength": 1000 },
+        "requestedCalculations": { "type": "array" },
+        "requestedChanges": { "type": "array" },
+        "status": { "type": "string", "enum": ["pending", "approved", "rejected"] },
+        "adminNote": { "type": "string", "maxLength": 500 },
+        "reviewedBy": { "type": "string", "maxLength": 128 }
+      },
+      "required": ["id", "appId", "requesterName", "status"]
+    },
+    "AppSetting": {
+      "title": "AppSetting",
+      "description": "Global application settings including creator contacts and connected GitHub apps.",
+      "type": "object",
+      "properties": {
+        "updatedBy": { "type": "string", "maxLength": 128 }
+      }
+    },
+    "ConnectionTest": {
+      "title": "ConnectionTest",
+      "description": "Startup Firestore connectivity probe document.",
+      "type": "object",
+      "properties": {
+        "ok": { "type": "boolean" }
+      }
+    }
+  },
+  "firestore": {
+    "/licenses/{keyHash}": {
+      "schema": { "$ref": "#/entities/LicenseState" },
+      "description": "Public operational license state keyed by SHA-256 hash."
+    },
+    "/admin_licenses/{keyHash}": {
+      "schema": { "$ref": "#/entities/AdminLicenseMeta" },
+      "description": "Admin-only license metadata and PII contacts."
+    },
+    "/change_requests/{requestId}": {
+      "schema": { "$ref": "#/entities/ChangeRequest" },
+      "description": "User change requests tagged by source appId."
+    },
+    "/app_settings/{docId}": {
+      "schema": { "$ref": "#/entities/AppSetting" },
+      "description": "Shared creator contact settings and GitHub app registry."
+    },
+    "/test/connection": {
+      "schema": { "$ref": "#/entities/ConnectionTest" },
+      "description": "Firestore connectivity check document."
+    }
+  }
+}

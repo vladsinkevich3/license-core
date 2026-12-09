@@ -4,7 +4,7 @@
  * Модальное окно редактирования существующей лицензии
  */
 
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   X,
   Save,
@@ -52,17 +52,27 @@ export const EditLicenseModal: React.FC<EditLicenseModalProps> = ({
   onSave,
   onToggleMasterForApp,
 }) => {
-  if (!isOpen || !license) return null;
-
-  const [ownerName, setOwnerName] = useState(license.ownerName);
-  const [telegram, setTelegram] = useState(license.telegram || '');
-  const [phone, setPhone] = useState(license.phone || '');
-  const [notes, setNotes] = useState(license.notes || '');
+  const [ownerName, setOwnerName] = useState(license?.ownerName || '');
+  const [telegram, setTelegram] = useState(license?.telegram || '');
+  const [phone, setPhone] = useState(license?.phone || '');
+  const [notes, setNotes] = useState(license?.notes || '');
   const [calcs, setCalcs] = useState<EnabledCalculationsMap>(() =>
-    normalizeEnabledCalculations(license.enabledCalculations)
+    normalizeEnabledCalculations(license?.enabledCalculations)
   );
   const [isSaving, setIsSaving] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!license || !isOpen) return;
+    setOwnerName(license.ownerName || '');
+    setTelegram(license.telegram || '');
+    setPhone(license.phone || '');
+    setNotes(license.notes || '');
+    setCalcs(normalizeEnabledCalculations(license.enabledCalculations));
+    setErrorMsg(null);
+  }, [license, isOpen]);
+
+  if (!isOpen || !license) return null;
 
   const registeredApps = getAllRegisteredApps();
   const currentPreset = detectPresetFromCalculations(calcs);

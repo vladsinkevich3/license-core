@@ -303,7 +303,8 @@ export async function fetchCreatorContactFromCloud(): Promise<CreatorContactInfo
     const sanitized = saveLocalCreatorContact(data);
     return sanitized;
   } catch (err) {
-    if (isPermissionOrOfflineError(err)) {
+    const { isPermissionDenied, isOffline } = isPermissionOrOfflineError(err);
+    if (isPermissionDenied || isOffline) {
       return null;
     }
     try {

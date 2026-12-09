@@ -23,7 +23,6 @@ import {
 } from 'lucide-react';
 import {
   ALL_CALCULATION_KEYS,
-  APP_DEFINITIONS,
   AppId,
   CALCULATION_DEFINITIONS,
   CHANGEABLE_FIELD_PRESETS,
@@ -31,20 +30,46 @@ import {
   ChangeRequestRecord,
   CalculationKey,
   CURRENT_APP_ID,
+  StandardCalculationKey,
   formatChangeRequestSummaryText,
+  getAppById,
   submitChangeRequest,
-} from '../licensing';
-import { TGU_FUEL_VARIANTS } from '../data/tguFuels';
-import { TGU_BOILERS_CATALOG } from '../data/tguBoilers';
-import type { TguCourseworkInput } from '../logic/tguCalculations';
+} from '../logic/license';
 import { normalizeTelegramHandle } from '../logic/creatorSettings';
+
+export interface TguFuelOption {
+  code: string;
+  name: string;
+}
+
+export interface TguBoilerOption {
+  id: string;
+  name: string;
+  nominalCapacity?: number | string;
+  capacityUnit?: string;
+}
+
+export interface ChangeRequestTguInputPreview {
+  studentName?: string;
+  groupName?: string;
+  fuelCode?: string;
+  boilerId?: string;
+  loadRatio?: number | string;
+  exitGasTempC?: number | string;
+  hotAirTempC?: number | string;
+  feedWaterTempC?: number | string;
+  economizerPipeLengthMm?: number | string;
+  economizerPipesPerRow?: number | string;
+}
 
 interface ChangeRequestModalProps {
   isOpen: boolean;
   appId?: AppId;
   activeKeyHash?: string | null;
   activeKeyPreview?: string | null;
-  currentTguInput?: TguCourseworkInput;
+  currentTguInput?: ChangeRequestTguInputPreview;
+  fuelOptions?: TguFuelOption[];
+  boilerOptions?: TguBoilerOption[];
   adminTelegram?: string;
   onClose: () => void;
   onSubmitted?: (message: string) => void;
@@ -52,30 +77,34 @@ interface ChangeRequestModalProps {
 
 function getCurrentTguValueForField(
   fieldKey: string,
-  inp?: TguCourseworkInput
+  inp?: ChangeRequestTguInputPreview,
+  fuelOptions?: TguFuelOption[],
+  boilerOptions?: TguBoilerOption[]
 ): string {
   if (!inp) return '';
   switch (fieldKey) {
     case 'fuelCode': {
-      const fuel = TGU_FUEL_VARIANTS.find((f) => f.code === inp.fuelCode);
-      return fuel ? `${fuel.code} — ${fuel.name}` : inp.fuelCode;
+      const code = inp.fuelCode || '';
+      const fuel = fuelOptions?.find((f) => f.code === code);
+      return fuel ? `${fuel.code} — ${fuel.name}` : code;
     }
     case 'boilerId': {
-      const boiler = TGU_BOILERS_CATALOG.find((b) => b.id === inp.boilerId);
-      return boiler ? `${boiler.name} (${boiler.id})` : inp.boilerId;
+      const id = inp.boilerId || '';
+      const boiler = boilerOptions?.find((b) => b.id === id);
+      return boiler ? `${boiler.name} (${boiler.id})` : id;
     }
     case 'loadRatio':
-      return String(inp.loadRatio);
+      return inp.loadRatio !== undefined ? String(inp.loadRatio) : '';
     case 'exitGasTempC':
-      return `${inp.exitGasTempC} °C`;
+      return inp.exitGasTempC !== undefined ? `${inp.exitGasTempC} °C` : '';
     case 'hotAirTempC':
-      return `${inp.hotAirTempC} °C`;
+      return inp.hotAirTempC !== undefined ? `${inp.hotAirTempC} °C` : '';
     case 'feedWaterTempC':
-      return `${inp.feedWaterTempC} °C`;
+      return inp.feedWaterTempC !== undefined ? `${inp.feedWaterTempC} °C` : '';
     case 'economizerPipeLengthMm':
-      return `${inp.economizerPipeLengthMm} мм`;
+      return inp.economizerPipeLengthMm !== undefined ? `${inp.economizerPipeLengthMm} мм` : '';
     case 'economizerPipesPerRow':
-      return String(inp.economizerPipesPerRow);
+      return inp.economizerPipesPerRow !== undefined ? String(inp.economizerPipesPerRow) : '';
     case 'unlock':
       return 'Вариант зафиксирован';
     case 'permissions':
@@ -91,12 +120,17 @@ export const ChangeRequestModal: React.FC<ChangeRequestModalProps> = ({
   activeKeyHash,
   activeKeyPreview,
   currentTguInput,
+  fuelOptions,
+  boilerOptions,
   adminTelegram,
   onClose,
   onSubmitted,
 }) => {
-  const appDef = APP_DEFINITIONS[appId];
-  const fieldPresets = useMemo(() => CHANGEABLE_FIELD_PRESETS[appId], [appId]);
+  const appDef = getAppById(appId);
+  const fieldPresets = useMemo(
+    () => CHANGEABLE_FIELD_PRESETS[appId] ?? CHANGEABLE_FIELD_PRESETS.thermophysics,
+    [appId]
+  );
 
   const [requesterName, setRequesterName] = useState('');
   const [telegram, setTelegram] = useState('');
@@ -120,7 +154,9 @@ export const ChangeRequestModal: React.FC<ChangeRequestModalProps> = ({
     (key: string) => {
       setDraftFieldKey(key);
       if (appId === 'tgu') {
-        setDraftCurrentValue(getCurrentTguValueForField(key, currentTguInput));
+        setDraftCurrentValue(
+          getCurrentTguValueForField(key, currentTguInput, fuelOptions, boilerOptions)
+        );
       } else {
         setDraftCurrentValue('');
       }
@@ -133,16 +169,17 @@ export const ChangeRequestModal: React.FC<ChangeRequestModalProps> = ({
         setDraftCustomLabel('');
       }
     },
-    [appId, currentTguInput]
+    [appId, currentTguInput, fuelOptions, boilerOptions]
   );
 
   useEffect(() => {
     if (!isOpen) return;
     setErrorMsg(null);
     setSubmittedRecord(null);
-    setSelectedCalcs([...APP_DEFINITIONS[appId].calculationKeys]);
+    setSelectedCalcs([...getAppById(appId).calculationKeys]);
     setChangeRows([]);
-    const defaultField = CHANGEABLE_FIELD_PRESETS[appId][0]?.key || 'custom';
+    const presetsForApp = CHANGEABLE_FIELD_PRESETS[appId] ?? CHANGEABLE_FIELD_PRESETS.thermophysics;
+    const defaultField = presetsForApp[0]?.key || 'custom';
     initDraftForField(defaultField);
     if (currentTguInput?.studentName && !requesterName) {
       const fullLabel = currentTguInput.groupName
@@ -291,7 +328,7 @@ export const ChangeRequestModal: React.FC<ChangeRequestModalProps> = ({
                 Запрос на изменение у администратора
               </h2>
               <p className="text-xs text-slate-400 mt-0.5">
-                Приложение: <span className="text-sky-300 font-semibold">{appDef.label}</span>
+                Приложение: <span className="text-sky-300 font-semibold">{appDef.title}</span>
               </p>
             </div>
           </div>
@@ -537,7 +574,7 @@ export const ChangeRequestModal: React.FC<ChangeRequestModalProps> = ({
                     <label className="text-[11px] text-slate-400 block">
                       На какое значение изменить *
                     </label>
-                    {appId === 'tgu' && draftFieldKey === 'fuelCode' ? (
+                    {appId === 'tgu' && draftFieldKey === 'fuelCode' && fuelOptions && fuelOptions.length > 0 ? (
                       <select
                         value={draftTargetValue}
                         onChange={(e) => setDraftTargetValue(e.target.value)}
@@ -545,13 +582,13 @@ export const ChangeRequestModal: React.FC<ChangeRequestModalProps> = ({
                         className="w-full rounded-lg bg-slate-900 border border-slate-700 px-2.5 py-2 text-xs text-white outline-none focus:border-sky-500"
                       >
                         <option value="">Выберите нужное топливо...</option>
-                        {TGU_FUEL_VARIANTS.map((f) => (
+                        {fuelOptions.map((f) => (
                           <option key={f.code} value={`${f.code} — ${f.name}`}>
                             {f.code} — {f.name}
                           </option>
                         ))}
                       </select>
-                    ) : appId === 'tgu' && draftFieldKey === 'boilerId' ? (
+                    ) : appId === 'tgu' && draftFieldKey === 'boilerId' && boilerOptions && boilerOptions.length > 0 ? (
                       <select
                         value={draftTargetValue}
                         onChange={(e) => setDraftTargetValue(e.target.value)}
@@ -559,9 +596,9 @@ export const ChangeRequestModal: React.FC<ChangeRequestModalProps> = ({
                         className="w-full rounded-lg bg-slate-900 border border-slate-700 px-2.5 py-2 text-xs text-white outline-none focus:border-sky-500"
                       >
                         <option value="">Выберите котлоагрегат...</option>
-                        {TGU_BOILERS_CATALOG.map((b) => (
+                        {boilerOptions.map((b) => (
                           <option key={b.id} value={`${b.id} (${b.name})`}>
-                            {b.name} ({b.nominalCapacity} {b.capacityUnit})
+                            {b.name} {b.nominalCapacity ? `(${b.nominalCapacity} ${b.capacityUnit || ''})` : ''}
                           </option>
                         ))}
                       </select>
@@ -623,7 +660,7 @@ export const ChangeRequestModal: React.FC<ChangeRequestModalProps> = ({
                 </div>
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
                   {visibleCalculations.map((calcKey) => {
-                    const def = CALCULATION_DEFINITIONS[calcKey];
+                    const def = CALCULATION_DEFINITIONS[calcKey as StandardCalculationKey];
                     const checked = selectedCalcs.includes(calcKey);
                     return (
                       <label
@@ -639,7 +676,7 @@ export const ChangeRequestModal: React.FC<ChangeRequestModalProps> = ({
                           checked={checked}
                           onChange={() => toggleCalc(calcKey)}
                         />
-                        <span className="font-medium text-[11px]">{def.label}</span>
+                        <span className="font-medium text-[11px]">{def ? def.label : calcKey}</span>
                       </label>
                     );
                   })}

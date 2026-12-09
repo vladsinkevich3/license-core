@@ -84,8 +84,8 @@ export const BUILT_IN_APPS: Record<string, RegisteredApp> = {
     id: 'thermophysics',
     title: 'Теплофизика-Калькулятор',
     shortTitle: 'Теплофизика',
-    githubRepo: 'vladsinkevich3/teplofiz-calc',
-    githubUrl: 'https://github.com/vladsinkevich3/teplofiz-calc',
+    githubRepo: 'vladsinkevich3/teplofiz-lock',
+    githubUrl: 'https://vladsinkevich3.github.io/teplofiz-lock/',
     description: 'Комплексный расчёт ограждений, теплопотерь и подвала с формированием проектной документации.',
     calculationKeys: ['thermophysics_1', 'thermophysics_2'],
     isBuiltIn: true,
@@ -94,8 +94,8 @@ export const BUILT_IN_APPS: Record<string, RegisteredApp> = {
     id: 'ecology',
     title: 'Экология — Расчёт Выбросов и Рассеивания',
     shortTitle: 'Экология',
-    githubRepo: 'vladsinkevich3/ecology-calc',
-    githubUrl: 'https://github.com/vladsinkevich3/ecology-calc',
+    githubRepo: 'vladsinkevich3/E-c-o-l-o-g-y-lock',
+    githubUrl: 'https://vladsinkevich3.github.io/E-c-o-l-o-g-y-lock/',
     description: 'Расчёт выбросов загрязняющих веществ в атмосферу от теплогенерирующих установок и источников тепла.',
     calculationKeys: ['ecology_1', 'ecology_2'],
     isBuiltIn: true,
@@ -104,17 +104,73 @@ export const BUILT_IN_APPS: Record<string, RegisteredApp> = {
     id: 'tgu',
     title: 'ТГУ (Теплогенерирующие установки)',
     shortTitle: 'ТГУ',
-    githubRepo: 'vladsinkevich3/tgu-calc',
-    githubUrl: 'https://github.com/vladsinkevich3/tgu-calc',
+    githubRepo: 'vladsinkevich3/TGU-lock',
+    githubUrl: 'https://vladsinkevich3.github.io/TGU-lock/',
     description: 'Тепловой расчёт котлов, подбор поверхностей нагрева, экономайзера ВТИ и водно-химического режима.',
     calculationKeys: ['tgu_1'],
     isBuiltIn: true,
   },
 };
 
-export const APP_DEFINITIONS = BUILT_IN_APPS;
+export const APP_DEFINITIONS: Record<string, RegisteredApp> = BUILT_IN_APPS;
 export const APP_LIST: string[] = ['thermophysics', 'ecology', 'tgu'];
 export const CURRENT_APP_ID = 'thermophysics';
+export const CURRENT_APP_SUBJECT: LicenseSubject = 'teplofiz';
+export const SUBJECT_LIST: LicenseSubject[] = ['teplofiz', 'ecology', 'tgu'];
+
+export const SUBJECTS_INFO: Record<
+  string,
+  { id: LicenseSubject; appId: AppId; label: string; shortLabel: string }
+> = {
+  teplofiz: {
+    id: 'teplofiz',
+    appId: 'thermophysics',
+    label: 'Теплофизика',
+    shortLabel: 'ТФ',
+  },
+  thermophysics: {
+    id: 'teplofiz',
+    appId: 'thermophysics',
+    label: 'Теплофизика',
+    shortLabel: 'ТФ',
+  },
+  ecology: {
+    id: 'ecology',
+    appId: 'ecology',
+    label: 'Экология',
+    shortLabel: 'ЭКО',
+  },
+  tgu: {
+    id: 'tgu',
+    appId: 'tgu',
+    label: 'ТГУ',
+    shortLabel: 'ТГУ',
+  },
+};
+
+export const SCOPES_INFO: Record<
+  'cipher' | 'basement',
+  { title: string; description: string; features: string[] }
+> = {
+  cipher: {
+    title: '1. Основной расчёт (Шифр)',
+    description: 'Открывает доступ к основному расчётному модулю приложения по выданному ключу.',
+    features: [
+      'Все расчётные таблицы и формулы основного модуля',
+      'Экспорт отчётных материалов и чертежей',
+      'Автоматическая синхронизация прав с Firebase Firestore',
+    ],
+  },
+  basement: {
+    title: '2. Дополнительный расчёт (Подвал / Рассеивание)',
+    description: 'Открывает доступ ко второму расчётному модулю приложения.',
+    features: [
+      'Дополнительные конструктивные и экологические расчёты',
+      'Полный расчёт по зонам и нормативам',
+      'Мгновенная синхронизация статуса и прав из облака',
+    ],
+  },
+};
 
 const GITHUB_APPS_STORAGE_KEY = 'unified_license_github_apps_v1';
 const GITHUB_APPS_EVENT = 'unified_github_apps_changed';
@@ -221,6 +277,19 @@ export function removeConnectedGitHubApp(appId: string): boolean {
     return true;
   }
   return false;
+}
+
+export function replaceConnectedGitHubAppsFromCloud(apps: RegisteredApp[]): void {
+  if (typeof window === 'undefined') return;
+  const customOnly = apps
+    .filter((a) => a && a.id && !BUILT_IN_APPS[a.id])
+    .map((a) => ({
+      ...a,
+      isBuiltIn: false,
+      calculationKeys: Array.isArray(a.calculationKeys) ? Array.from(new Set(a.calculationKeys)) : [],
+    }));
+  window.localStorage.setItem(GITHUB_APPS_STORAGE_KEY, JSON.stringify(customOnly));
+  window.dispatchEvent(new CustomEvent(GITHUB_APPS_EVENT));
 }
 
 /**
@@ -431,6 +500,30 @@ export function isMasterForApp(
 }
 
 /**
+ * Определяет ключ расчёта (из 5 стандартных или кастомных) по приложению и scope ('cipher' | 'basement').
+ */
+export function resolveCalculationKeyForAppScope(
+  appId: string,
+  scope: 'cipher' | 'basement'
+): CalculationKey | null {
+  if (appId === 'thermophysics') {
+    return scope === 'basement' ? 'thermophysics_2' : 'thermophysics_1';
+  }
+  if (appId === 'ecology') {
+    return scope === 'basement' ? 'ecology_2' : 'ecology_1';
+  }
+  if (appId === 'tgu') {
+    return 'tgu_1';
+  }
+  const app = getAppById(appId);
+  if (app.calculationKeys.length === 0) return null;
+  if (scope === 'basement' && app.calculationKeys.length > 1) {
+    return app.calculationKeys[1];
+  }
+  return app.calculationKeys[0];
+}
+
+/**
  * Проверка, есть ли у ключа доступ к приложению
  */
 export function hasAnyAccessForApp(
@@ -450,6 +543,28 @@ export function hasAnyAccessForApp(
   }
   // Запасной fallback по префиксу ID
   return Object.keys(normalized).some((k) => k.startsWith(appId) && normalized[k]);
+}
+
+/**
+ * Проверка доступа ключа к конкретному расчёту / разделу (scope) приложения
+ */
+export function hasCalculationAccessForAppScope(
+  calcs: EnabledCalculationsMap | null | undefined,
+  masterApps: readonly string[] | null | undefined,
+  appId: string,
+  scope: 'cipher' | 'basement',
+  legacyIsMaster?: boolean,
+  legacySubject?: LicenseSubject | null
+): boolean {
+  if (isMasterForApp(masterApps, appId, legacyIsMaster, legacySubject)) {
+    return true;
+  }
+  const normalized = normalizeEnabledCalculations(calcs);
+  const targetCalcKey = resolveCalculationKeyForAppScope(appId, scope);
+  if (targetCalcKey) {
+    return Boolean(normalized[targetCalcKey]);
+  }
+  return hasAnyAccessForApp(calcs, masterApps, appId, legacyIsMaster, legacySubject);
 }
 
 /**

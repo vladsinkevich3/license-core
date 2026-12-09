@@ -8,6 +8,7 @@
 Администраторами признаются пользователи, прошедшие Google Authentication с подтверждённым email (`email_verified == true`), входящие в белый список:
 - `vladsinkevich3@gmail.com`
 - `vladautodesk2024@gmail.com`
+- `vladantigravity05122026@gmail.com`
 
 Проверка в `firestore.rules`:
 ```javascript
@@ -15,7 +16,8 @@ function isAdmin() {
   return request.auth != null &&
     request.auth.token.email_verified == true &&
     (request.auth.token.email.lower() == 'vladsinkevich3@gmail.com' ||
-     request.auth.token.email.lower() == 'vladautodesk2024@gmail.com');
+     request.auth.token.email.lower() == 'vladautodesk2024@gmail.com' ||
+     request.auth.token.email.lower() == 'vladantigravity05122026@gmail.com');
 }
 ```
 

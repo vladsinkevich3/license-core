@@ -14,3 +14,8 @@ export * from './logic/changeRequestsService';
 export * from './logic/firebaseLicense';
 export * from './export/excelExport';
 export { AdminCreatorContactCard } from './components/AdminCreatorContactCard';
+export { LicenseModal } from './components/LicenseModal';
+export { ChangeRequestModal } from './components/ChangeRequestModal';
+export { FirebaseConfigModal } from './components/FirebaseConfigModal';
+export { GitHubAppsView } from './components/GitHubAppsView';
+

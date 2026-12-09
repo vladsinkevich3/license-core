@@ -25,11 +25,56 @@ import {
 } from 'firebase/firestore';
 import { db, auth, isSignedInAdmin, OperationType, handleFirestoreError } from '../firebase';
 import {
+  ChangeableFieldPreset,
   ChangeRequestItem,
   ChangeRequestRecord,
   ChangeRequestStatus,
 } from '../types/licensing';
 import { validateLicenseContacts } from './contacts';
+
+export const CHANGEABLE_FIELD_PRESETS: Record<string, ChangeableFieldPreset[]> = {
+  thermophysics: [
+    { key: 'cipher', label: 'Шифр задания (вариант)', placeholder: 'Например: МГ-14-3...' },
+    { key: 'permissions', label: 'Права на расчёты (ТФ-1 / ТФ-2)', placeholder: 'Открыть Подвал / Шифр' },
+    { key: 'unlock', label: 'Сброс фиксации варианта', placeholder: 'Снять фиксацию (разблокировать)' },
+    { key: 'custom', label: 'Другой параметр', placeholder: 'Укажите желаемое значение' },
+  ],
+  ecology: [
+    { key: 'permissions', label: 'Права на расчёты (ЭКО-1 / ЭКО-2)', placeholder: 'Открыть Выбросы / Рассеивание' },
+    { key: 'unlock', label: 'Сброс фиксации варианта', placeholder: 'Снять фиксацию (разблокировать)' },
+    { key: 'custom', label: 'Другой параметр', placeholder: 'Укажите желаемое значение' },
+  ],
+  tgu: [
+    { key: 'fuelCode', label: 'Шифр топлива (00–46)', placeholder: 'Например: 31 — Природный газ' },
+    { key: 'boilerId', label: 'Котлоагрегат', placeholder: 'Например: ДКВР-10-13' },
+    { key: 'loadRatio', label: 'Коэффициент нагрузки β', placeholder: 'Например: 0.95' },
+    { key: 'exitGasTempC', label: 'Температура уходящих газов ϑух', placeholder: 'Например: 140 °C' },
+    { key: 'permissions', label: 'Права на расчёты (ТГУ)', placeholder: 'Открыть доступ к ТГУ' },
+    { key: 'unlock', label: 'Сброс фиксации варианта', placeholder: 'Снять фиксацию (разблокировать)' },
+    { key: 'custom', label: 'Другой параметр', placeholder: 'Укажите желаемое значение' },
+  ],
+};
+
+export function formatChangeRequestSummaryText(req: ChangeRequestRecord): string {
+  const lines: string[] = [
+    `Заявка на изменение (${req.appId})`,
+    `ID: ${req.id}`,
+    `От: ${req.requesterName}`,
+  ];
+  if (req.keyPreview) lines.push(`Ключ: ${req.keyPreview}`);
+  if (req.telegram) lines.push(`Telegram: ${req.telegram}`);
+  if (req.phone) lines.push(`Телефон: ${req.phone}`);
+  if (req.requestedChanges && req.requestedChanges.length > 0) {
+    lines.push('Изменения:');
+    for (const item of req.requestedChanges) {
+      lines.push(
+        `- ${item.fieldLabel}: ${item.currentValue ? `${item.currentValue} -> ` : ''}${item.targetValue}`
+      );
+    }
+  }
+  if (req.message) lines.push(`Комментарий: ${req.message}`);
+  return lines.join('\n');
+}
 
 const CHANGE_REQUESTS_COL = 'change_requests';
 const LOCAL_REQUESTS_KEY = 'unified_local_change_requests_v2';
@@ -339,7 +384,7 @@ export async function updateChangeRequestStatus(
         status,
         adminNote: adminNote.trim().slice(0, 500),
         reviewedAt: serverTimestamp(),
-        reviewedBy: auth.currentUser.email || auth.currentUser.uid,
+        reviewedBy: auth?.currentUser?.email || auth?.currentUser?.uid || 'admin',
         updatedAt: serverTimestamp(),
       });
     } catch (err) {

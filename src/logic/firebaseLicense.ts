@@ -21,6 +21,7 @@ import {
   startAfter,
   increment,
   writeBatch,
+  setDoc,
   updateDoc,
   deleteDoc,
   Timestamp,
@@ -34,35 +35,48 @@ import {
   isPermissionOrOfflineError,
 } from '../firebase';
 import {
+  ActivationResult,
+  ActiveLicenseSession,
   AppId,
   CreateUnifiedLicenseParams,
   EnabledCalculationsMap,
   LicenseScope,
   LicenseSubject,
   ManagedLicenseRecord,
+  RegisteredApp,
   StandardCalculationKey,
 } from '../types/licensing';
 import {
   ALL_CALCULATION_KEYS,
   APP_LIST,
+  CURRENT_APP_SUBJECT,
   MAX_MASTER_KEYS_PER_APP,
   formatCalculationsSummary,
   getAllAppIds,
   getAllRegisteredApps,
+  hasAnyAccessForApp,
+  hasCalculationAccessForAppScope,
   inferEnabledCalculationsFromLegacy,
   isMasterForApp,
   normalizeEnabledCalculations,
   normalizeMasterApps,
+  replaceConnectedGitHubAppsFromCloud,
+  resolveCalculationKeyForAppScope,
   subjectToAppId,
 } from './appRegistry';
 import { validateLicenseContacts } from './contacts';
 import {
   BUILT_IN_KEYS,
+  activateLicenseLocal,
+  cacheLicenseSnapshot,
   dispatchLicenseChangeEvent,
   generateUnifiedLicenseKey,
   generateUnifiedPairId,
+  getAllActiveSessionsForSubject,
   getAllLocalManagedLicenses,
   hashLicenseKey,
+  saveActiveSession,
+  subscribeLicenseChanges,
 } from './licenseCore';
 
 export const LICENSES_COL = 'licenses';
@@ -783,3 +797,396 @@ export async function deleteLicensesCloud(keyHashes: string[]): Promise<void> {
   }
   dispatchLicenseChangeEvent();
 }
+
+/**
+ * Клиентская активация ключа через Firestore (/licenses/{keyHash}) с поддержкой
+ * offline-кэширования и проверкой:
+ * - active !== false
+ * - наличия доступа к конкретному расчёту / приложению
+ * - назначенных мастер-лицензий для текущего приложения (masterApps)
+ */
+export async function activateLicenseWithCloud(
+  scope: LicenseScope,
+  rawKey: string,
+  subject: LicenseSubject = CURRENT_APP_SUBJECT,
+  targetAppId?: AppId
+): Promise<ActivationResult> {
+  const trimmed = rawKey.trim().toUpperCase();
+  if (!trimmed) {
+    return { success: false, message: 'Пожалуйста, введите ключ активации.' };
+  }
+
+  const appId = targetAppId || subjectToAppId(subject);
+  const keyHash = await hashLicenseKey(trimmed);
+
+  // Если Firebase не инициализирован, работаем по локальному реестру / кешу
+  if (!db) {
+    return activateLicenseLocal(scope, trimmed, subject, appId);
+  }
+
+  try {
+    const docRef = doc(db, LICENSES_COL, keyHash);
+    const snap = await getDoc(docRef);
+
+    if (!snap.exists()) {
+      // Проверяем встроенные демо-ключи или локальный реестр
+      const localRes = await activateLicenseLocal(scope, trimmed, subject, appId);
+      if (localRes.success) return localRes;
+      return {
+        success: false,
+        message: 'Ключ не найден в облачном реестре. Проверьте правильность ввода.',
+      };
+    }
+
+    const state = snap.data() as CloudLicenseStateDoc;
+
+    if (state.active === false) {
+      cacheLicenseSnapshot({
+        keyHash,
+        scope: state.scope ?? scope,
+        subject: state.subject ?? subject,
+        pairId: state.pairId ?? keyHash.slice(0, 12),
+        active: false,
+        activated: Boolean(state.activated),
+        locked: Boolean(state.locked),
+        isMaster: Boolean(state.isMaster),
+        masterApps: normalizeMasterApps(state.masterApps, state.isMaster, state.subject),
+        enabledCalculations: normalizeEnabledCalculations(state.enabledCalculations, {
+          subject: state.subject,
+          scope: state.scope,
+          keyCode: trimmed,
+          pairId: state.pairId,
+        }),
+        adminRevision: state.adminRevision ?? 0,
+        cachedAt: new Date().toISOString(),
+      });
+      return {
+        success: false,
+        disabled: true,
+        keyHash,
+        message: 'Эта лицензия была отключена (отозвана) администратором.',
+      };
+    }
+
+    const enabledCalculations = normalizeEnabledCalculations(state.enabledCalculations, {
+      subject: state.subject ?? subject,
+      scope: state.scope ?? scope,
+      keyCode: trimmed,
+      pairId: state.pairId,
+    });
+    const masterApps = normalizeMasterApps(
+      state.masterApps,
+      state.isMaster,
+      state.subject ?? subject
+    );
+    const masterForThisApp = isMasterForApp(
+      masterApps,
+      appId,
+      state.isMaster,
+      state.subject
+    );
+
+    const scopeAllowed = hasCalculationAccessForAppScope(
+      enabledCalculations,
+      masterApps,
+      appId,
+      scope,
+      state.isMaster,
+      state.subject
+    );
+
+    if (!scopeAllowed) {
+      const anyAppAccess = hasAnyAccessForApp(
+        enabledCalculations,
+        masterApps,
+        appId,
+        state.isMaster,
+        state.subject
+      );
+      const calcKey = resolveCalculationKeyForAppScope(appId, scope);
+      return {
+        success: false,
+        missingCalculationAccess: true,
+        wrongSubject: !anyAppAccess,
+        keyHash,
+        enabledCalculations,
+        masterApps,
+        message: anyAppAccess
+          ? `Ключ активен, но для расчёта «${calcKey || scope}» доступ отключён администратором.`
+          : `У этого ключа нет доступа к приложению «${appId}».`,
+      };
+    }
+
+    // Фиксируем первую активацию на сервере (разрешено правилами для обычных ключей)
+    const isMasterAny = masterApps.length > 0 || Boolean(state.isMaster);
+    if (!state.activated && !isMasterAny) {
+      try {
+        await updateDoc(docRef, {
+          activated: true,
+          activatedAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      } catch {
+        // Не блокируем вход, если нет сети или прав на обновление
+      }
+    }
+
+    const session: ActiveLicenseSession = {
+      active: true,
+      keyHash,
+      scope,
+      subject,
+      appId,
+      activatedAt: new Date().toISOString(),
+      isCloud: true,
+      adminRevision: state.adminRevision ?? 0,
+      isMaster: masterForThisApp,
+      masterApps,
+      enabledCalculations,
+    };
+
+    saveActiveSession(session);
+    cacheLicenseSnapshot({
+      keyHash,
+      scope: state.scope ?? scope,
+      subject: state.subject ?? subject,
+      pairId: state.pairId ?? keyHash.slice(0, 12),
+      active: true,
+      activated: true,
+      locked: Boolean(state.locked),
+      isMaster: masterForThisApp,
+      masterApps,
+      enabledCalculations,
+      adminRevision: state.adminRevision ?? 0,
+      cipherSnapshot: state.cipherSnapshot ?? null,
+      basementOverrides: state.basementOverrides ?? null,
+      rawCipherPreview: state.rawCipherPreview ?? '',
+      cachedAt: new Date().toISOString(),
+    });
+
+    return {
+      success: true,
+      message: masterForThisApp
+        ? `Мастер-лицензия для «${appId}» успешно активирована.`
+        : 'Единая лицензия успешно активирована и синхронизирована с Firebase!',
+      keyHash,
+      activatedScope: scope,
+      subject,
+      appId,
+      isCloud: true,
+      locked: Boolean(state.locked),
+      isMaster: masterForThisApp,
+      masterApps,
+      enabledCalculations,
+      adminRevision: state.adminRevision ?? 0,
+    };
+  } catch (err) {
+    const { isOffline } = isPermissionOrOfflineError(err);
+    if (isOffline) {
+      const offlineRes = await activateLicenseLocal(scope, trimmed, subject, appId);
+      if (offlineRes.success) {
+        return {
+          ...offlineRes,
+          message: `${offlineRes.message} (автономный режим — данные из локального кеша)`,
+        };
+      }
+    }
+    console.warn('[LicenseCloud] Ошибка проверки ключа в Firestore, пробуем локальный кеш:', err);
+    return activateLicenseLocal(scope, trimmed, subject, appId);
+  }
+}
+
+/**
+ * Живая подписка onSnapshot на активные лицензии текущего приложения (/licenses/{keyHash}).
+ * Мгновенно применяет отзыв ключа (active: false), смену расчётов, мастер-статуса или рост adminRevision.
+ */
+export function subscribeActiveLicenseCloud(
+  subject: LicenseSubject = CURRENT_APP_SUBJECT,
+  onSync?: (session: ActiveLicenseSession) => void,
+  onRevoked?: (reason: string) => void
+): () => void {
+  if (typeof window === 'undefined' || !db) {
+    return () => {};
+  }
+
+  const database = db;
+  const appId = subjectToAppId(subject);
+  const activeUnsubs = new Map<string, () => void>();
+
+  const attachListeners = () => {
+    const sessions = getAllActiveSessionsForSubject(subject);
+    const wantedKeys = new Set<string>(
+      sessions.map((s) => `${s.scope}:${s.keyHash}`)
+    );
+
+    // Снимаем неактуальные подписки
+    for (const [k, unsub] of activeUnsubs.entries()) {
+      if (!wantedKeys.has(k)) {
+        unsub();
+        activeUnsubs.delete(k);
+      }
+    }
+
+    // Подключаем новые подписки onSnapshot на /licenses/{keyHash}
+    for (const session of sessions) {
+      const listenerKey = `${session.scope}:${session.keyHash}`;
+      if (activeUnsubs.has(listenerKey)) continue;
+
+      const docRef = doc(database, LICENSES_COL, session.keyHash);
+      const unsub = onSnapshot(
+        docRef,
+        (snap) => {
+          if (!snap.exists()) {
+            const revokedSession: ActiveLicenseSession = {
+              ...session,
+              active: false,
+            };
+            saveActiveSession(revokedSession);
+            onRevoked?.('Лицензия была удалена администратором.');
+            return;
+          }
+
+          const state = snap.data() as CloudLicenseStateDoc;
+          const nextEnabled = normalizeEnabledCalculations(state.enabledCalculations, {
+            subject: state.subject ?? session.subject,
+            scope: state.scope ?? session.scope,
+            pairId: state.pairId,
+          });
+          const nextMasterApps = normalizeMasterApps(
+            state.masterApps,
+            state.isMaster,
+            state.subject ?? session.subject
+          );
+          const nextIsMaster = isMasterForApp(
+            nextMasterApps,
+            appId,
+            state.isMaster,
+            state.subject
+          );
+          const nextRevision = state.adminRevision ?? 0;
+          const nextActive = state.active !== false;
+
+          cacheLicenseSnapshot({
+            keyHash: session.keyHash,
+            scope: state.scope ?? session.scope,
+            subject: state.subject ?? session.subject,
+            pairId: state.pairId ?? session.keyHash.slice(0, 12),
+            active: nextActive,
+            activated: Boolean(state.activated),
+            locked: Boolean(state.locked),
+            isMaster: nextIsMaster,
+            masterApps: nextMasterApps,
+            enabledCalculations: nextEnabled,
+            adminRevision: nextRevision,
+            cipherSnapshot: state.cipherSnapshot ?? null,
+            basementOverrides: state.basementOverrides ?? null,
+            rawCipherPreview: state.rawCipherPreview ?? '',
+            cachedAt: new Date().toISOString(),
+          });
+
+          const prevJson = JSON.stringify({
+            active: session.active,
+            masterApps: session.masterApps ?? [],
+            isMaster: Boolean(session.isMaster),
+            enabledCalculations: session.enabledCalculations ?? {},
+            adminRevision: session.adminRevision ?? 0,
+          });
+          const nextJson = JSON.stringify({
+            active: nextActive,
+            masterApps: nextMasterApps,
+            isMaster: nextIsMaster,
+            enabledCalculations: nextEnabled,
+            adminRevision: nextRevision,
+          });
+
+          if (prevJson !== nextJson) {
+            const updatedSession: ActiveLicenseSession = {
+              ...session,
+              active: nextActive,
+              isMaster: nextIsMaster,
+              masterApps: nextMasterApps,
+              enabledCalculations: nextEnabled,
+              adminRevision: nextRevision,
+            };
+            session.active = updatedSession.active;
+            session.isMaster = updatedSession.isMaster;
+            session.masterApps = updatedSession.masterApps;
+            session.enabledCalculations = updatedSession.enabledCalculations;
+            session.adminRevision = updatedSession.adminRevision;
+            saveActiveSession(updatedSession);
+            onSync?.(updatedSession);
+
+            if (!nextActive) {
+              onRevoked?.('Лицензия была отключена администратором.');
+            }
+          }
+        },
+        (error) => {
+          const { isOffline } = isPermissionOrOfflineError(error);
+          if (!isOffline) {
+            console.warn('[LicenseCloud] Ошибка живой подписки onSnapshot:', error);
+          }
+        }
+      );
+
+      activeUnsubs.set(listenerKey, unsub);
+    }
+  };
+
+  attachListeners();
+  const unsubLocalEvents = subscribeLicenseChanges(attachListeners);
+
+  return () => {
+    unsubLocalEvents();
+    for (const unsub of activeUnsubs.values()) {
+      unsub();
+    }
+    activeUnsubs.clear();
+  };
+}
+
+const APP_SETTINGS_COL = 'app_settings';
+const GITHUB_APPS_DOC_ID = 'github_apps';
+
+export async function saveConnectedAppsCloud(apps: RegisteredApp[]): Promise<boolean> {
+  if (!db || !auth || !isSignedInAdmin(auth.currentUser)) {
+    return false;
+  }
+  const customApps = apps.filter((a) => !a.isBuiltIn);
+  try {
+    await setDoc(doc(db, APP_SETTINGS_COL, GITHUB_APPS_DOC_ID), {
+      apps: customApps,
+      updatedBy: auth.currentUser?.uid || 'admin',
+      updatedAt: serverTimestamp(),
+    });
+    return true;
+  } catch (err) {
+    console.warn('[AppRegistryCloud] Не удалось сохранить список GitHub-приложений в Firestore:', err);
+    return false;
+  }
+}
+
+export function subscribeConnectedAppsCloud(
+  onError?: (err: Error) => void
+): () => void {
+  if (!db) return () => {};
+  const docRef = doc(db, APP_SETTINGS_COL, GITHUB_APPS_DOC_ID);
+  return onSnapshot(
+    docRef,
+    (snap) => {
+      if (!snap.exists()) return;
+      const data = snap.data() as { apps?: RegisteredApp[] };
+      if (Array.isArray(data.apps)) {
+        replaceConnectedGitHubAppsFromCloud(data.apps);
+      }
+    },
+    (error) => {
+      const { isOffline } = isPermissionOrOfflineError(error);
+      if (!isOffline) {
+        onError?.(error);
+      }
+    }
+  );
+}
+
+

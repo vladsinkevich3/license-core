@@ -8,7 +8,7 @@
  * - Готовый сниппет для клиентских приложений
  */
 
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   Plus,
   Trash2,
@@ -17,17 +17,21 @@ import {
   CheckCircle2,
   AlertTriangle,
   KeyRound,
-  Layers,
   Copy,
   Check,
-  Sparkles,
-  Info,
+  RefreshCw,
+  Cloud,
 } from 'lucide-react';
 import { GithubIcon } from './GithubIcon';
-import { RegisteredApp, ManagedLicenseRecord } from '../types/licensing';
+import {
+  RegisteredApp,
+  ManagedLicenseRecord,
+  StandardCalculationKey,
+} from '../types/licensing';
 import {
   CALCULATION_DEFINITIONS,
   STANDARD_CALCULATION_KEYS,
+  appIdToLegacySubject,
   getAllRegisteredApps,
   hasAnyAccessForApp,
   isMasterForApp,
@@ -35,6 +39,13 @@ import {
   saveConnectedGitHubApp,
 } from '../logic/appRegistry';
 import { hashLicenseKey } from '../logic/licenseCore';
+import { saveConnectedAppsCloud } from '../logic/firebaseLicense';
+import {
+  FirebaseConnectionDiagnostic,
+  getCurrentFirebaseConfig,
+  getLastConnectionDiagnostic,
+  verifyFirestoreConnection,
+} from '../firebase';
 
 interface GitHubAppsViewProps {
   licenses: ManagedLicenseRecord[];
@@ -67,6 +78,34 @@ export const GitHubAppsView: React.FC<GitHubAppsViewProps> = ({
   } | null>(null);
 
   const [copiedSnippet, setCopiedSnippet] = useState(false);
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [selectedSnippetAppId, setSelectedSnippetAppId] = useState<string>('thermophysics');
+  const [diagnostic, setDiagnostic] = useState<FirebaseConnectionDiagnostic>(() =>
+    getLastConnectionDiagnostic()
+  );
+  const [isCheckingSync, setIsCheckingSync] = useState(false);
+
+  useEffect(() => {
+    setApps(getAllRegisteredApps());
+  }, [licenses]);
+
+  const handleCheckFirestore = async () => {
+    setIsCheckingSync(true);
+    try {
+      const result = await verifyFirestoreConnection();
+      setDiagnostic(result);
+    } finally {
+      setIsCheckingSync(false);
+    }
+  };
+
+  useEffect(() => {
+    if (diagnostic.configured && diagnostic.status === 'unconfigured') {
+      void handleCheckFirestore();
+    } else if (diagnostic.configured && diagnostic.message.includes('Ожидание')) {
+      void handleCheckFirestore();
+    }
+  }, [diagnostic.configured, diagnostic.message, diagnostic.status]);
 
   const handleOpenAddModal = () => {
     setFormId('');
@@ -97,7 +136,9 @@ export const GitHubAppsView: React.FC<GitHubAppsViewProps> = ({
         calculationKeys: formCalcs,
       });
 
-      setApps(getAllRegisteredApps());
+      const updated = getAllRegisteredApps();
+      setApps(updated);
+      void saveConnectedAppsCloud(updated);
       onAppsChanged();
       setIsAddModalOpen(false);
     } catch (err) {
@@ -106,11 +147,12 @@ export const GitHubAppsView: React.FC<GitHubAppsViewProps> = ({
   };
 
   const handleDeleteApp = (appId: string) => {
-    if (confirm(`Удалить подключённое приложение «${appId}» из реестра?`)) {
-      removeConnectedGitHubApp(appId);
-      setApps(getAllRegisteredApps());
-      onAppsChanged();
-    }
+    removeConnectedGitHubApp(appId);
+    const updated = getAllRegisteredApps();
+    setApps(updated);
+    setConfirmDeleteId(null);
+    void saveConnectedAppsCloud(updated);
+    onAppsChanged();
   };
 
   const handleTestKey = async () => {
@@ -149,22 +191,76 @@ export const GitHubAppsView: React.FC<GitHubAppsViewProps> = ({
     });
   };
 
-  const snippetCode = `// Подключение единой лицензии в клиентском GitHub-приложении
-import { initLicenseFirebase, activateLicenseWithCloud } from '@vladsinkevich3/license-core';
-
-// 1. Инициализация Firebase
-initLicenseFirebase({
-  projectId: 'your-firebase-project-id',
-  apiKey: 'AIzaSy...',
-  appId: '1:...',
-  authDomain: 'your-firebase-project-id.firebaseapp.com',
-});
-
-// 2. Активация ключа пользователем
-const result = await activateLicenseWithCloud('cipher', userEnteredKey, 'thermophysics');
-if (result.success) {
-  console.log('Лицензия валидна! Доступ открыт:', result.enabledCalculations);
+  const snippetCode = useMemo(() => {
+    const currentConfig = getCurrentFirebaseConfig();
+    const targetApp = apps.find((a) => a.id === selectedSnippetAppId) || apps[0];
+    const targetSubject = appIdToLegacySubject(targetApp?.id || 'thermophysics');
+    const targetCalc = targetApp?.calculationKeys?.[0] || 'thermophysics_1';
+    const configBlock = currentConfig
+      ? JSON.stringify(
+          {
+            projectId: currentConfig.projectId,
+            apiKey: currentConfig.apiKey,
+            appId: currentConfig.appId,
+            authDomain: currentConfig.authDomain,
+            ...(currentConfig.firestoreDatabaseId
+              ? { firestoreDatabaseId: currentConfig.firestoreDatabaseId }
+              : {}),
+          },
+          null,
+          2
+        )
+      : `{
+  "projectId": "your-firebase-project-id",
+  "apiKey": "AIzaSy...",
+  "appId": "1:...",
+  "authDomain": "your-firebase-project-id.firebaseapp.com"
 }`;
+
+    return `// Сквозная синхронизация лицензий для ${targetApp?.githubRepo || targetApp?.id || 'GitHub App'}
+import {
+  initLicenseFirebase,
+  activateLicenseWithCloud,
+  subscribeActiveLicenseCloud,
+  hasCalculationAccess,
+  submitChangeRequest,
+} from '@vladsinkevich3/license-core';
+
+// 1. Подключаем общий проект Firebase (firebase-applet-config.json)
+initLicenseFirebase(${configBlock.replace(/\n/g, '\n')});
+
+// 2. Активация единого ключа пользователем (SHA-256 -> /licenses/{keyHash})
+const result = await activateLicenseWithCloud(
+  'cipher',
+  userEnteredKey,
+  '${targetSubject}',
+  '${targetApp?.id || 'thermophysics'}'
+);
+
+if (result.success) {
+  // Проверка доступа к конкретному расчёту и мастер-лицензиям
+  const canRun = hasCalculationAccess('${targetCalc}', '${targetSubject}');
+  console.log('Доступ к расчёту ${targetCalc}:', canRun, 'Мастер:', result.isMaster);
+}
+
+// 3. Живая подписка onSnapshot (мгновенный отзыв ключа, смена расчётов, adminRevision)
+const unsubscribe = subscribeActiveLicenseCloud(
+  '${targetSubject}',
+  (updatedSession) => {
+    console.log('Обновлена ревизия прав:', updatedSession.adminRevision, updatedSession.enabledCalculations);
+  },
+  (reason) => {
+    console.warn('Лицензия отозвана:', reason);
+  }
+);
+
+// 4. Отправка заявки на изменение с идентификатором приложения-источника (appId)
+await submitChangeRequest({
+  appId: '${targetApp?.id || 'thermophysics'}',
+  requesterName: 'Иванов И. И.',
+  message: 'Прошу открыть дополнительный расчёт',
+});`;
+  }, [apps, selectedSnippetAppId]);
 
   const handleCopySnippet = () => {
     if (typeof navigator !== 'undefined' && navigator.clipboard) {
@@ -234,14 +330,34 @@ if (result.success) {
                   </div>
 
                   {!app.isBuiltIn && (
-                    <button
-                      type="button"
-                      onClick={() => handleDeleteApp(app.id)}
-                      title="Удалить приложение из реестра"
-                      className="p-1 rounded text-slate-400 hover:text-rose-400 hover:bg-slate-800 transition cursor-pointer"
-                    >
-                      <Trash2 className="w-3.5 h-3.5" />
-                    </button>
+                    confirmDeleteId === app.id ? (
+                      <div className="flex items-center gap-1">
+                        <button
+                          type="button"
+                          onClick={() => handleDeleteApp(app.id)}
+                          className="px-2 py-0.5 rounded bg-rose-600 hover:bg-rose-500 text-white text-[10px] font-bold cursor-pointer"
+                        >
+                          Удалить
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setConfirmDeleteId(null)}
+                          className="px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-slate-300 text-[10px] cursor-pointer"
+                        >
+                          Отмена
+                        </button>
+                      </div>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => setConfirmDeleteId(app.id)}
+                        title="Удалить приложение из реестра"
+                        aria-label={`Удалить приложение ${app.title}`}
+                        className="p-1 rounded text-slate-400 hover:text-rose-400 hover:bg-slate-800 transition cursor-pointer"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    )
                   )}
                 </div>
 
@@ -252,7 +368,7 @@ if (result.success) {
                 {/* Репозиторий GitHub */}
                 {app.githubRepo && (
                   <div className="text-xs flex items-center gap-1.5 text-slate-400">
-                    <Github className="w-3.5 h-3.5 text-slate-500" />
+                    <GithubIcon className="w-3.5 h-3.5 text-slate-500" />
                     <a
                       href={app.githubUrl || `https://github.com/${app.githubRepo}`}
                       target="_blank"
@@ -273,7 +389,7 @@ if (result.success) {
                   <div className="flex flex-wrap gap-1">
                     {app.calculationKeys.length > 0 ? (
                       app.calculationKeys.map((key) => {
-                        const def = CALCULATION_DEFINITIONS[key as any];
+                        const def = CALCULATION_DEFINITIONS[key as StandardCalculationKey];
                         return (
                           <span
                             key={key}
@@ -393,27 +509,87 @@ if (result.success) {
         )}
       </div>
 
+      {/* Диагностика сквозной синхронизации Firestore */}
+      <div className="bg-slate-900 border border-slate-800 rounded-2xl p-4 sm:p-5 shadow-sm flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+        <div className="space-y-1 text-xs">
+          <div className="flex items-center gap-2">
+            <Cloud className="w-4 h-4 text-sky-400" />
+            <span className="font-bold text-white">
+              Статус сквозной синхронизации с Firestore:
+            </span>
+            <span
+              className={`px-2 py-0.5 rounded font-semibold ${
+                diagnostic.status === 'connected'
+                  ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/30'
+                  : diagnostic.status === 'permission-denied'
+                  ? 'bg-rose-500/15 text-rose-300 border border-rose-500/30'
+                  : 'bg-amber-500/15 text-amber-300 border border-amber-500/30'
+              }`}
+            >
+              {diagnostic.status === 'connected'
+                ? `Активна (${diagnostic.projectId})`
+                : diagnostic.status === 'permission-denied'
+                ? 'Ошибка прав доступа'
+                : diagnostic.configured
+                ? 'Автономный кеш / проверка'
+                : 'Локальный режим (Firebase не подключён)'}
+            </span>
+          </div>
+          <p className="text-[11px] text-slate-400">
+            {diagnostic.message}{' '}
+            {diagnostic.hostname && (
+              <>
+                Текущий домен: <code className="text-sky-300 font-mono">{diagnostic.hostname}</code>
+              </>
+            )}
+          </p>
+        </div>
+        <button
+          type="button"
+          onClick={handleCheckFirestore}
+          disabled={isCheckingSync}
+          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-medium cursor-pointer shrink-0 disabled:opacity-50"
+        >
+          <RefreshCw className={`w-3.5 h-3.5 ${isCheckingSync ? 'animate-spin' : ''}`} />
+          <span>{isCheckingSync ? 'Проверка...' : 'Проверить Firestore'}</span>
+        </button>
+      </div>
+
       {/* Интеграционный сниппет для клиентских приложений */}
       <div className="bg-slate-900 border border-slate-800 rounded-2xl p-5 shadow-sm space-y-3">
-        <div className="flex items-center justify-between">
+        <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2">
             <Code2 className="w-4 h-4 text-indigo-400" />
             <h3 className="text-sm font-bold text-white">
-              Интеграция в подключаемые GitHub-приложения
+              Интеграция в подключаемые GitHub-приложения (onSnapshot + offline кеш)
             </h3>
           </div>
-          <button
-            type="button"
-            onClick={handleCopySnippet}
-            className="inline-flex items-center gap-1.5 px-3 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-medium cursor-pointer"
-          >
-            {copiedSnippet ? (
-              <Check className="w-3.5 h-3.5 text-emerald-400" />
-            ) : (
-              <Copy className="w-3.5 h-3.5" />
-            )}
-            <span>{copiedSnippet ? 'Скопировано!' : 'Скопировать'}</span>
-          </button>
+          <div className="flex items-center gap-2">
+            <select
+              aria-label="Выберите приложение для сниппета"
+              value={selectedSnippetAppId}
+              onChange={(e) => setSelectedSnippetAppId(e.target.value)}
+              className="bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-1 text-xs text-slate-200 focus:outline-none focus:border-sky-500"
+            >
+              {apps.map((a) => (
+                <option key={a.id} value={a.id}>
+                  {a.shortTitle} ({a.id})
+                </option>
+              ))}
+            </select>
+            <button
+              type="button"
+              onClick={handleCopySnippet}
+              className="inline-flex items-center gap-1.5 px-3 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-medium cursor-pointer"
+            >
+              {copiedSnippet ? (
+                <Check className="w-3.5 h-3.5 text-emerald-400" />
+              ) : (
+                <Copy className="w-3.5 h-3.5" />
+              )}
+              <span>{copiedSnippet ? 'Скопировано!' : 'Скопировать'}</span>
+            </button>
+          </div>
         </div>
 
         <pre className="bg-slate-950 border border-slate-800 rounded-xl p-3.5 text-xs text-sky-200 font-mono overflow-x-auto leading-relaxed">
@@ -431,7 +607,7 @@ if (result.success) {
           <div className="bg-slate-900 border border-slate-700 rounded-2xl max-w-lg w-full p-5 space-y-4 shadow-2xl">
             <div className="flex items-center justify-between border-b border-slate-800 pb-3">
               <div className="flex items-center gap-2">
-                <Github className="w-4 h-4 text-sky-400" />
+                <GithubIcon className="w-4 h-4 text-sky-400" />
                 <h3 className="text-sm font-bold text-white">
                   Подключение нового приложения с GitHub
                 </h3>
@@ -439,7 +615,8 @@ if (result.success) {
               <button
                 type="button"
                 onClick={() => setIsAddModalOpen(false)}
-                className="text-slate-400 hover:text-white"
+                aria-label="Закрыть окно добавления приложения"
+                className="text-slate-400 hover:text-white cursor-pointer"
               >
                 ✕
               </button>

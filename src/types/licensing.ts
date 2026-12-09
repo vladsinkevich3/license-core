@@ -160,3 +160,21 @@ export interface PaginatedLoadState {
   totalLoaded: number;
   isLoadingMore: boolean;
 }
+
+export interface LicenseStatus {
+  cipher: boolean;
+  basement: boolean;
+  anyActive: boolean;
+  isMaster: boolean;
+  masterApps: string[];
+  enabledCalculations: EnabledCalculationsMap;
+  adminRevision: number;
+  keyHash?: string;
+}
+
+export interface ChangeableFieldPreset {
+  key: string;
+  label: string;
+  placeholder?: string;
+}
+

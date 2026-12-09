@@ -9,27 +9,35 @@
  */
 
 import {
+  ActivationResult,
+  ActiveLicenseSession,
   AppId,
   BuiltInLicenseSubject,
+  CalculationKey,
   CreateUnifiedLicenseParams,
   EnabledCalculationsMap,
   LicenseScope,
+  LicenseStatus,
   LicenseSubject,
   ManagedLicenseRecord,
 } from '../types/licensing';
 import {
   ALL_CALCULATION_KEYS,
   APP_LIST,
+  CURRENT_APP_SUBJECT,
   MAX_MASTER_KEYS_PER_APP,
+  emptyEnabledCalculations,
   formatCalculationsSummary,
   getAllAppIds,
   getAllRegisteredApps,
   getAppsCoveredByLicense,
   hasAnyAccessForApp,
+  hasCalculationAccessForAppScope,
   inferEnabledCalculationsFromLegacy,
   isMasterForApp,
   normalizeEnabledCalculations,
   normalizeMasterApps,
+  resolveCalculationKeyForAppScope,
   subjectToAppId,
 } from './appRegistry';
 import { validateLicenseContacts } from './contacts';
@@ -635,3 +643,395 @@ export function updateLocalLicenseOwnerAndContacts(
   };
   writeLocalAdminLicenses(map);
 }
+
+// ============================================================================
+// Клиентская сессия, локальные снапшоты (offline-кэш) и проверка прав доступа
+// ============================================================================
+
+const SESSION_STORAGE_PREFIX = 'unified_license_active_session_v2_';
+const SNAPSHOT_STORAGE_PREFIX = 'unified_license_snapshot_v2_';
+
+export interface CachedLicenseSnapshot {
+  keyHash: string;
+  scope: LicenseScope;
+  subject: LicenseSubject;
+  pairId: string;
+  active: boolean;
+  activated: boolean;
+  locked: boolean;
+  isMaster: boolean;
+  masterApps: string[];
+  enabledCalculations: EnabledCalculationsMap;
+  adminRevision: number;
+  cipherSnapshot?: Record<string, unknown> | null;
+  basementOverrides?: Record<string, unknown> | null;
+  rawCipherPreview?: string;
+  cachedAt: string;
+}
+
+function getSessionStorageKey(subject: LicenseSubject, scope: LicenseScope): string {
+  const appId = subjectToAppId(subject);
+  return `${SESSION_STORAGE_PREFIX}${appId}_${scope}`;
+}
+
+export function cacheLicenseSnapshot(snapshot: CachedLicenseSnapshot): void {
+  const storage = getSafeStorage();
+  if (!storage || !snapshot.keyHash) return;
+  try {
+    storage.setItem(
+      `${SNAPSHOT_STORAGE_PREFIX}${snapshot.keyHash}`,
+      JSON.stringify({
+        ...snapshot,
+        cachedAt: snapshot.cachedAt || new Date().toISOString(),
+      })
+    );
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+export function getCachedLicenseSnapshot(keyHash: string): CachedLicenseSnapshot | null {
+  const storage = getSafeStorage();
+  if (!storage || !keyHash) return null;
+  try {
+    const raw = storage.getItem(`${SNAPSHOT_STORAGE_PREFIX}${keyHash}`);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as CachedLicenseSnapshot;
+    return parsed && typeof parsed === 'object' ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+export function saveActiveSession(session: ActiveLicenseSession): void {
+  const storage = getSafeStorage();
+  if (!storage) return;
+  try {
+    const key = getSessionStorageKey(session.subject, session.scope);
+    storage.setItem(key, JSON.stringify(session));
+    dispatchLicenseChangeEvent();
+  } catch {
+    // ignore
+  }
+}
+
+export function getActiveSession(
+  scope: LicenseScope,
+  subject: LicenseSubject = CURRENT_APP_SUBJECT
+): ActiveLicenseSession | null {
+  const storage = getSafeStorage();
+  if (!storage) return null;
+  try {
+    const raw = storage.getItem(getSessionStorageKey(subject, scope));
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as ActiveLicenseSession;
+    if (!parsed || !parsed.keyHash) return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+export function getAnyActiveSessionForSubject(
+  subject: LicenseSubject = CURRENT_APP_SUBJECT
+): ActiveLicenseSession | null {
+  const cipher = getActiveSession('cipher', subject);
+  if (cipher && cipher.active) return cipher;
+  const basement = getActiveSession('basement', subject);
+  if (basement && basement.active) return basement;
+  return cipher || basement || null;
+}
+
+export function getAllActiveSessionsForSubject(
+  subject: LicenseSubject = CURRENT_APP_SUBJECT
+): ActiveLicenseSession[] {
+  const list: ActiveLicenseSession[] = [];
+  const cipher = getActiveSession('cipher', subject);
+  if (cipher) list.push(cipher);
+  const basement = getActiveSession('basement', subject);
+  if (basement) list.push(basement);
+  return list;
+}
+
+export function clearLicense(
+  scope: LicenseScope,
+  subject: LicenseSubject = CURRENT_APP_SUBJECT
+): void {
+  const storage = getSafeStorage();
+  if (!storage) return;
+  storage.removeItem(getSessionStorageKey(subject, scope));
+  dispatchLicenseChangeEvent();
+}
+
+export function clearAllLicenses(subject: LicenseSubject = CURRENT_APP_SUBJECT): void {
+  const storage = getSafeStorage();
+  if (!storage) return;
+  storage.removeItem(getSessionStorageKey(subject, 'cipher'));
+  storage.removeItem(getSessionStorageKey(subject, 'basement'));
+  dispatchLicenseChangeEvent();
+}
+
+export function isMasterLicenseActive(
+  subject: LicenseSubject = CURRENT_APP_SUBJECT
+): boolean {
+  const appId = subjectToAppId(subject);
+  const sessions = getAllActiveSessionsForSubject(subject);
+  return sessions.some(
+    (s) =>
+      s.active &&
+      isMasterForApp(s.masterApps, appId, s.isMaster, s.subject)
+  );
+}
+
+export function getLicenseStatus(
+  subject: LicenseSubject = CURRENT_APP_SUBJECT
+): LicenseStatus {
+  const appId = subjectToAppId(subject);
+  const cipherSession = getActiveSession('cipher', subject);
+  const basementSession = getActiveSession('basement', subject);
+
+  const cipherValid = Boolean(
+    cipherSession &&
+      cipherSession.active &&
+      hasCalculationAccessForAppScope(
+        cipherSession.enabledCalculations,
+        cipherSession.masterApps,
+        appId,
+        'cipher',
+        cipherSession.isMaster,
+        cipherSession.subject
+      )
+  );
+
+  const basementValid = Boolean(
+    basementSession &&
+      basementSession.active &&
+      hasCalculationAccessForAppScope(
+        basementSession.enabledCalculations,
+        basementSession.masterApps,
+        appId,
+        'basement',
+        basementSession.isMaster,
+        basementSession.subject
+      )
+  );
+
+  // Для единого ключа (UNI-...) активированная сессия в cipher также открывает basement,
+  // если в enabledCalculations этого ключа включён второй расчёт или мастер-статус.
+  const unifiedAllowsBasement = Boolean(
+    cipherSession &&
+      cipherSession.active &&
+      hasCalculationAccessForAppScope(
+        cipherSession.enabledCalculations,
+        cipherSession.masterApps,
+        appId,
+        'basement',
+        cipherSession.isMaster,
+        cipherSession.subject
+      )
+  );
+
+  const unifiedAllowsCipher = Boolean(
+    basementSession &&
+      basementSession.active &&
+      hasCalculationAccessForAppScope(
+        basementSession.enabledCalculations,
+        basementSession.masterApps,
+        appId,
+        'cipher',
+        basementSession.isMaster,
+        basementSession.subject
+      )
+  );
+
+  const primary = cipherSession || basementSession;
+  const masterApps = primary?.masterApps || [];
+  const isMaster = isMasterLicenseActive(subject);
+  const enabledCalculations = primary?.enabledCalculations
+    ? normalizeEnabledCalculations(primary.enabledCalculations)
+    : emptyEnabledCalculations();
+
+  return {
+    cipher: cipherValid || unifiedAllowsCipher,
+    basement: basementValid || unifiedAllowsBasement,
+    anyActive: cipherValid || basementValid || unifiedAllowsCipher || unifiedAllowsBasement,
+    isMaster,
+    masterApps,
+    enabledCalculations,
+    adminRevision: primary?.adminRevision ?? 0,
+    keyHash: primary?.keyHash,
+  };
+}
+
+export function hasCalculationAccess(
+  calcKey: CalculationKey,
+  subject: LicenseSubject = CURRENT_APP_SUBJECT
+): boolean {
+  const appId = subjectToAppId(subject);
+  const sessions = getAllActiveSessionsForSubject(subject);
+  for (const s of sessions) {
+    if (!s.active) continue;
+    if (isMasterForApp(s.masterApps, appId, s.isMaster, s.subject)) {
+      return true;
+    }
+    if (s.enabledCalculations && s.enabledCalculations[calcKey]) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Локальная / оффлайн-активация ключа (по кешу снапшотов или локальному/встроенному реестру).
+ */
+export async function activateLicenseLocal(
+  scope: LicenseScope,
+  rawKey: string,
+  subject: LicenseSubject = CURRENT_APP_SUBJECT,
+  targetAppId?: AppId
+): Promise<ActivationResult> {
+  const trimmed = rawKey.trim().toUpperCase();
+  if (!trimmed) {
+    return { success: false, message: 'Введите ключ активации.' };
+  }
+
+  const appId = targetAppId || subjectToAppId(subject);
+  const keyHash = await hashLicenseKey(trimmed);
+
+  // 1. Проверяем локальный реестр (включает встроенные демо-ключи + созданные локально)
+  const localRecords = getAllLocalManagedLicenses();
+  const localMatch = localRecords.find(
+    (r) => r.keyHash === keyHash || r.keyCode.toUpperCase() === trimmed
+  );
+
+  // 2. Проверяем закешированный облачный снапшот (offline fallback)
+  const cachedSnap = getCachedLicenseSnapshot(keyHash);
+
+  const source = localMatch
+    ? {
+        keyHash: localMatch.keyHash,
+        active: localMatch.active,
+        locked: localMatch.locked,
+        isMaster: Boolean(localMatch.isMaster),
+        masterApps: localMatch.masterApps,
+        enabledCalculations: localMatch.enabledCalculations,
+        adminRevision: localMatch.adminRevision,
+        subject: localMatch.subject,
+        pairId: localMatch.pairId,
+        isCloud: localMatch.source === 'cloud',
+      }
+    : cachedSnap
+    ? {
+        keyHash: cachedSnap.keyHash,
+        active: cachedSnap.active,
+        locked: cachedSnap.locked,
+        isMaster: cachedSnap.isMaster,
+        masterApps: cachedSnap.masterApps,
+        enabledCalculations: cachedSnap.enabledCalculations,
+        adminRevision: cachedSnap.adminRevision,
+        subject: cachedSnap.subject,
+        pairId: cachedSnap.pairId,
+        isCloud: true,
+      }
+    : null;
+
+  if (!source) {
+    return {
+      success: false,
+      message: 'Ключ не найден в локальном реестре и кеше. Проверьте правильность ввода или подключение к сети.',
+    };
+  }
+
+  if (source.active === false) {
+    return {
+      success: false,
+      disabled: true,
+      keyHash: source.keyHash,
+      message: 'Этот ключ отключён администратором.',
+    };
+  }
+
+  const masterForThisApp = isMasterForApp(
+    source.masterApps,
+    appId,
+    source.isMaster,
+    source.subject
+  );
+
+  const scopeAllowed = hasCalculationAccessForAppScope(
+    source.enabledCalculations,
+    source.masterApps,
+    appId,
+    scope,
+    source.isMaster,
+    source.subject
+  );
+
+  if (!scopeAllowed) {
+    const anyAppAccess = hasAnyAccessForApp(
+      source.enabledCalculations,
+      source.masterApps,
+      appId,
+      source.isMaster,
+      source.subject
+    );
+    const calcKey = resolveCalculationKeyForAppScope(appId, scope);
+    return {
+      success: false,
+      missingCalculationAccess: true,
+      wrongSubject: !anyAppAccess,
+      keyHash: source.keyHash,
+      message: anyAppAccess
+        ? `Этот ключ действителен, но в его правах не включён доступ к расчёту «${calcKey || scope}».`
+        : `У этого ключа нет прав доступа к приложению «${appId}».`,
+    };
+  }
+
+  const session: ActiveLicenseSession = {
+    active: true,
+    keyHash: source.keyHash,
+    scope,
+    subject,
+    appId,
+    activatedAt: new Date().toISOString(),
+    isCloud: source.isCloud,
+    adminRevision: source.adminRevision,
+    isMaster: masterForThisApp,
+    masterApps: source.masterApps,
+    enabledCalculations: source.enabledCalculations,
+  };
+
+  saveActiveSession(session);
+  cacheLicenseSnapshot({
+    keyHash: source.keyHash,
+    scope,
+    subject,
+    pairId: source.pairId,
+    active: true,
+    activated: true,
+    locked: source.locked,
+    isMaster: masterForThisApp,
+    masterApps: source.masterApps,
+    enabledCalculations: source.enabledCalculations,
+    adminRevision: source.adminRevision,
+    cachedAt: new Date().toISOString(),
+  });
+
+  return {
+    success: true,
+    message: masterForThisApp
+      ? `Мастер-лицензия для «${appId}» активирована (локальный кеш).`
+      : 'Лицензия успешно активирована.',
+    keyHash: source.keyHash,
+    activatedScope: scope,
+    subject,
+    appId,
+    isCloud: source.isCloud,
+    locked: source.locked,
+    isMaster: masterForThisApp,
+    masterApps: source.masterApps,
+    enabledCalculations: source.enabledCalculations,
+    adminRevision: source.adminRevision,
+  };
+}
+

@@ -234,7 +234,7 @@ export const MasterLicensesView: React.FC<MasterLicensesViewProps> = ({
                     <label className="text-[11px] text-slate-400 block font-medium">
                       Назначить ещё один ключ мастером (осталось слотов: {slotsRemaining}):
                     </label>
-                    <div className="flex gap-2">
+                    <div className="flex flex-col sm:flex-row gap-2">
                       <select
                         value={currentSelectedHash}
                         onChange={(e) =>
@@ -243,7 +243,7 @@ export const MasterLicensesView: React.FC<MasterLicensesViewProps> = ({
                             [app.id]: e.target.value,
                           }))
                         }
-                        className="flex-1 bg-slate-950 border border-slate-700 rounded-xl px-2.5 py-1.5 text-xs text-white focus:outline-none focus:border-amber-500"
+                        className="w-full min-w-0 sm:flex-1 bg-slate-950 border border-slate-700 rounded-xl px-2.5 py-1.5 text-xs text-white focus:outline-none focus:border-amber-500 truncate"
                       >
                         <option value="">Выберите ключ из реестра...</option>
                         {availableKeys.map((r) => (
@@ -256,7 +256,7 @@ export const MasterLicensesView: React.FC<MasterLicensesViewProps> = ({
                         type="button"
                         disabled={!currentSelectedHash}
                         onClick={handleAddMaster}
-                        className="px-3 py-1.5 rounded-xl bg-amber-600 hover:bg-amber-500 text-white text-xs font-bold transition cursor-pointer disabled:opacity-40 shrink-0 flex items-center gap-1"
+                        className="px-3 py-1.5 rounded-xl bg-amber-600 hover:bg-amber-500 text-white text-xs font-bold transition cursor-pointer disabled:opacity-40 shrink-0 flex items-center justify-center gap-1"
                       >
                         <Plus className="w-3.5 h-3.5" />
                         <span>Назначить</span>
