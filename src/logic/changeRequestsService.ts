@@ -109,6 +109,104 @@ function tsToIso(val?: Timestamp | null): string {
   return String(val);
 }
 
+export function normalizeChangeRequestStatus(rawStatus: unknown): ChangeRequestStatus {
+  if (rawStatus === 'approved' || rawStatus === 'resolved') return 'approved';
+  if (rawStatus === 'rejected') return 'rejected';
+  return 'pending';
+}
+
+export function normalizeIncomingChangeRequestDoc(
+  id: string,
+  raw: Record<string, unknown>
+): ChangeRequestRecord {
+  const rawContact = typeof raw.requesterContact === 'string' ? raw.requesterContact.trim() : '';
+  const looksLikeTg = rawContact.startsWith('@') || rawContact.toLowerCase().includes('t.me/');
+  const telegram =
+    (typeof raw.telegram === 'string' && raw.telegram.trim()) ||
+    (looksLikeTg ? rawContact : '');
+  const phone =
+    (typeof raw.phone === 'string' && raw.phone.trim()) ||
+    (!looksLikeTg && rawContact ? rawContact : '');
+
+  const requestedChanges: ChangeRequestItem[] = [];
+  if (Array.isArray(raw.requestedChanges)) {
+    for (const item of raw.requestedChanges) {
+      if (!item || typeof item !== 'object') continue;
+      const obj = item as Record<string, unknown>;
+      requestedChanges.push({
+        fieldKey: typeof obj.fieldKey === 'string' ? obj.fieldKey : 'custom',
+        fieldLabel: typeof obj.fieldLabel === 'string' ? obj.fieldLabel : 'Параметр',
+        currentValue: typeof obj.currentValue === 'string' ? obj.currentValue : '',
+        targetValue:
+          typeof obj.targetValue === 'string'
+            ? obj.targetValue
+            : typeof obj.requestedValue === 'string'
+            ? obj.requestedValue
+            : '',
+      });
+    }
+  } else if (Array.isArray(raw.changes)) {
+    for (const item of raw.changes) {
+      if (!item || typeof item !== 'object') continue;
+      const obj = item as Record<string, unknown>;
+      requestedChanges.push({
+        fieldKey: typeof obj.fieldKey === 'string' ? obj.fieldKey : 'custom',
+        fieldLabel: typeof obj.fieldLabel === 'string' ? obj.fieldLabel : 'Параметр',
+        currentValue: typeof obj.currentValue === 'string' ? obj.currentValue : '',
+        targetValue:
+          typeof obj.requestedValue === 'string'
+            ? obj.requestedValue
+            : typeof obj.targetValue === 'string'
+            ? obj.targetValue
+            : '',
+      });
+    }
+  }
+
+  const keyHash = typeof raw.keyHash === 'string' && raw.keyHash ? raw.keyHash : null;
+  const keyPreview =
+    (typeof raw.keyPreview === 'string' && raw.keyPreview.trim()) ||
+    (keyHash ? `Ключ ${keyHash.slice(0, 8).toUpperCase()}…` : null);
+
+  const rawAppId = typeof raw.appId === 'string' && raw.appId.trim() ? raw.appId.trim() : 'thermophysics';
+
+  return {
+    id: typeof raw.id === 'string' && raw.id ? raw.id : id,
+    appId: rawAppId,
+    requesterName:
+      (typeof raw.requesterName === 'string' && raw.requesterName.trim()) || 'Пользователь',
+    telegram,
+    phone,
+    keyHash,
+    keyPreview,
+    message:
+      (typeof raw.message === 'string' && raw.message) ||
+      (typeof raw.comment === 'string' && raw.comment) ||
+      '',
+    requestedCalculations: Array.isArray(raw.requestedCalculations)
+      ? raw.requestedCalculations.filter((x): x is string => typeof x === 'string')
+      : [],
+    requestedChanges,
+    status: normalizeChangeRequestStatus(raw.status),
+    adminNote:
+      (typeof raw.adminNote === 'string' && raw.adminNote) ||
+      (typeof raw.adminComment === 'string' && raw.adminComment) ||
+      '',
+    reviewedAt: raw.reviewedAt
+      ? tsToIso(raw.reviewedAt as Timestamp | null)
+      : raw.resolvedAt
+      ? tsToIso(raw.resolvedAt as Timestamp | null)
+      : null,
+    reviewedBy:
+      (typeof raw.reviewedBy === 'string' && raw.reviewedBy) ||
+      (typeof raw.resolvedBy === 'string' && raw.resolvedBy) ||
+      null,
+    createdAt: tsToIso(raw.createdAt as Timestamp | null),
+    updatedAt: tsToIso(raw.updatedAt as Timestamp | null),
+    source: 'cloud',
+  };
+}
+
 /**
  * Чтение локальных заявок
  */
@@ -300,26 +398,10 @@ export function subscribeAdminChangeRequestsCloud(
         if (disposed) return;
         bucket.docs.clear();
         snap.docs.forEach((d) => {
-          const raw = d.data();
-          const rec: ChangeRequestRecord = {
-            id: d.id,
-            appId: raw.appId || 'thermophysics',
-            requesterName: raw.requesterName || 'Пользователь',
-            telegram: raw.telegram || '',
-            phone: raw.phone || '',
-            keyHash: raw.keyHash || null,
-            keyPreview: raw.keyPreview || null,
-            message: raw.message || '',
-            requestedCalculations: raw.requestedCalculations || [],
-            requestedChanges: raw.requestedChanges || [],
-            status: raw.status || 'pending',
-            adminNote: raw.adminNote || '',
-            reviewedAt: tsToIso(raw.reviewedAt),
-            reviewedBy: raw.reviewedBy || null,
-            createdAt: tsToIso(raw.createdAt),
-            updatedAt: tsToIso(raw.updatedAt),
-            source: 'cloud',
-          };
+          const rec = normalizeIncomingChangeRequestDoc(
+            d.id,
+            d.data() as Record<string, unknown>
+          );
           bucket.docs.set(d.id, rec);
         });
 
@@ -379,12 +461,17 @@ export async function updateChangeRequestStatus(
 
   // Облачное обновление
   if (db && auth && isSignedInAdmin(auth.currentUser)) {
+    const cleanAdminNote = adminNote.trim().slice(0, 500);
+    const reviewer = auth?.currentUser?.email || auth?.currentUser?.uid || 'admin';
     try {
       await updateDoc(doc(db, CHANGE_REQUESTS_COL, requestId), {
         status,
-        adminNote: adminNote.trim().slice(0, 500),
+        adminNote: cleanAdminNote,
+        adminComment: cleanAdminNote,
         reviewedAt: serverTimestamp(),
-        reviewedBy: auth?.currentUser?.email || auth?.currentUser?.uid || 'admin',
+        resolvedAt: serverTimestamp(),
+        reviewedBy: reviewer,
+        resolvedBy: reviewer,
         updatedAt: serverTimestamp(),
       });
     } catch (err) {

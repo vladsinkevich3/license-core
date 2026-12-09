@@ -70,9 +70,11 @@ import {
   getCachedLicenseSnapshot,
   getLicenseStatus,
   hasCalculationAccess,
+  getAllLocalManagedLicenses,
   hashLicenseKey,
   setLocalLicensesActive,
   toggleLocalMasterKeyForApp,
+  updateLocalLicenseCalculationParams,
 } from '../src/logic/licenseCore';
 import {
   getAllowedModulesList,
@@ -83,8 +85,15 @@ import {
 import {
   formatChangeRequestSummaryText,
   getLocalChangeRequests,
+  normalizeIncomingChangeRequestDoc,
   submitChangeRequest,
 } from '../src/logic/changeRequestsService';
+import {
+  patchClientFirebaseTs,
+  patchFirebaseLicenseTsStrictCentral,
+  patchLocalLicenseTsStrictCentral,
+  patchTguChangeRequestsTs,
+} from '../src/logic/githubRepoSync';
 
 beforeEach(() => {
   storage.clear();
@@ -378,4 +387,165 @@ test('getAllowedModulesList and inferLegacyScopeFromCalculations stay compatible
     'cipher'
   );
 });
+
+test('githubRepoSync self-heals broken regex artifacts and produces idempotent valid patches', () => {
+  const brokenLocal = `
+export const BUILT_IN_KEYS = [{ code: 'DEMO-1', hash: 'abc', scope: 'cipher' }];
+export function validateLocal(localRec: any) {
+  if (localRec.appDomain === 'other') {
+    return false;
+  } else /* Единый ключ Центра поддерживается во всех расчётах Экологии */;
+    }
+  return true;
+}
+`;
+  const healedLocal1 = patchLocalLicenseTsStrictCentral(brokenLocal, 'ecology');
+  const healedLocal2 = patchLocalLicenseTsStrictCentral(healedLocal1, 'ecology');
+  assert.equal(healedLocal1, healedLocal2);
+  assert.ok(!healedLocal1.includes("DEMO-1"));
+  assert.ok(!healedLocal1.includes('Экологии */;\n    }'));
+
+  const brokenFb = `
+const LICENSES_COL = 'licenses';
+interface CloudLicenseStateDoc {
+  isMaster?: boolean;
+  masterApps?: string[];
+  enabledCalculations?: Record<string, boolean>;
+  allowedModules?: Record<string, boolean>;
+  masterApps?: string[];
+  enabledCalculations?: Record<string, boolean>;
+  allowedModules?: Record<string, boolean>;
+}
+export async function activateLicenseWithCloud(scope: any, key: string) {
+  if (false) {
+    return {
+      success: false,
+      message: 'Для этого ключа не открыт доступ к выбранному расчёту в Едином Центре Лицензий.',
+    };
+  }», а не «\${SCOPES_INFO[scope].title}».
+    };
+  }
+  const extra = \`Keep \${SCOPES_INFO[scope].title} safe\`;
+  return { success: true };
+}
+export async function syncLockToCloud() {}
+`;
+  const healedFb1 = patchFirebaseLicenseTsStrictCentral(brokenFb, 'ecology');
+  const healedFb2 = patchFirebaseLicenseTsStrictCentral(healedFb1, 'ecology');
+  assert.equal(healedFb1, healedFb2);
+  assert.ok(!healedFb1.includes('}», а не «'));
+  assert.ok(healedFb1.includes('Keep ${SCOPES_INFO[scope].title} safe'));
+  assert.ok(healedFb1.includes('CENTRAL_ADMIN_DEEPLINK_HELPER_V1'));
+
+  const updatedFirebaseTs = patchClientFirebaseTs(
+    `export const ADMIN_EMAIL = 'vladsinkevich3@gmail.com';
+export function isSignedInAdmin(user: any): boolean {
+  return user?.email === ADMIN_EMAIL;
+}`
+  );
+  assert.ok(updatedFirebaseTs.includes('vladautodesk2024@gmail.com'));
+  assert.ok(updatedFirebaseTs.includes('vladantigravity05122026@gmail.com'));
+  assert.ok(updatedFirebaseTs.includes('ADMIN_EMAILS.some'));
+});
+
+test('patchTguChangeRequestsTs & normalizeIncomingChangeRequestDoc unify all 3 apps', () => {
+  const tguSource = `
+const payload: Record<string, unknown> = {
+  id,
+  status: 'new',
+};
+return {
+  status:
+    data.status === 'in_progress' ||
+    data.status === 'resolved' ||
+    data.status === 'rejected'
+      ? data.status
+      : 'new',
+  adminComment: typeof data.adminComment === 'string' ? data.adminComment : undefined,
+  resolvedBy: typeof data.resolvedBy === 'string' ? data.resolvedBy : undefined,
+  resolvedAt: tsToIso(data.resolvedAt as Timestamp | null | undefined),
+};
+`;
+  const patchedTgu = patchTguChangeRequestsTs(tguSource);
+  assert.ok(patchedTgu.includes("status: 'pending'"));
+  assert.ok(patchedTgu.includes("data.status === 'approved'"));
+  assert.ok(patchedTgu.includes('data.adminNote'));
+
+  const tpDoc = normalizeIncomingChangeRequestDoc('req_tp_1', {
+    appId: 'thermophysics',
+    requesterName: 'Сидоров А.А.',
+    requesterContact: '@sidorov_tf',
+    comment: 'Нужен подвал',
+    status: 'pending',
+    changes: [
+      {
+        fieldKey: 'cityCode',
+        fieldLabel: 'Город',
+        currentValue: 'Минск',
+        requestedValue: 'Брест',
+      },
+    ],
+  });
+  assert.equal(tpDoc.telegram, '@sidorov_tf');
+  assert.equal(tpDoc.message, 'Нужен подвал');
+  assert.equal(tpDoc.requestedChanges?.[0].targetValue, 'Брест');
+
+  const tguDoc = normalizeIncomingChangeRequestDoc('req_tgu_1', {
+    appId: 'tgu',
+    requesterName: 'Козлов К.К.',
+    status: 'resolved',
+    adminComment: 'Обновлено',
+  });
+  assert.equal(tguDoc.status, 'approved');
+  assert.equal(tguDoc.adminNote, 'Обновлено');
+});
+
+test('updateLocalLicenseCalculationParams edits arbitrary parameters, toggles lock, and logs audit trail', async () => {
+  const created = await createUnifiedLicenseLocal({
+    ownerName: 'Студент ТГУ',
+    enabledCalculations: { tgu_1: true },
+  });
+
+  updateLocalLicenseCalculationParams(created.keyHash, {
+    rawCipherPreview: 'Шифр 42, ДЕ-25-14 ГМ (β=1, θух=140°C)',
+    cipherSnapshot: {
+      boilerId: 'ДЕ-25-14 ГМ',
+      fuelCode: '31',
+      exitGasTempC: 140,
+      loadRatio: 1,
+    },
+    basementOverrides: { customFactor: 1.15 },
+    locked: true,
+    actionLabel: 'Сохранение параметров',
+    details: 'Задан котёл ДЕ-25-14 ГМ и θух=140°C',
+  });
+
+  let updated = getAllLocalManagedLicenses().find((r) => r.keyHash === created.keyHash);
+  assert.ok(updated);
+  assert.equal(updated.locked, true);
+  assert.equal(updated.adminRevision, 1);
+  assert.equal(updated.rawCipherPreview, 'Шифр 42, ДЕ-25-14 ГМ (β=1, θух=140°C)');
+  assert.equal(updated.cipherSnapshot?.exitGasTempC, 140);
+  assert.equal(updated.basementOverrides?.customFactor, 1.15);
+  assert.equal(updated.auditLog?.length, 1);
+
+  updateLocalLicenseCalculationParams(created.keyHash, {
+    locked: false,
+    cipherSnapshot: {
+      boilerId: 'ДЕ-25-14 ГМ',
+      fuelCode: '31',
+      exitGasTempC: 155,
+      loadRatio: 0.9,
+    },
+    actionLabel: 'Снятие фиксации',
+    details: 'Снята фиксация и изменена температура уходящих газов',
+  });
+
+  updated = getAllLocalManagedLicenses().find((r) => r.keyHash === created.keyHash);
+  assert.equal(updated?.locked, false);
+  assert.equal(updated?.adminRevision, 2);
+  assert.equal(updated?.cipherSnapshot?.exitGasTempC, 155);
+  assert.equal(updated?.auditLog?.length, 2);
+});
+
 

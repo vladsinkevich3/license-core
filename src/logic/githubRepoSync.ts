@@ -1,7 +1,11 @@
 /**
  * @license
  * SPDX-License-Identifier: Apache-2.0
- * Автоматический анализатор и патчер GitHub-репозиториев
+ * Автоматический анализатор и патчер GitHub-репозиториев:
+ * - Переводит приложения Теплофизика, Экология и ТГУ на строгую проверку через Единый Центр
+ * - Чинит и автовосстанавливает синтаксис после устаревших regex-правок (Vite / Rollup / TSC)
+ * - Синхронизирует рабочий модуль заявок на изменение (change_requests) во всех 3 приложениях
+ * - Встраивает поддержку прямого перехода ?autoKey=...&adminMode=true из панели администратора
  */
 
 import { FirebaseAppletConfig } from '../firebase';
@@ -51,6 +55,12 @@ export interface RepoActionExecutionResult {
 }
 
 export const HUB_GITHUB_REPO = 'vladsinkevich3/license-core';
+
+const ALLOWED_ADMIN_EMAILS_LIST = [
+  'vladsinkevich3@gmail.com',
+  'vladautodesk2024@gmail.com',
+  'vladantigravity05122026@gmail.com',
+];
 
 export function getRepoTargetsForSync(): RepoTargetSpec[] {
   const registered = getAllRegisteredApps();
@@ -181,7 +191,249 @@ export default defineConfig({
   return original;
 }
 
-function getAppCalcMappingSnippet(appId: string): { calc1: string; calc2: string; mod1: string; mod2: string } {
+// ============================================================================
+// Лексер / сканер сбалансированных скобок (безопасен при шаблонных строках ${...})
+// ============================================================================
+
+function findMatchingDelim(source: string, openIdx: number, openChar: '{' | '[', closeChar: '}' | ']'): number {
+  if (openIdx < 0 || source[openIdx] !== openChar) return -1;
+
+  type LexState =
+    | { kind: 'code' }
+    | { kind: 'single' }
+    | { kind: 'double' }
+    | { kind: 'line_comment' }
+    | { kind: 'block_comment' }
+    | { kind: 'template' }
+    | { kind: 'template_expr'; braceDepth: number };
+
+  const stack: LexState[] = [{ kind: 'code' }];
+  let depth = 0;
+
+  for (let i = openIdx; i < source.length; i++) {
+    const ch = source[i];
+    const next = source[i + 1] || '';
+    const top = stack[stack.length - 1];
+
+    if (top.kind === 'line_comment') {
+      if (ch === '\n') stack.pop();
+      continue;
+    }
+
+    if (top.kind === 'block_comment') {
+      if (ch === '*' && next === '/') {
+        stack.pop();
+        i++;
+      }
+      continue;
+    }
+
+    if (top.kind === 'single') {
+      if (ch === '\\') {
+        i++;
+        continue;
+      }
+      if (ch === "'") stack.pop();
+      continue;
+    }
+
+    if (top.kind === 'double') {
+      if (ch === '\\') {
+        i++;
+        continue;
+      }
+      if (ch === '"') stack.pop();
+      continue;
+    }
+
+    if (top.kind === 'template') {
+      if (ch === '\\') {
+        i++;
+        continue;
+      }
+      if (ch === '`') {
+        stack.pop();
+        continue;
+      }
+      if (ch === '$' && next === '{') {
+        stack.push({ kind: 'template_expr', braceDepth: 0 });
+        i++;
+        continue;
+      }
+      continue;
+    }
+
+    // top is 'code' or 'template_expr'
+    if (ch === '/' && next === '/') {
+      stack.push({ kind: 'line_comment' });
+      i++;
+      continue;
+    }
+    if (ch === '/' && next === '*') {
+      stack.push({ kind: 'block_comment' });
+      i++;
+      continue;
+    }
+    if (ch === "'") {
+      stack.push({ kind: 'single' });
+      continue;
+    }
+    if (ch === '"') {
+      stack.push({ kind: 'double' });
+      continue;
+    }
+    if (ch === '`') {
+      stack.push({ kind: 'template' });
+      continue;
+    }
+
+    if (top.kind === 'template_expr') {
+      if (ch === '{') {
+        top.braceDepth++;
+      } else if (ch === '}') {
+        if (top.braceDepth === 0) {
+          stack.pop(); // return to 'template'
+        } else {
+          top.braceDepth--;
+        }
+      }
+      continue;
+    }
+
+    if (ch === openChar) {
+      depth++;
+    } else if (ch === closeChar) {
+      depth--;
+      if (depth === 0) {
+        return i;
+      }
+    }
+  }
+
+  return -1;
+}
+
+function findMatchingParen(source: string, openParenIdx: number): number {
+  if (openParenIdx < 0 || source[openParenIdx] !== '(') return -1;
+  let depth = 0;
+  let quote: string | null = null;
+  for (let i = openParenIdx; i < source.length; i++) {
+    const ch = source[i];
+    if (quote) {
+      if (ch === '\\') {
+        i++;
+        continue;
+      }
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === "'" || ch === '"' || ch === '`') {
+      quote = ch;
+      continue;
+    }
+    if (ch === '(') depth++;
+    else if (ch === ')') {
+      depth--;
+      if (depth === 0) return i;
+    }
+  }
+  return -1;
+}
+
+function replaceIfConditionBlock(
+  source: string,
+  headerRegex: RegExp,
+  replacement: string
+): string {
+  let cursor = 0;
+  let result = '';
+
+  while (cursor < source.length) {
+    const slice = source.slice(cursor);
+    const match = slice.match(headerRegex);
+    if (!match || match.index === undefined) {
+      result += slice;
+      break;
+    }
+
+    const matchStart = cursor + match.index;
+    const parenIdx = source.indexOf('(', matchStart);
+    const parenEnd = parenIdx !== -1 ? findMatchingParen(source, parenIdx) : -1;
+    if (parenEnd === -1) {
+      result += source.slice(cursor, matchStart + match[0].length);
+      cursor = matchStart + match[0].length;
+      continue;
+    }
+
+    let braceStart = parenEnd + 1;
+    while (braceStart < source.length && /\s/.test(source[braceStart])) {
+      braceStart++;
+    }
+    if (source[braceStart] !== '{') {
+      result += source.slice(cursor, matchStart + match[0].length);
+      cursor = matchStart + match[0].length;
+      continue;
+    }
+
+    const braceEnd = findMatchingDelim(source, braceStart, '{', '}');
+    if (braceEnd === -1) {
+      result += source.slice(cursor);
+      break;
+    }
+
+    result += source.slice(cursor, matchStart) + replacement;
+    cursor = braceEnd + 1;
+  }
+
+  return result;
+}
+
+function replaceFunctionBlock(
+  source: string,
+  signatureRegex: RegExp,
+  replacement: string
+): string {
+  const match = source.match(signatureRegex);
+  if (!match || match.index === undefined) return source;
+  const startIdx = match.index;
+  // Find body opening brace: after parameter list ')' and optional return type
+  const parenIdx = source.indexOf('(', startIdx);
+  const parenEnd = parenIdx !== -1 ? findMatchingParen(source, parenIdx) : -1;
+  if (parenEnd === -1) return source;
+  // Find the first '{' at top-level after parenEnd (skipping return type annotations with '{ ... }')
+  let braceStart = -1;
+  let angleOrTypeDepth = 0;
+  for (let i = parenEnd + 1; i < source.length; i++) {
+    const ch = source[i];
+    if (ch === '<') angleOrTypeDepth++;
+    else if (ch === '>' && angleOrTypeDepth > 0) angleOrTypeDepth--;
+    else if (ch === '{') {
+      // Check if previous non-space char is ':' (return type object literal like `{ allowed: boolean }`)
+      let j = i - 1;
+      while (j > parenEnd && /\s/.test(source[j])) j--;
+      if (source[j] === ':' || source[j] === '|') {
+        const typeEnd = findMatchingDelim(source, i, '{', '}');
+        if (typeEnd !== -1) {
+          i = typeEnd;
+          continue;
+        }
+      }
+      braceStart = i;
+      break;
+    }
+  }
+  if (braceStart === -1) return source;
+  const braceEnd = findMatchingDelim(source, braceStart, '{', '}');
+  if (braceEnd === -1) return source;
+  return `${source.slice(0, startIdx)}${replacement}${source.slice(braceEnd + 1)}`;
+}
+
+function getAppCalcMappingSnippet(appId: string): {
+  calc1: string;
+  calc2: string;
+  mod1: string;
+  mod2: string;
+} {
   if (appId === 'ecology') {
     return { calc1: 'ecology_1', calc2: 'ecology_2', mod1: 'calc_3', mod2: 'calc_4' };
   }
@@ -191,40 +443,64 @@ function getAppCalcMappingSnippet(appId: string): { calc1: string; calc2: string
   return { calc1: 'thermophysics_1', calc2: 'thermophysics_2', mod1: 'calc_1', mod2: 'calc_2' };
 }
 
+function ensureNamedImports(
+  source: string,
+  modulePath: string,
+  names: string[]
+): string {
+  const escaped = modulePath.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const importRegex = new RegExp(
+    `import\\s*\\{([\\s\\S]*?)\\}\\s*from\\s*['"]${escaped}['"];?`
+  );
+  const match = source.match(importRegex);
+  if (match && match.index !== undefined) {
+    const existingBody = match[1];
+    const existingNames = existingBody
+      .split(',')
+      .map((s) => s.trim().split(/\s+as\s+/)[0].trim())
+      .filter(Boolean);
+    const missing = names.filter((n) => !existingNames.includes(n));
+    if (missing.length === 0) return source;
+    const isMultiLine = existingBody.includes('\n');
+    const trimmed = existingBody.trimEnd().replace(/,\s*$/, '');
+    const updatedBody = isMultiLine
+      ? `${trimmed},\n  ${missing.join(',\n  ')},\n`
+      : `${trimmed}, ${missing.join(', ')}`;
+    return source.replace(
+      importRegex,
+      `import {${isMultiLine ? '' : ' '}${updatedBody.trimStart()}${isMultiLine ? '' : ' '}} from '${modulePath}';`
+    );
+  }
+
+  // Insert right after last top-level import
+  const importLine = `import { ${names.join(', ')} } from '${modulePath}';\n`;
+  const lastImportMatch = [...source.matchAll(/^import[\s\S]*?from\s+['"][^'"]+['"];?[ \t]*\n/gm)].pop();
+  if (lastImportMatch && lastImportMatch.index !== undefined) {
+    const insertAt = lastImportMatch.index + lastImportMatch[0].length;
+    return `${source.slice(0, insertAt)}${importLine}${source.slice(insertAt)}`;
+  }
+  return `${importLine}${source}`;
+}
+
+// ============================================================================
+// Патчинг src/logic/license.ts (с авто-восстановлением после прошлых regex-ошибок)
+// ============================================================================
+
 export function patchLocalLicenseTsStrictCentral(original: string, appId: string): string {
   let next = original;
+
+  // 1. Безопасная очистка BUILT_IN_KEYS через сбалансированные скобки
   const builtInMatch = next.match(/export const BUILT_IN_KEYS[^=]*=\s*\[/);
-  if (builtInMatch && builtInMatch.index !== undefined) {
+  if (
+    builtInMatch &&
+    builtInMatch.index !== undefined &&
+    !next.includes('очищено: строгая проверка через Единый Центр')
+  ) {
     const startIdx = builtInMatch.index;
     const eqIdx = next.indexOf('=', startIdx);
     const eqBracketIdx = eqIdx !== -1 ? next.indexOf('[', eqIdx) : -1;
     if (eqBracketIdx !== -1) {
-      let depth = 0;
-      let endIdx = -1;
-      let quote: string | null = null;
-      for (let i = eqBracketIdx; i < next.length; i++) {
-        const ch = next[i];
-        if (quote) {
-          if (ch === '\\') {
-            i++;
-            continue;
-          }
-          if (ch === quote) quote = null;
-          continue;
-        }
-        if (ch === "'" || ch === '"' || ch === '`') {
-          quote = ch;
-          continue;
-        }
-        if (ch === '[') depth++;
-        else if (ch === ']') {
-          depth--;
-          if (depth === 0) {
-            endIdx = i;
-            break;
-          }
-        }
-      }
+      const endIdx = findMatchingDelim(next, eqBracketIdx, '[', ']');
       if (endIdx !== -1) {
         const before = next.slice(0, eqBracketIdx);
         const after = next.slice(endIdx + 1);
@@ -233,9 +509,18 @@ export function patchLocalLicenseTsStrictCentral(original: string, appId: string
     }
   }
 
+  // 2. Авто-лечение сломанного блока из прошлой версии патчера:
+  //    /* Единый ключ Центра поддерживается во всех расчётах Экологии */;\n    }
+  next = next.replace(
+    /\/\*\s*Единый ключ Центра поддерживается во всех расчётах Экологии\s*\*\/\s*;?[ \t]*\n[ \t]*\}/g,
+    '/* Единый ключ Центра поддерживается во всех расчётах Экологии */'
+  );
+
+  // 3. Безопасная замена неповреждённого блока appDomain === 'teplofizika'
   if (appId === 'ecology') {
-    next = next.replace(
-      /if\s*\(\s*localRec\.appDomain\s*===\s*'teplofizika'\s*\)\s*\{[\s\S]*?\n\s*\}/g,
+    next = replaceIfConditionBlock(
+      next,
+      /if\s*\(\s*localRec\.appDomain\s*===\s*'teplofizika'\s*\)/,
       `/* Единый ключ Центра поддерживается во всех расчётах Экологии */`
     );
   }
@@ -243,14 +528,215 @@ export function patchLocalLicenseTsStrictCentral(original: string, appId: string
   return next;
 }
 
+// ============================================================================
+// Патчинг src/logic/firebaseLicense.ts
+// ============================================================================
+
+function buildAdminDeepLinkHelperSnippet(appId: string): string {
+  const safeAppId = (appId || 'thermophysics').replace(/[^a-zA-Z0-9_-]/g, '');
+  return `
+// CENTRAL_ADMIN_DEEPLINK_HELPER_V1
+export interface CentralAdminLoadedKey {
+  keyHash: string;
+  keyCode: string;
+  pairId: string;
+  ownerName: string;
+  notes?: string;
+  locked: boolean;
+  adminRevision: number;
+  rawCipherPreview?: string;
+  cipherSnapshot?: unknown;
+  basementOverrides?: unknown;
+  active: boolean;
+  isAdminSignedIn: boolean;
+}
+
+export async function loadCentralLicenseByKeyForAdmin(
+  rawKey: string
+): Promise<CentralAdminLoadedKey | null> {
+  const trimmed = rawKey.trim().toUpperCase();
+  if (!trimmed || !db) return null;
+  const keyHash = await hashLicenseKey(trimmed);
+  if (!keyHash) return null;
+
+  const snap = await getDoc(doc(db, LICENSES_COL, keyHash));
+  if (!snap.exists()) return null;
+  const data = snap.data() as CloudLicenseStateDoc;
+
+  const isAdminSignedIn = Boolean(auth?.currentUser && isSignedInAdmin(auth.currentUser));
+  let ownerName =
+    (data.cipherSnapshot &&
+      typeof data.cipherSnapshot === 'object' &&
+      'studentName' in data.cipherSnapshot &&
+      typeof (data.cipherSnapshot as Record<string, unknown>).studentName === 'string' &&
+      ((data.cipherSnapshot as Record<string, unknown>).studentName as string).trim()) ||
+    '';
+  let notes = '';
+
+  if (isAdminSignedIn) {
+    try {
+      const metaSnap = await getDoc(doc(db, ADMIN_LICENSES_COL, keyHash));
+      if (metaSnap.exists()) {
+        const meta = metaSnap.data() as CloudAdminLicenseMetaDoc;
+        if (meta.ownerName) ownerName = meta.ownerName;
+        if (meta.notes) notes = meta.notes;
+      }
+    } catch {
+      // ignore if meta read skipped
+    }
+  }
+
+  return {
+    keyHash,
+    keyCode: trimmed,
+    pairId: data.pairId || keyHash.slice(0, 12),
+    ownerName: ownerName || \`Ключ \${trimmed} (${safeAppId})\`,
+    notes,
+    locked: Boolean(data.locked),
+    adminRevision: typeof data.adminRevision === 'number' ? data.adminRevision : 0,
+    rawCipherPreview: data.rawCipherPreview || '',
+    cipherSnapshot: data.cipherSnapshot ?? null,
+    basementOverrides: data.basementOverrides ?? null,
+    active: data.active !== false,
+    isAdminSignedIn,
+  };
+}
+`;
+}
+
+function patchTeplofizSubmitChangeRequestCloud(source: string): string {
+  if (
+    !source.includes('export async function submitChangeRequestCloud') ||
+    source.includes("appId: 'thermophysics'")
+  ) {
+    return source;
+  }
+
+  const fnStart = source.indexOf('export async function submitChangeRequestCloud');
+  const nextExport = source.indexOf('export ', fnStart + 20);
+  if (fnStart === -1 || nextExport === -1) return source;
+
+  let fnBody = source.slice(fnStart, nextExport);
+
+  fnBody = fnBody.replace(
+    /if\s*\(\s*!cloudPairId\s*\)\s*\{\s*\n\s*return\s*\{\s*syncedToCloud:\s*false,\s*id,\s*reason:\s*'not_in_cloud'\s*\};\s*\n\s*\}/,
+    `const resolvedPairId = cloudPairId || input.pairId || input.keyHash.slice(0, 12);`
+  );
+  fnBody = fnBody.replace(/pairId:\s*cloudPairId,/g, 'pairId: resolvedPairId,');
+
+  // Заполняем все поля совместимые с Единым Центром (appId, requesterName, requestedChanges, message, contacts)
+  fnBody = fnBody.replace(
+    /const cleanContact = \(input\.requesterContact \?\? ''\)\.trim\(\)\.slice\(0, 100\);\s*\n\s*const cleanComment = \(input\.comment \?\? ''\)\.trim\(\)\.slice\(0, 500\);\s*\n\s*if \(cleanName\) payload\.requesterName = cleanName;\s*\n\s*if \(cleanContact\) payload\.requesterContact = cleanContact;\s*\n\s*if \(cleanComment\) payload\.comment = cleanComment;/,
+    `const cleanContact = (input.requesterContact ?? '').trim().slice(0, 100);
+  const cleanComment = (input.comment ?? '').trim().slice(0, 500);
+  const looksLikeTg = cleanContact.startsWith('@') || cleanContact.toLowerCase().includes('t.me/');
+  payload.appId = 'thermophysics';
+  payload.requesterName = cleanName || 'Пользователь';
+  payload.keyPreview = \`Ключ \${input.keyHash.slice(0, 8).toUpperCase()}…\`;
+  payload.requestedChanges = cleanChanges.map((c) => ({
+    fieldKey: c.fieldKey,
+    fieldLabel: c.fieldLabel,
+    currentValue: c.currentValue || '',
+    targetValue: c.requestedValue,
+  }));
+  payload.message = cleanComment;
+  if (cleanContact) {
+    payload.requesterContact = cleanContact;
+    if (looksLikeTg) payload.telegram = cleanContact;
+    else payload.phone = cleanContact;
+  }
+  if (cleanComment) payload.comment = cleanComment;`
+  );
+
+  return `${source.slice(0, fnStart)}${fnBody}${source.slice(nextExport)}`;
+}
+
 export function patchFirebaseLicenseTsStrictCentral(original: string, appId: string): string {
   const safeAppId = (appId || 'thermophysics').replace(/[^a-zA-Z0-9_-]/g, '');
   const mapping = getAppCalcMappingSnippet(safeAppId);
   let next = original;
 
-  const helperMarker = 'CENTRAL_STRICT_ACCESS_HELPER_V1';
-  if (!next.includes(helperMarker)) {
-    const helperCode = `
+  // Определяем, является ли файл уже нативно-единым (как TGU-lock)
+  const isNativeUnified =
+    next.includes('normalizeEnabledCalculations') && next.includes('hasAnyAccessForApp');
+
+  if (isNativeUnified) {
+    // 1. Удаляем лишний ранее вставленный helper hasCentralGranularAccess, если он есть
+    if (next.includes('// CENTRAL_STRICT_ACCESS_HELPER_V1')) {
+      next = replaceFunctionBlock(
+        next,
+        /\/\/\s*CENTRAL_STRICT_ACCESS_HELPER_V1\s*\n\s*function\s+hasCentralGranularAccess/,
+        ''
+      );
+    }
+
+    // 2. Удаляем дублированные поля из CloudLicenseStateDoc (приведшие к конфликту типов в TGU-lock)
+    next = next.replace(
+      /isMaster\?:\s*boolean;\s*\n\s*masterApps\?:\s*string\[\];\s*\n\s*enabledCalculations\?:\s*Record<string,\s*boolean>;\s*\n\s*allowedModules\?:\s*Record<string,\s*boolean>;\s*\n(\s*masterApps\?:)/g,
+      'isMaster?: boolean;\n$1'
+    );
+
+    // 3. Гарантируем строгую централизованную проверку без fallback на BUILT_IN_KEYS
+    const actStart = next.indexOf('export async function activateLicenseWithCloud');
+    const syncStart = next.indexOf('export async function syncLockToCloud');
+    if (actStart !== -1 && syncStart !== -1) {
+      let actBody = next.slice(actStart, syncStart);
+
+      actBody = actBody.replace(
+        /if\s*\(\s*VALID_HASHES\[scope\]\.has\(keyHash\)\s*\|\|\s*BUILT_IN_KEYS\.some\([^\n]*\)\s*\)\s*\{[\s\S]*?return activateLicenseLocal\([^)]*\);\s*\}/g,
+        `if (getSavedKeySnapshot(keyHash)) {
+          return activateLicenseLocal(scope, trimmed, expectedSubject);
+        }`
+      );
+
+      actBody = actBody.replace(
+        /const localAttempt\s*=\s*await activateLicenseLocal\(scope,\s*trimmed,\s*expectedSubject\);/g,
+        `const localAttempt = getSavedKeySnapshot(keyHash)
+        ? await activateLicenseLocal(scope, trimmed, expectedSubject)
+        : ({
+            success: false,
+            message: 'Ключ не найден в локальном кеше. Подключитесь к интернету для проверки в Едином Центре.',
+          } as Awaited<ReturnType<typeof activateLicenseLocal>>);`
+      );
+
+      if (!actBody.includes('STRICT_CENTRAL_MISS_RETURN')) {
+        actBody = actBody.replace(
+          /\/\/\s*Запасной путь:[^\n]*\n\s*return activateLicenseLocal\([^)]*\);/,
+          `// STRICT_CENTRAL_MISS_RETURN: локальные встроенные ключи отключены
+  return {
+    success: false,
+    message: 'Ключ не найден в Едином Центре Лицензий. Проверьте правильность ключа или подключение к интернету.',
+  };`
+        );
+      }
+
+      next = `${next.slice(0, actStart)}${actBody}${next.slice(syncStart)}`;
+    }
+  } else {
+    // Legacy-репозитории (E-c-o-l-o-g-y-lock и teplofiz-lock)
+
+    // 1. Авто-лечение сломанного блока /* Единый ключ Центра поддерживается напрямую... */;\n        }
+    next = next.replace(
+      /\/\*\s*Единый ключ Центра поддерживается напрямую через enabledCalculations\/masterApps\s*\*\/\s*;?[ \t]*\n[ \t]*\}/g,
+      '/* Единый ключ Центра поддерживается напрямую через enabledCalculations/masterApps */'
+    );
+
+    // 2. Авто-лечение сломанного хвоста «», а не «${SCOPES_INFO[scope].title}».» от прошлой небалансной regex-замены
+    next = next.replace(
+      /(\bmessage:\s*['"]Для этого ключа не открыт доступ к выбранному расчёту в Едином Центре Лицензий\.['"],?\s*\n\s*\};\s*\n\s*\})[ \t]*»,[^\n]*SCOPES_INFO\[scope\]\.title[^\n]*\n\s*\};\s*\n\s*\}/g,
+      '$1'
+    );
+
+    // 3. Дедупликация полей в CloudLicenseStateDoc, если они были вставлены дважды
+    next = next.replace(
+      /(masterApps\?:\s*string\[\];\s*\n\s*enabledCalculations\?:\s*Record<string,\s*boolean>;\s*\n\s*allowedModules\?:\s*Record<string,\s*boolean>;\s*\n)\s*masterApps\?:\s*string\[\];\s*\n\s*enabledCalculations\?:\s*Record<string,\s*boolean>;\s*\n\s*allowedModules\?:\s*Record<string,\s*boolean>;\s*\n/g,
+      '$1'
+    );
+
+    // 4. Вставка helper hasCentralGranularAccess
+    const helperMarker = 'CENTRAL_STRICT_ACCESS_HELPER_V1';
+    if (!next.includes(helperMarker)) {
+      const helperCode = `
 // ${helperMarker}
 function hasCentralGranularAccess(
   data: Record<string, unknown>,
@@ -300,134 +786,1071 @@ function hasCentralGranularAccess(
   };
 }
 `;
-    const colAnchor = next.indexOf("const LICENSES_COL = 'licenses';");
-    if (colAnchor !== -1) {
-      next = `${next.slice(0, colAnchor)}${helperCode}\n${next.slice(colAnchor)}`;
-    } else {
-      next = `${helperCode}\n${next}`;
+      const colAnchor = next.indexOf("const LICENSES_COL = 'licenses';");
+      if (colAnchor !== -1) {
+        next = `${next.slice(0, colAnchor)}${helperCode}\n${next.slice(colAnchor)}`;
+      } else {
+        next = `${helperCode}\n${next}`;
+      }
     }
-  }
 
-  next = next.replace(
-    /if\s*\(\s*data\.appDomain\s*===\s*'teplofizika'\s*\)\s*\{[\s\S]*?\n\s*\}/g,
-    `/* Единый ключ Центра поддерживается напрямую через enabledCalculations/masterApps */`
-  );
-
-  if (!next.includes('masterApps?: string[]')) {
-    next = next.replace(
-      /isMaster\?:\s*boolean;/,
-      `isMaster?: boolean;\n  masterApps?: string[];\n  enabledCalculations?: Record<string, boolean>;\n  allowedModules?: Record<string, boolean>;`
+    // 5. Безопасная замена блока data.appDomain === 'teplofizika'
+    next = replaceIfConditionBlock(
+      next,
+      /if\s*\(\s*data\.appDomain\s*===\s*'teplofizika'\s*\)/,
+      `/* Единый ключ Центра поддерживается напрямую через enabledCalculations/masterApps */`
     );
-  }
 
-  next = next.replace(
-    /const isKeyMaster\s*=\s*Boolean\(data\.isMaster\);\s*if\s*\(data\.active\s*===\s*false\)\s*\{([\s\S]*?)\}\s*(?:if\s*\(data\.scope\s*!==\s*scope\s*&&\s*!isKeyMaster\)\s*\{[\s\S]*?\}|[\s\S]*?SCOPES_INFO[\s\S]*?\})/,
-    `const centralAccess = hasCentralGranularAccess(data as unknown as Record<string, unknown>, scope);
-        const isKeyMaster = centralAccess.isMasterForApp;
-        if (data.active === false) {$1}
-        if (!centralAccess.allowed) {
+    // 6. Поля в CloudLicenseStateDoc
+    if (!next.includes('masterApps?:')) {
+      next = next.replace(
+        /isMaster\?:\s*boolean;/,
+        `isMaster?: boolean;\n  masterApps?: string[];\n  enabledCalculations?: Record<string, boolean>;\n  allowedModules?: Record<string, boolean>;`
+      );
+    }
+
+    // 7. Безопасная замена старой проверки isKeyMaster / active / scope
+    if (next.includes('const isKeyMaster = Boolean(data.isMaster);')) {
+      next = next.replace(
+        'const isKeyMaster = Boolean(data.isMaster);',
+        `const centralAccess = hasCentralGranularAccess(data as unknown as Record<string, unknown>, scope);\n        const isKeyMaster = centralAccess.isMasterForApp;`
+      );
+    }
+    next = replaceIfConditionBlock(
+      next,
+      /if\s*\(\s*data\.scope\s*!==\s*scope\s*&&\s*!isKeyMaster\s*\)/,
+      `if (!centralAccess.allowed) {
           return {
             success: false,
             message: 'Для этого ключа не открыт доступ к выбранному расчёту в Едином Центре Лицензий.',
           };
         }`
-  );
-
-  const actStart = next.indexOf('export async function activateLicenseWithCloud');
-  const syncStart = next.indexOf('export async function syncLockToCloud');
-  if (actStart !== -1 && syncStart !== -1 && !next.includes('STRICT_CENTRAL_MISS_RETURN')) {
-    let actBody = next.slice(actStart, syncStart);
-
-    actBody = actBody.replace(
-      /const targetScope:\s*string\s*=\s*data\.scope;/g,
-      'const targetScope: string = scope;'
     );
 
-    actBody = actBody.replace(
-      /if\s*\(\s*VALID_HASHES\[scope\]\.has\(keyHash\)\s*\|\|\s*BUILT_IN_KEYS\.some\([^\n]*\)\s*\)\s*\{[\s\S]*?return activateLicenseLocal\([^)]*\);\s*\}/g,
-      `if (getSavedKeySnapshot(keyHash)) {
+    // 8. Исправление activateLicenseWithCloud
+    const actStart = next.indexOf('export async function activateLicenseWithCloud');
+    const syncStart = next.indexOf('export async function syncLockToCloud');
+    if (actStart !== -1 && syncStart !== -1) {
+      let actBody = next.slice(actStart, syncStart);
+
+      // Фикс master targetScope и одновременной активации cipher + basement для мастер-ключа
+      actBody = actBody.replace(
+        /const targetScope:\s*(?:LicenseScope|string)\s*=\s*data\.scope;/g,
+        'const targetScope: LicenseScope = scope;'
+      );
+
+      if (!actBody.includes('CENTRAL_MASTER_BOTH_SCOPES_V1')) {
+        actBody = actBody.replace(
+          /saveActiveLicenseSession\(targetScope,\s*keyHash,\s*\{([\s\S]*?)\}\);/,
+          `// CENTRAL_MASTER_BOTH_SCOPES_V1: мастер открывает обе области приложения
+          saveActiveLicenseSession('cipher', keyHash, {$1});
+          saveActiveLicenseSession('basement', keyHash, {$1});`
+        );
+      }
+
+      // Авто-активация смежной области (cipher <-> basement), если единый ключ открывает оба расчёта
+      if (!actBody.includes('CENTRAL_SIBLING_SYNC_V1')) {
+        actBody = actBody.replace(
+          /(\n\s*return\s*\{\s*\n\s*success:\s*true,\s*\n\s*keyHash,\s*\n\s*activatedScope:\s*scope,\s*\n\s*isCloud:\s*true,\s*\n\s*restored:\s*Boolean\(cloudSnap\))/,
+          `
+        // CENTRAL_SIBLING_SYNC_V1: единый ключ (UNI-...) может открывать сразу оба расчёта
+        const siblingScope: LicenseScope = scope === 'cipher' ? 'basement' : 'cipher';
+        const siblingAccess = hasCentralGranularAccess(
+          data as unknown as Record<string, unknown>,
+          siblingScope
+        );
+        if (siblingAccess.allowed) {
+          saveActiveLicenseSession(siblingScope, keyHash, {
+            isCloud: true,
+            adminRevision: data.adminRevision ?? 0,
+            isMaster: siblingAccess.isMasterForApp,
+          });
+          const siblingSnap =
+            siblingScope === 'cipher' ? data.cipherSnapshot ?? null : data.basementOverrides ?? null;
+          if (data.locked && siblingSnap) {
+            lockCalculation(siblingScope, siblingSnap, data.rawCipherPreview);
+          }
+        }
+$1`
+        );
+      }
+
+      actBody = actBody.replace(
+        /if\s*\(\s*VALID_HASHES\[scope\]\.has\(keyHash\)\s*\|\|\s*BUILT_IN_KEYS\.some\([^\n]*\)\s*\)\s*\{[\s\S]*?return activateLicenseLocal\([^)]*\);\s*\}/g,
+        `if (getSavedKeySnapshot(keyHash)) {
           return activateLicenseLocal(scope, trimmed);
         }`
-    );
+      );
 
-    actBody = actBody.replace(
-      /const localAttempt\s*=\s*await activateLicenseLocal\(scope,\s*trimmed,\s*expectedSubject\);/g,
-      `const localAttempt = getSavedKeySnapshot(keyHash)
-        ? await activateLicenseLocal(scope, trimmed, expectedSubject)
-        : ({
-            success: false,
-            message: 'Ключ не найден в локальном кеше. Подключитесь к интернету для проверки в Едином Центре.',
-          } as Awaited<ReturnType<typeof activateLicenseLocal>>);`
-    );
-
-    actBody = actBody.replace(
-      /\/\/\s*Запасной путь:[^\n]*\n\s*return activateLicenseLocal\([^)]*\);/,
-      `// STRICT_CENTRAL_MISS_RETURN: локальные встроенные ключи отключены
+      if (!actBody.includes('STRICT_CENTRAL_MISS_RETURN')) {
+        actBody = actBody.replace(
+          /\/\/\s*Если облачной записи нет и ключ старого формата[\s\S]*?return activateLicenseLocal\([^)]*\);/,
+          `// STRICT_CENTRAL_MISS_RETURN: строгая проверка только через Единый Центр
   return {
     success: false,
     message: 'Ключ не найден в Едином Центре Лицензий. Проверьте правильность ключа или подключение к интернету.',
   };`
-    );
+        );
+      }
 
-    actBody = actBody.replace(
-      /\/\/\s*Если облачной записи нет и ключ старого формата[\s\S]*?return activateLicenseLocal\([^)]*\);/,
-      `// STRICT_CENTRAL_MISS_RETURN: строгая проверка только через Единый Центр
-  return {
-    success: false,
-    message: 'Ключ не найден в Едином Центре Лицензий. Проверьте правильность ключа или подключение к интернету.',
-  };`
-    );
-
-    if (!actBody.includes('!snap.exists()')) {
-      actBody = actBody.replace(
-        /(const snap = [\s\S]*?\);\s*\n\s*)(if\s*\(\s*snap\.exists\(\)\s*\)\s*\{)/,
-        `$1if (!snap.exists()) {
+      if (!actBody.includes('if (!snap.exists())')) {
+        actBody = actBody.replace(
+          /(const snap = [\s\S]*?\);\s*\n\s*)(if\s*\(\s*snap\.exists\(\)\s*\)\s*\{)/,
+          `$1if (!snap.exists()) {
         return {
           success: false,
           message: 'Ключ не найден в Едином Центре Лицензий. Проверьте правильность ввода.',
         };
       }
       $2`
-      );
+        );
+      }
+
+      next = `${next.slice(0, actStart)}${actBody}${next.slice(syncStart)}`;
     }
 
-    next = `${next.slice(0, actStart)}${actBody}${next.slice(syncStart)}`;
-  }
+    // 9. syncLockToCloud: проверяем isMasterForApp, а не общий data.isMaster
+    next = next.replace(
+      /if\s*\(\s*!existingData\.active\s*\|\|\s*existingData\.isMaster\s*\)\s*return;/g,
+      `if (!existingData.active || hasCentralGranularAccess(existingData as unknown as Record<string, unknown>, scope).isMasterForApp) return;`
+    );
 
-  const usesSubjectClear = next.includes('clearAllLicenses(expectedSubject)');
-  const clearCall = usesSubjectClear ? 'clearAllLicenses(expectedSubject);' : 'clearLicense(scope);';
-
-  next = next.replace(
-    /if\s*\(\s*!snap\.exists\(\)\s*\)\s*\{\s*\n(?:\s*\/\/[^\n]*\n)?\s*return;\s*\n\s*\}/,
-    `if (!snap.exists()) {
+    // 10. subscribeToActiveLicenseCloud: cache-aware удаление и проверка centralCheck.isMasterForApp
+    next = next.replace(
+      /if\s*\(\s*!snap\.exists\(\)\s*\)\s*\{\s*\n(?:\s*\/\/[^\n]*\n)?\s*return;\s*\n\s*\}/,
+      `if (!snap.exists()) {
         if (!snap.metadata?.fromCache) {
-          ${clearCall}
+          clearLicense(scope);
           callbacks.onRevoked();
         }
         return;
       }`
-  );
+    );
 
-  const subStart = next.indexOf('export function subscribeToActiveLicenseCloud');
-  if (subStart !== -1) {
-    let subPart = next.slice(subStart);
-    if (!subPart.includes('hasCentralGranularAccess') && !subPart.includes('!hasAppAccess')) {
-      subPart = subPart.replace(
-        /(if\s*\(\s*data\.active\s*===\s*false\s*\)\s*\{\s*\n\s*clearLicense\(scope\);\s*\n\s*callbacks\.onRevoked\(\);\s*\n\s*return;\s*\n\s*\})/,
-        `$1
+    const subStart = next.indexOf('export function subscribeToActiveLicenseCloud');
+    if (subStart !== -1) {
+      let subPart = next.slice(subStart);
+      if (!subPart.includes('hasCentralGranularAccess')) {
+        subPart = subPart.replace(
+          /(if\s*\(\s*data\.active\s*===\s*false\s*\)\s*\{\s*\n\s*clearLicense\(scope\);\s*\n\s*callbacks\.onRevoked\(\);\s*\n\s*return;\s*\n\s*\})/,
+          `$1
       const centralCheck = hasCentralGranularAccess(data as unknown as Record<string, unknown>, scope);
       if (!centralCheck.allowed) {
         clearLicense(scope);
         callbacks.onRevoked();
         return;
       }`
+        );
+      }
+      subPart = subPart.replace(
+        /const incomingMaster\s*=\s*Boolean\(data\.isMaster\);/g,
+        'const incomingMaster = centralCheck.isMasterForApp;'
       );
       next = `${next.slice(0, subStart)}${subPart}`;
+    }
+
+    // 11. Для Теплофизики: чиним отправку заявок на изменение (appId, requesterName, requestedChanges)
+    if (safeAppId === 'thermophysics') {
+      next = patchTeplofizSubmitChangeRequestCloud(next);
+    }
+  }
+
+  // 12. Для всех 3 приложений: добавляем loadCentralLicenseByKeyForAdmin для прямого перехода по ?autoKey=...
+  if (!next.includes('CENTRAL_ADMIN_DEEPLINK_HELPER_V1')) {
+    next = `${next.trimEnd()}\n${buildAdminDeepLinkHelperSnippet(safeAppId)}`;
+  }
+
+  return next;
+}
+
+// ============================================================================
+// Выравнивание ADMIN_EMAILS в src/firebase.ts клиентских приложений
+// ============================================================================
+
+export function patchClientFirebaseTs(original: string): string {
+  let next = original;
+
+  // Проверяем, есть ли уже все 3 разрешённых email
+  const missingEmails = ALLOWED_ADMIN_EMAILS_LIST.filter(
+    (email) => !next.toLowerCase().includes(email.toLowerCase())
+  );
+  if (missingEmails.length === 0 && next.includes('isSignedInAdmin')) {
+    return next;
+  }
+
+  if (next.includes('export const ADMIN_EMAILS')) {
+    next = next.replace(
+      /export const ADMIN_EMAILS\s*=\s*\[[^\]]*\](\s*as const)?;/,
+      `export const ADMIN_EMAILS = [\n  'vladsinkevich3@gmail.com',\n  'vladautodesk2024@gmail.com',\n  'vladantigravity05122026@gmail.com',\n] as const;`
+    );
+  } else if (next.includes('export const ADMIN_EMAIL')) {
+    next = next.replace(
+      /export const ADMIN_EMAIL\s*=\s*['"][^'"]+['"];/,
+      `export const ADMIN_EMAIL = 'vladsinkevich3@gmail.com';\nexport const ADMIN_EMAILS = [\n  'vladsinkevich3@gmail.com',\n  'vladautodesk2024@gmail.com',\n  'vladantigravity05122026@gmail.com',\n] as const;`
+    );
+  }
+
+  if (
+    next.includes('export function isSignedInAdmin') &&
+    next.includes('ADMIN_EMAILS') &&
+    !next.includes('ADMIN_EMAILS.some')
+  ) {
+    next = replaceFunctionBlock(
+      next,
+      /export function isSignedInAdmin\(/,
+      `export function isSignedInAdmin(user: User | null | undefined): boolean {
+  const email = user?.email?.toLowerCase();
+  return Boolean(
+    user &&
+      user.emailVerified &&
+      email &&
+      ADMIN_EMAILS.some((allowed) => allowed.toLowerCase() === email)
+  );
+}`
+    );
+  }
+
+  return next;
+}
+
+// ============================================================================
+// Патчинг заявок на изменение (change_requests) для TGU-lock и E-c-o-l-o-g-y-lock
+// ============================================================================
+
+export function patchTguChangeRequestsTs(original: string): string {
+  let next = original;
+
+  // 1. В Firestore rule требуется status == 'pending' при создании документа!
+  next = next.replace(
+    /(const payload:\s*Record<string,\s*unknown>\s*=\s*\{[\s\S]*?status:\s*)'new'/,
+    "$1'pending'"
+  );
+
+  // 2. В mapCloudDocToRequest принимаем 'pending' как 'new', 'approved' как 'resolved',
+  //    а также adminNote / reviewedBy / reviewedAt из Единого Центра
+  next = next.replace(
+    /status:\s*\n\s*data\.status === 'in_progress' \|\|\s*\n\s*data\.status === 'resolved' \|\|\s*\n\s*data\.status === 'rejected'\s*\n\s*\? data\.status\s*\n\s*: 'new',/,
+    `status:
+      data.status === 'approved' || data.status === 'resolved'
+        ? 'resolved'
+        : data.status === 'in_progress' || data.status === 'rejected'
+        ? data.status
+        : 'new',`
+  );
+
+  next = next.replace(
+    /adminComment:\s*typeof data\.adminComment === 'string' \? data\.adminComment : undefined,/,
+    `adminComment: typeof data.adminComment === 'string' ? data.adminComment : typeof data.adminNote === 'string' ? data.adminNote : undefined,`
+  );
+  next = next.replace(
+    /resolvedBy:\s*typeof data\.resolvedBy === 'string' \? data\.resolvedBy : undefined,/,
+    `resolvedBy: typeof data.resolvedBy === 'string' ? data.resolvedBy : typeof data.reviewedBy === 'string' ? data.reviewedBy : undefined,`
+  );
+  next = next.replace(
+    /resolvedAt:\s*tsToIso\(data\.resolvedAt as Timestamp \| null \| undefined\),/,
+    `resolvedAt: tsToIso((data.resolvedAt ?? data.reviewedAt) as Timestamp | null | undefined),`
+  );
+
+  return next;
+}
+
+export function buildEcologyChangeRequestModalTsx(): string {
+  return `/**
+ * @license
+ * SPDX-License-Identifier: Apache-2.0
+ * Модальное окно отправки заявки администратору на изменение расчётов (Инженерная экология)
+ */
+
+import React, { useEffect, useState } from 'react';
+import {
+  X,
+  Send,
+  Plus,
+  Trash2,
+  CheckCircle2,
+  AlertTriangle,
+  MessageCircle,
+  ExternalLink,
+} from 'lucide-react';
+import { doc, serverTimestamp, setDoc } from 'firebase/firestore';
+import { db } from '../firebase';
+import { DecodedCipher } from '../logic/decodeCipher';
+import { LicenseScope, getActiveKeyHash } from '../logic/license';
+import {
+  CreatorContactInfo,
+  DEFAULT_CREATOR_CONTACT,
+  getSafeTelegramUrl,
+} from '../logic/creatorSettings';
+
+interface ChangeRequestRow {
+  fieldKey: string;
+  fieldLabel: string;
+  currentValue: string;
+  targetValue: string;
+}
+
+interface ChangeRequestModalProps {
+  isOpen: boolean;
+  initialScope?: LicenseScope;
+  currentCipher: DecodedCipher;
+  creatorInfo?: CreatorContactInfo;
+  onClose: () => void;
+  onSubmitted?: (message: string) => void;
+}
+
+const ECOLOGY_FIELD_PRESETS: Array<{ key: string; label: string; placeholder: string }> = [
+  { key: 'cipher', label: 'Шифр / город / котельная', placeholder: 'Например: МНСК-12...' },
+  { key: 'fuel', label: 'Вид топлива (wallCode)', placeholder: 'Например: Природный газ' },
+  { key: 'furnace', label: 'Топка и золоуловитель', placeholder: 'Укажите требуемую модель' },
+  { key: 'economics', label: 'Экономика и штрафы (разд. 6–7)', placeholder: 'Открыть/обновить параметры' },
+  { key: 'unlock', label: 'Снять фиксацию варианта', placeholder: 'Снять фиксацию (разблокировать)' },
+  { key: 'permissions', label: 'Права на расчёты (ЭКО-1 / ЭКО-2)', placeholder: 'Открыть оба раздела' },
+  { key: 'custom', label: 'Другой параметр', placeholder: 'Укажите желаемое значение' },
+];
+
+export const ChangeRequestModal: React.FC<ChangeRequestModalProps> = ({
+  isOpen,
+  initialScope = 'cipher',
+  currentCipher,
+  creatorInfo = DEFAULT_CREATOR_CONTACT,
+  onClose,
+  onSubmitted,
+}) => {
+  const [requesterName, setRequesterName] = useState('');
+  const [telegram, setTelegram] = useState('');
+  const [phone, setPhone] = useState('');
+  const [message, setMessage] = useState('');
+  const [rows, setRows] = useState<ChangeRequestRow[]>([]);
+  const [fieldKey, setFieldKey] = useState<string>(initialScope === 'basement' ? 'economics' : 'cipher');
+  const [customLabel, setCustomLabel] = useState('');
+  const [currentVal, setCurrentVal] = useState('');
+  const [targetVal, setTargetVal] = useState('');
+  const [isSubmitting, setIsSubmitting] = useState(false);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [sentId, setSentId] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    setErrorMsg(null);
+    setSentId(null);
+    setRows([]);
+    setFieldKey(initialScope === 'basement' ? 'economics' : 'cipher');
+    setCustomLabel('');
+    setCurrentVal(currentCipher.rawCipher || \`\${currentCipher.cityCode}, \${currentCipher.wallCode}\`);
+    setTargetVal('');
+    if (currentCipher.studentName && !requesterName) {
+      setRequesterName(currentCipher.studentName);
+    }
+  }, [isOpen, initialScope, currentCipher, requesterName]);
+
+  if (!isOpen) return null;
+
+  const activePreset =
+    ECOLOGY_FIELD_PRESETS.find((p) => p.key === fieldKey) ?? ECOLOGY_FIELD_PRESETS[0];
+
+  const handleFieldChange = (nextKey: string) => {
+    setFieldKey(nextKey);
+    if (nextKey === 'cipher') {
+      setCurrentVal(currentCipher.rawCipher || '');
+    } else if (nextKey === 'fuel') {
+      setCurrentVal(currentCipher.wallCode || '');
+    } else if (nextKey === 'furnace') {
+      setCurrentVal(\`\${currentCipher.roofCode} / \${currentCipher.basementCode}\`);
+    } else {
+      setCurrentVal('');
+    }
+    setTargetVal(nextKey === 'unlock' ? 'Снять фиксацию (разблокировать)' : '');
+  };
+
+  const buildPendingRow = (): ChangeRequestRow | null => {
+    const tv = targetVal.trim();
+    if (!tv) return null;
+    const label = fieldKey === 'custom' ? customLabel.trim() || 'Параметр' : activePreset.label;
+    return {
+      fieldKey,
+      fieldLabel: label,
+      currentValue: currentVal.trim(),
+      targetValue: tv,
+    };
+  };
+
+  const handleAddRow = () => {
+    const row = buildPendingRow();
+    if (!row) {
+      setErrorMsg('Укажите новое желаемое значение параметра.');
+      return;
+    }
+    setRows((prev) => [...prev, row]);
+    setTargetVal('');
+    setErrorMsg(null);
+  };
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setErrorMsg(null);
+
+    const cleanName = requesterName.trim().slice(0, 120);
+    if (!cleanName) {
+      setErrorMsg('Укажите ваше имя или ФИО.');
+      return;
+    }
+
+    const pending = buildPendingRow();
+    const allChanges = pending ? [...rows, pending] : [...rows];
+    if (allChanges.length === 0 && !message.trim()) {
+      setErrorMsg('Укажите хотя бы одно изменение или напишите комментарий.');
+      return;
+    }
+
+    const activeHash = getActiveKeyHash('cipher') || getActiveKeyHash('basement') || null;
+    const keyPreview = activeHash ? \`Ключ \${activeHash.slice(0, 8).toUpperCase()}…\` : null;
+    const id = \`req_\${Date.now().toString(36)}_\${Math.random().toString(36).slice(2, 7)}\`;
+
+    setIsSubmitting(true);
+    try {
+      if (!db) {
+        throw new Error('Нет подключения к базе Firebase.');
+      }
+      await setDoc(doc(db, 'change_requests', id), {
+        id,
+        appId: 'ecology',
+        requesterName: cleanName,
+        telegram: telegram.trim().slice(0, 64),
+        phone: phone.trim().slice(0, 32),
+        keyHash: activeHash,
+        keyPreview,
+        message: message.trim().slice(0, 1000),
+        requestedCalculations: ['ecology_1', 'ecology_2'],
+        requestedChanges: allChanges,
+        status: 'pending',
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+      setSentId(id);
+      onSubmitted?.('Заявка на изменение отправлена в Единый Центр Лицензий!');
+    } catch (err) {
+      setErrorMsg(
+        err instanceof Error ? err.message : 'Не удалось отправить заявку в Единый Центр.'
+      );
+    } finally {
+      setIsSubmitting(false);
+    }
+  };
+
+  const tgAdminUrl = getSafeTelegramUrl(creatorInfo.telegram);
+
+  return (
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/85 backdrop-blur-sm"
+      role="dialog"
+      aria-modal="true"
+      aria-label="Запрос на изменение расчёта"
+    >
+      <div className="bg-slate-900 border border-slate-700 rounded-2xl max-w-lg w-full p-5 space-y-4 shadow-2xl max-h-[90vh] overflow-y-auto text-xs text-slate-100">
+        <div className="flex items-center justify-between border-b border-slate-800 pb-3">
+          <div className="flex items-center gap-2">
+            <Send className="w-4 h-4 text-amber-400" />
+            <h3 className="text-sm font-bold text-white">Запрос на изменение расчёта (Экология)</h3>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            className="p-1 text-slate-400 hover:text-white cursor-pointer"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+
+        {sentId ? (
+          <div className="space-y-4 py-2">
+            <div className="flex items-start gap-2.5 bg-emerald-950/60 border border-emerald-500/40 rounded-xl p-3.5 text-emerald-200">
+              <CheckCircle2 className="w-5 h-5 text-emerald-400 shrink-0" />
+              <div className="space-y-1">
+                <div className="font-bold text-white">Заявка отправлена администратору!</div>
+                <div className="text-[11px] text-emerald-300">
+                  ID: <span className="font-mono">{sentId}</span>. Администратор увидит её в Едином Центре Лицензий и применит изменения.
+                </div>
+              </div>
+            </div>
+            <div className="flex items-center justify-between gap-2">
+              <a
+                href={tgAdminUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex items-center gap-1.5 text-sky-400 hover:underline"
+              >
+                <MessageCircle className="w-3.5 h-3.5" />
+                <span>Написать в Telegram ({creatorInfo.telegram})</span>
+                <ExternalLink className="w-3 h-3" />
+              </a>
+              <button
+                type="button"
+                onClick={onClose}
+                className="px-4 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-bold cursor-pointer"
+              >
+                Готово
+              </button>
+            </div>
+          </div>
+        ) : (
+          <form onSubmit={handleSubmit} className="space-y-3">
+            <div className="space-y-1">
+              <label className="text-slate-300 font-medium block">ФИО / Группа *</label>
+              <input
+                type="text"
+                required
+                value={requesterName}
+                onChange={(e) => setRequesterName(e.target.value)}
+                placeholder="Иванов Иван (гр. 10402122)"
+                className="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-white placeholder-slate-500 focus:outline-none focus:border-emerald-500"
+              />
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+              <div className="space-y-1">
+                <label className="text-slate-300 font-medium block">Telegram</label>
+                <input
+                  type="text"
+                  value={telegram}
+                  onChange={(e) => setTelegram(e.target.value)}
+                  placeholder="@username"
+                  className="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-white font-mono placeholder-slate-500 focus:outline-none focus:border-emerald-500"
+                />
+              </div>
+              <div className="space-y-1">
+                <label className="text-slate-300 font-medium block">Телефон</label>
+                <input
+                  type="tel"
+                  value={phone}
+                  onChange={(e) => setPhone(e.target.value)}
+                  placeholder="+375 29 ..."
+                  className="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-white font-mono placeholder-slate-500 focus:outline-none focus:border-emerald-500"
+                />
+              </div>
+            </div>
+
+            <div className="bg-slate-950/70 border border-slate-800 rounded-xl p-3 space-y-2">
+              <div className="font-semibold text-slate-300">Что нужно изменить:</div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                <select
+                  value={fieldKey}
+                  onChange={(e) => handleFieldChange(e.target.value)}
+                  className="bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1.5 text-white"
+                >
+                  {ECOLOGY_FIELD_PRESETS.map((p) => (
+                    <option key={p.key} value={p.key}>
+                      {p.label}
+                    </option>
+                  ))}
+                </select>
+                {fieldKey === 'custom' && (
+                  <input
+                    type="text"
+                    value={customLabel}
+                    onChange={(e) => setCustomLabel(e.target.value)}
+                    placeholder="Название параметра"
+                    className="bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1.5 text-white"
+                  />
+                )}
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                <input
+                  type="text"
+                  value={currentVal}
+                  onChange={(e) => setCurrentVal(e.target.value)}
+                  placeholder="Текущее значение"
+                  className="bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1.5 text-slate-300"
+                />
+                <input
+                  type="text"
+                  value={targetVal}
+                  onChange={(e) => setTargetVal(e.target.value)}
+                  placeholder={activePreset.placeholder}
+                  className="bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1.5 text-white"
+                />
+              </div>
+
+              <button
+                type="button"
+                onClick={handleAddRow}
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-sky-300 border border-slate-700 cursor-pointer"
+              >
+                <Plus className="w-3 h-3" />
+                <span>Добавить ещё строку</span>
+              </button>
+
+              {rows.length > 0 && (
+                <div className="space-y-1 pt-1">
+                  {rows.map((r, idx) => (
+                    <div
+                      key={idx}
+                      className="flex items-center justify-between gap-2 bg-slate-900 border border-slate-800 rounded-lg px-2.5 py-1.5"
+                    >
+                      <span className="truncate">
+                        <b>{r.fieldLabel}:</b> {r.currentValue ? \`\${r.currentValue} → \` : ''}
+                        <span className="text-emerald-300">{r.targetValue}</span>
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setRows((prev) => prev.filter((_, i) => i !== idx))}
+                        className="text-rose-400 hover:text-rose-300 cursor-pointer"
+                      >
+                        <Trash2 className="w-3 h-3" />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            <div className="space-y-1">
+              <label className="text-slate-300 font-medium block">Комментарий</label>
+              <textarea
+                rows={2}
+                value={message}
+                onChange={(e) => setMessage(e.target.value)}
+                placeholder="Дополнительные пояснения для администратора..."
+                className="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-white placeholder-slate-500 focus:outline-none focus:border-emerald-500 resize-y"
+              />
+            </div>
+
+            {errorMsg && (
+              <div className="flex items-start gap-2 bg-rose-950/60 border border-rose-700 px-3 py-2 rounded-xl text-rose-200">
+                <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0" />
+                <span>{errorMsg}</span>
+              </div>
+            )}
+
+            <div className="flex justify-end gap-2 pt-2 border-t border-slate-800">
+              <button
+                type="button"
+                onClick={onClose}
+                disabled={isSubmitting}
+                className="px-3.5 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 cursor-pointer"
+              >
+                Отмена
+              </button>
+              <button
+                type="submit"
+                disabled={isSubmitting}
+                className="px-4 py-1.5 rounded-xl bg-amber-600 hover:bg-amber-500 text-white font-bold flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+              >
+                <Send className="w-3.5 h-3.5" />
+                <span>{isSubmitting ? 'Отправка...' : 'Отправить заявку'}</span>
+              </button>
+            </div>
+          </form>
+        )}
+      </div>
+    </div>
+  );
+};
+`;
+}
+
+export function patchEcologyHeaderTsxForChangeRequests(original: string): string {
+  let next = original;
+  next = ensureNamedImports(next, 'lucide-react', ['Send']);
+
+  if (!next.includes('onOpenChangeRequest?:')) {
+    next = next.replace(
+      /onOpenLicenseModal\?:\s*\(scope\?:\s*LicenseScope\)\s*=>\s*void;/,
+      `onOpenLicenseModal?: (scope?: LicenseScope) => void;\n  onOpenChangeRequest?: (scope?: LicenseScope) => void;`
+    );
+    next = next.replace(
+      /onOpenLicenseModal,\n/,
+      `onOpenLicenseModal,\n  onOpenChangeRequest,\n`
+    );
+  }
+
+  if (!next.includes('header-drawer-change-request')) {
+    next = next.replace(
+      /(<span>Управление ключами доступа<\/span>\s*<\/button>)/,
+      `$1
+                    {onOpenChangeRequest && !isMasterMode && (
+                      <button
+                        type="button"
+                        data-testid="header-drawer-change-request"
+                        onClick={() =>
+                          runAndClose(() =>
+                            onOpenChangeRequest(activeTab === 'economics' ? 'basement' : 'cipher')
+                          )
+                        }
+                        className="w-full flex items-center justify-center gap-2 py-2 px-3 rounded-lg text-xs font-semibold bg-amber-600/15 hover:bg-amber-600/25 text-amber-200 border border-amber-500/40 transition cursor-pointer"
+                      >
+                        <Send className="w-3.5 h-3.5 text-amber-300" />
+                        <span>Запрос на изменение</span>
+                      </button>
+                    )}`
+    );
+  }
+
+  return next;
+}
+
+export function patchEcologyLicenseModalTsxForChangeRequests(original: string): string {
+  let next = original;
+  next = ensureNamedImports(next, 'lucide-react', ['Send']);
+
+  if (!next.includes('onOpenChangeRequest?:')) {
+    next = next.replace(
+      /onSuccess\?:\s*\(scope:\s*LicenseScope,\s*result:\s*ActivationResult\)\s*=>\s*void;/,
+      `onSuccess?: (scope: LicenseScope, result: ActivationResult) => void;\n  onOpenChangeRequest?: (scope: LicenseScope) => void;`
+    );
+    next = next.replace(
+      /onSuccess,\n\s*\}\)\s*=>/,
+      `onSuccess,\n  onOpenChangeRequest,\n}) =>`
+    );
+  }
+
+  if (!next.includes('Запросить изменение у админа')) {
+    next = next.replace(
+      /(<div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-800">)/,
+      `{isCurrentActive && !isMaster && onOpenChangeRequest && (
+              <div className="pt-1">
+                <button
+                  type="button"
+                  onClick={() => {
+                    onClose();
+                    onOpenChangeRequest(activeScope);
+                  }}
+                  className="inline-flex items-center gap-1.5 text-xs text-amber-300 hover:text-amber-200 hover:underline cursor-pointer"
+                >
+                  <Send className="w-3.5 h-3.5" />
+                  <span>Запросить изменение у админа</span>
+                </button>
+              </div>
+            )}
+            $1`
+    );
+  }
+
+  return next;
+}
+
+export function patchEcologyAppTsxForChangeRequests(original: string): string {
+  let next = original;
+  if (!next.includes("from './components/ChangeRequestModal'")) {
+    next = next.replace(
+      /(import\s*\{\s*LicenseModal\s*\}\s*from\s*['"]\.\/components\/LicenseModal['"];?)/,
+      `$1\nimport { ChangeRequestModal } from './components/ChangeRequestModal';`
+    );
+  }
+
+  if (!next.includes('isChangeRequestModalOpen')) {
+    next = next.replace(
+      /(const \[licenseModalScope,\s*setLicenseModalScope\]\s*=\s*useState<LicenseScope>\('cipher'\);)/,
+      `$1\n  const [isChangeRequestModalOpen, setIsChangeRequestModalOpen] = useState<boolean>(false);\n  const [changeRequestScope, setChangeRequestScope] = useState<LicenseScope>('cipher');`
+    );
+  }
+
+  if (!next.includes('onOpenChangeRequest={(scope)')) {
+    next = next.replace(
+      /(<Header[\s\S]*?onOpenLicenseModal=\{\(\w*\)\s*=>\s*openLicenseModal\([^)]*\)\})/,
+      `$1\n        onOpenChangeRequest={(scope) => {\n          setChangeRequestScope(scope ?? (activeTab === 'economics' ? 'basement' : 'cipher'));\n          setIsChangeRequestModalOpen(true);\n        }}`
+    );
+  }
+
+  if (!next.includes('<ChangeRequestModal')) {
+    next = next.replace(
+      /(<LicenseModal[\s\S]*?onSuccess=\{handleLicenseActivated\}\s*\/>)/,
+      `<LicenseModal
+        isOpen={isLicenseModalOpen}
+        initialScope={licenseModalScope}
+        onClose={() => setIsLicenseModalOpen(false)}
+        onSuccess={handleLicenseActivated}
+        onOpenChangeRequest={(scope) => {
+          setChangeRequestScope(scope);
+          setIsChangeRequestModalOpen(true);
+        }}
+      />
+
+      <ChangeRequestModal
+        isOpen={isChangeRequestModalOpen}
+        initialScope={changeRequestScope}
+        currentCipher={cipher}
+        creatorInfo={creatorInfo}
+        onClose={() => setIsChangeRequestModalOpen(false)}
+        onSubmitted={(msg) => showToast(msg)}
+      />`
+    );
+  }
+
+  return next;
+}
+
+// ============================================================================
+// Патчинг ?autoKey=...&adminMode=true (прямой переход из Единого Центра)
+// ============================================================================
+
+export function patchClientAppTsxAutoKey(original: string, appId: string): string {
+  let next = original;
+
+  // 1. В Экологии предварительно гарантируем импорт и интеграцию ChangeRequestModal
+  if (appId === 'ecology') {
+    next = patchEcologyAppTsxForChangeRequests(next);
+  }
+
+  // 2. Гарантируем нужные импорты из ./logic/firebaseLicense и ./firebase
+  const neededLicenseFns =
+    appId === 'tgu'
+      ? ['activateLicenseWithCloud', 'loadCentralLicenseByKeyForAdmin', 'updateLicenseParamsCloud']
+      : ['activateLicenseWithCloud', 'loadCentralLicenseByKeyForAdmin'];
+  next = ensureNamedImports(next, './logic/firebaseLicense', neededLicenseFns);
+  next = ensureNamedImports(next, './firebase', ['auth', 'isSignedInAdmin', 'signInAdminWithGoogle']);
+
+  if (appId === 'thermophysics' || appId === 'ecology') {
+    // Разрешаем автоматический вход Google прямо при нажатии «Сохранить пользователю», если сессия на домене ещё не открыта
+    next = next.replace(
+      /if \(req\.mode === 'cloud' && !isSignedInAdmin\(auth\?\.currentUser\)\) \{\s*\n\s*showToast\('Войдите в Google как администратор[^']*'\);\s*\n\s*return;\s*\n\s*\}/,
+      `if (req.mode === 'cloud' && !isSignedInAdmin(auth?.currentUser)) {
+      try {
+        const signedUser = await signInAdminWithGoogle();
+        if (!isSignedInAdmin(signedUser)) {
+          showToast('Выбранный аккаунт Google не имеет прав администратора.');
+          return;
+        }
+      } catch {
+        showToast('Войдите в Google как администратор для сохранения изменений в облако Firebase.');
+        return;
+      }
+    }`
+    );
+
+    if (!next.includes('CENTRAL_AUTO_KEY_EFFECT_V1')) {
+      const targetLine = "  const handleCipherChange =";
+      const insertCode = `
+  // CENTRAL_AUTO_KEY_EFFECT_V1: автоматическая активация ключа и загрузка расчёта из Единого Центра (?autoKey=...&adminMode=true)
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const params = new URLSearchParams(window.location.search);
+    const autoKey = (params.get('autoKey') || '').trim();
+    if (!autoKey) return;
+    const isAdminLink = params.get('adminMode') === 'true';
+    const scopeParam = params.get('scope') === 'basement' ? 'basement' : 'cipher';
+    let cancelled = false;
+
+    (async () => {
+      try {
+        await activateLicenseWithCloud(scopeParam, autoKey);
+        if (cancelled) return;
+        setLicenseStatus(getLicenseStatus());
+        setIsMasterMode(isMasterLicenseActive());
+        setCipherKeyHash(getActiveKeyHash('cipher'));
+        setBasementKeyHash(getActiveKeyHash('basement'));
+        if (!isAdminLink) return;
+        const loaded = await loadCentralLicenseByKeyForAdmin(autoKey);
+        if (cancelled || !loaded) return;
+
+        const baseRecord: ManagedLicenseRecord = {
+          keyHash: loaded.keyHash,
+          keyCode: loaded.keyCode,
+          ownerName: loaded.ownerName,
+          scope: scopeParam,
+          pairId: loaded.pairId,
+          active: loaded.active,
+          activated: true,
+          locked: loaded.locked,
+          rawCipherPreview: loaded.rawCipherPreview || '',
+          cipherSnapshot: (loaded.cipherSnapshot as DecodedCipher | null) ?? null,
+          basementOverrides: (loaded.basementOverrides as Partial<CalculationOverrides> | null) ?? null,
+          notes: loaded.notes || '',
+          adminRevision: loaded.adminRevision,
+        };
+
+        handleStartAdminWorkspaceEdit({
+          mode: 'cloud',
+          ownerName: loaded.ownerName,
+          pairId: loaded.pairId,
+          cipherRecord: baseRecord,
+          basementRecord: baseRecord,
+          initialTab: params.get('scope') === 'basement' ? '${appId === 'ecology' ? 'economics' : 'basement'}' : 'task',
+        });
+      } catch (err) {
+        console.warn('Ошибка авто-загрузки ?autoKey:', err);
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+`;
+      if (next.includes(targetLine)) {
+        next = next.replace(targetLine, `${insertCode}${targetLine}`);
+      }
+    }
+  } else if (appId === 'tgu') {
+    if (!next.includes('CENTRAL_TGU_ADMIN_EDIT_V1')) {
+      // Добавляем состояние режима редактирования из Единого Центра для ТГУ
+      next = next.replace(
+        /(const \[isVariantLocked,\s*setIsVariantLocked\]\s*=\s*useState<boolean>\([^\n]*\);)/,
+        `$1
+  // CENTRAL_TGU_ADMIN_EDIT_V1
+  const [centralAdminEdit, setCentralAdminEdit] = useState<{
+    keyHash: string;
+    keyCode: string;
+    ownerName: string;
+    keepLocked: boolean;
+    saving: boolean;
+  } | null>(null);`
+      );
+
+      // Разблокируем ввод, пока админ редактирует через ?adminMode=true
+      next = next.replace(
+        'const effectiveTguMaster = isTguMasterMode;',
+        'const effectiveTguMaster = isTguMasterMode || centralAdminEdit !== null;'
+      );
+    }
+
+    if (!next.includes('CENTRAL_AUTO_KEY_EFFECT_V1')) {
+      // Добавляем useEffect для ?autoKey=...&adminMode=true
+      next = next.replace(
+        /(const handleCalculate = useCallback\()/,
+        `// CENTRAL_AUTO_KEY_EFFECT_V1
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const params = new URLSearchParams(window.location.search);
+    const autoKey = (params.get('autoKey') || '').trim();
+    if (!autoKey) return;
+    const isAdminLink = params.get('adminMode') === 'true';
+    let cancelled = false;
+
+    (async () => {
+      try {
+        const res = await activateLicenseWithCloud('cipher', autoKey, 'tgu');
+        if (cancelled) return;
+        const nextStatus = getLicenseStatus('tgu');
+        setTguLicenseStatus(nextStatus);
+        setTguCipherKeyHash(getActiveKeyHash('cipher', 'tgu'));
+        setTguBasementKeyHash(getActiveKeyHash('basement', 'tgu'));
+        setIsTguMasterMode(isMasterLicenseActive('tgu') || Boolean(res.isMaster));
+
+        if (!isAdminLink) return;
+        const loaded = await loadCentralLicenseByKeyForAdmin(autoKey);
+        if (cancelled || !loaded) return;
+
+        if (isTguSnapshot(loaded.cipherSnapshot)) {
+          const restored = { ...DEFAULT_TGU_SARATOV_MOSCOW_INPUT, ...loaded.cipherSnapshot };
+          setDraftInput(restored);
+          setCommittedInput(restored);
+        }
+        setIsVariantLocked(false);
+        setCentralAdminEdit({
+          keyHash: loaded.keyHash,
+          keyCode: loaded.keyCode,
+          ownerName: loaded.ownerName,
+          keepLocked: loaded.locked,
+          saving: false,
+        });
+        showToast(\`Открыт расчёт ТГУ пользователя «\${loaded.ownerName}» в режиме редактирования.\`);
+      } catch (err) {
+        console.warn('Ошибка авто-загрузки ?autoKey в ТГУ:', err);
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  const handleSaveCentralTguAdminEdit = async () => {
+    if (!centralAdminEdit || centralAdminEdit.saving) return;
+    if (!isSignedInAdmin(auth?.currentUser)) {
+      try {
+        const u = await signInAdminWithGoogle();
+        if (!isSignedInAdmin(u)) {
+          showToast('Выбранный аккаунт не имеет прав администратора.');
+          return;
+        }
+      } catch {
+        showToast('Войдите через Google как администратор для сохранения в Firebase.');
+        return;
+      }
+    }
+    setCentralAdminEdit((prev) => (prev ? { ...prev, saving: true } : null));
+    try {
+      const nextInput: TguCourseworkInput = { ...draftInput };
+      setCommittedInput(nextInput);
+      const preview = formatTguVariantPreview(nextInput);
+      await updateLicenseParamsCloud(centralAdminEdit.keyHash, 'cipher', {
+        cipherSnapshot: nextInput as unknown as Record<string, unknown>,
+        locked: centralAdminEdit.keepLocked,
+        rawCipherPreview: preview,
+      });
+      setCentralAdminEdit(null);
+      showToast(\`Параметры ТГУ сохранены пользователю (\${preview})!\`);
+    } catch (err) {
+      setCentralAdminEdit((prev) => (prev ? { ...prev, saving: false } : null));
+      showToast(err instanceof Error ? err.message : 'Ошибка сохранения в Firebase.');
+    }
+  };
+
+  $1`
+      );
+    }
+
+    if (!next.includes('{centralAdminEdit && (')) {
+      // Добавляем плавающую панель сохранения над <main>
+      next = next.replace(
+        /(<main className="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 lg:px-8 py-6">)/,
+        `{centralAdminEdit && (
+        <div className="bg-indigo-950/95 border-b border-indigo-500/50 px-4 py-2.5 text-xs text-white sticky top-[57px] z-30 shadow-lg print:hidden">
+          <div className="max-w-7xl mx-auto flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-3">
+              <span className="font-bold text-indigo-200">
+                Редактирование ТГУ: {centralAdminEdit.ownerName} ({centralAdminEdit.keyCode})
+              </span>
+              <label className="inline-flex items-center gap-1.5 text-indigo-100 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={centralAdminEdit.keepLocked}
+                  onChange={(e) =>
+                    setCentralAdminEdit((prev) =>
+                      prev ? { ...prev, keepLocked: e.target.checked } : null
+                    )
+                  }
+                />
+                <span>Фиксировать вариант</span>
+              </label>
+            </div>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                disabled={centralAdminEdit.saving}
+                onClick={() => setCentralAdminEdit(null)}
+                className="px-3 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-700 text-slate-200 cursor-pointer"
+              >
+                Закрыть панель
+              </button>
+              <button
+                type="button"
+                disabled={centralAdminEdit.saving}
+                onClick={() => void handleSaveCentralTguAdminEdit()}
+                className="px-3.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-bold cursor-pointer disabled:opacity-50"
+              >
+                {centralAdminEdit.saving ? 'Сохранение...' : 'Сохранить пользователю'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      $1`
+      );
     }
   }
 
   return next;
 }
+
+// ============================================================================
+// GitHub REST API (fetch / analyze / apply)
+// ============================================================================
 
 async function githubFetch(
   url: string,
@@ -639,6 +2062,7 @@ export async function analyzeGitHubRepository(
     } else {
       const appId = target.appId || 'thermophysics';
 
+      // 1. Синхронизация firebase-applet-config.json
       if (hubConfig) {
         const cfgFile = await fetchRepoFileWithSha(
           target.repo,
@@ -661,6 +2085,27 @@ export async function analyzeGitHubRepository(
         }
       }
 
+      // 2. Выравнивание admin email-ов в src/firebase.ts
+      if (!treeAvailable || fileShaMap.has('src/firebase.ts')) {
+        const fbFile = await fetchRepoFileWithSha(target.repo, 'src/firebase.ts', defaultBranch, token);
+        if (fbFile.exists) {
+          const patchedFb = patchClientFirebaseTs(fbFile.content);
+          if (patchedFb !== fbFile.content) {
+            actions.push({
+              id: `${target.repo}:fb-ts`,
+              repo: target.repo,
+              path: 'src/firebase.ts',
+              kind: 'update',
+              reason: 'Синхронизирует список администраторов Google Auth с правилами Центра',
+              selected: true,
+              sha: fbFile.sha,
+              content: patchedFb,
+            });
+          }
+        }
+      }
+
+      // 3. Строгая центральная проверка и авто-лечение src/logic/firebaseLicense.ts
       if (!treeAvailable || fileShaMap.has('src/logic/firebaseLicense.ts')) {
         const fl = await fetchRepoFileWithSha(
           target.repo,
@@ -676,7 +2121,7 @@ export async function analyzeGitHubRepository(
               repo: target.repo,
               path: 'src/logic/firebaseLicense.ts',
               kind: 'update',
-              reason: `Включает строгую проверку через Единый Центр для «${appId}»`,
+              reason: `Включает строгую проверку через Единый Центр, чинит сборку и заявки для «${appId}»`,
               selected: true,
               sha: fl.sha,
               content: patchedFl,
@@ -685,6 +2130,7 @@ export async function analyzeGitHubRepository(
         }
       }
 
+      // 4. Очистка встроенных ключей и авто-лечение src/logic/license.ts
       if (!treeAvailable || fileShaMap.has('src/logic/license.ts')) {
         const loc = await fetchRepoFileWithSha(
           target.repo,
@@ -700,10 +2146,118 @@ export async function analyzeGitHubRepository(
               repo: target.repo,
               path: 'src/logic/license.ts',
               kind: 'update',
-              reason: 'Удаляет встроенные ключи (BUILT_IN_KEYS) из клиентского приложения',
+              reason: 'Удаляет BUILT_IN_KEYS и исправляет синтаксис проверки ключей',
               selected: true,
               sha: loc.sha,
               content: patchedLoc,
+            });
+          }
+        }
+      }
+
+      // 5. Заявки на изменение (TGU: status='pending', Ecology: ChangeRequestModal + UI)
+      if (appId === 'tgu' && (!treeAvailable || fileShaMap.has('src/licensing/changeRequests.ts'))) {
+        const cr = await fetchRepoFileWithSha(
+          target.repo,
+          'src/licensing/changeRequests.ts',
+          defaultBranch,
+          token
+        );
+        if (cr.exists) {
+          const patchedCr = patchTguChangeRequestsTs(cr.content);
+          if (patchedCr !== cr.content) {
+            actions.push({
+              id: `${target.repo}:tgu-cr`,
+              repo: target.repo,
+              path: 'src/licensing/changeRequests.ts',
+              kind: 'update',
+              reason: "Исправляет отправку заявок ТГУ (status: 'pending') для записи в базу Центра",
+              selected: true,
+              sha: cr.sha,
+              content: patchedCr,
+            });
+          }
+        }
+      }
+
+      if (appId === 'ecology') {
+        const crm = await fetchRepoFileWithSha(
+          target.repo,
+          'src/components/ChangeRequestModal.tsx',
+          defaultBranch,
+          token
+        );
+        const desiredCrm = buildEcologyChangeRequestModalTsx();
+        if (!crm.exists || crm.content.trim() !== desiredCrm.trim()) {
+          actions.push({
+            id: `${target.repo}:eco-crm`,
+            repo: target.repo,
+            path: 'src/components/ChangeRequestModal.tsx',
+            kind: crm.exists ? 'update' : 'create',
+            reason: 'Добавляет модальное окно «Запрос на изменение» для Экологии',
+            selected: true,
+            sha: crm.sha,
+            content: desiredCrm,
+          });
+        }
+
+        if (!treeAvailable || fileShaMap.has('src/components/Header.tsx')) {
+          const hdr = await fetchRepoFileWithSha(target.repo, 'src/components/Header.tsx', defaultBranch, token);
+          if (hdr.exists) {
+            const patchedHdr = patchEcologyHeaderTsxForChangeRequests(hdr.content);
+            if (patchedHdr !== hdr.content) {
+              actions.push({
+                id: `${target.repo}:eco-hdr`,
+                repo: target.repo,
+                path: 'src/components/Header.tsx',
+                kind: 'update',
+                reason: 'Добавляет кнопку «Запрос на изменение» в меню Экологии',
+                selected: true,
+                sha: hdr.sha,
+                content: patchedHdr,
+              });
+            }
+          }
+        }
+
+        if (!treeAvailable || fileShaMap.has('src/components/LicenseModal.tsx')) {
+          const lm = await fetchRepoFileWithSha(target.repo, 'src/components/LicenseModal.tsx', defaultBranch, token);
+          if (lm.exists) {
+            const patchedLm = patchEcologyLicenseModalTsxForChangeRequests(lm.content);
+            if (patchedLm !== lm.content) {
+              actions.push({
+                id: `${target.repo}:eco-lm`,
+                repo: target.repo,
+                path: 'src/components/LicenseModal.tsx',
+                kind: 'update',
+                reason: 'Добавляет кнопку запроса изменений в окно лицензий Экологии',
+                selected: true,
+                sha: lm.sha,
+                content: patchedLm,
+              });
+            }
+          }
+        }
+      }
+
+      // 6. Прямой переход ?autoKey=...&adminMode=true (+ ChangeRequestModal в Экологии) в src/App.tsx
+      if (!treeAvailable || fileShaMap.has('src/App.tsx')) {
+        const appFile = await fetchRepoFileWithSha(target.repo, 'src/App.tsx', defaultBranch, token);
+        if (appFile.exists) {
+          const patchedApp = patchClientAppTsxAutoKey(appFile.content, appId);
+          if (patchedApp !== appFile.content) {
+            actions.push({
+              id: `${target.repo}:app-autokey`,
+              repo: target.repo,
+              path: 'src/App.tsx',
+              kind: 'update',
+              reason:
+                appId === 'ecology'
+                  ? 'Подключает «Запрос на изменение» и прямой переход по ?autoKey=...&adminMode=true'
+                  : 'Подключает прямой переход к расчёту пользователя по ?autoKey=...&adminMode=true',
+              selected: true,
+              sha: appFile.sha,
+              content: patchedApp,
             });
           }
         }
@@ -731,7 +2285,7 @@ export async function applyGitHubRepositoryActions(
   branchMap: Record<string, string>,
   actions: RepoPlannedAction[],
   token: string,
-  commitMessage = 'chore: sync central licensing & GitHub Pages deployment'
+  commitMessage = 'chore: sync central licensing, change requests & deep links'
 ): Promise<RepoActionExecutionResult[]> {
   const results: RepoActionExecutionResult[] = [];
   const trimmedToken = token.trim();

@@ -47,6 +47,7 @@ import {
   setLocalLicensesArchived,
   subscribeLicenseChanges,
   toggleLocalMasterKeyForApp,
+  updateLocalLicenseCalculationParams,
   updateLocalLicenseCalculations,
   updateLocalLicenseOwnerAndContacts,
 } from './logic/licenseCore';
@@ -60,6 +61,7 @@ import {
   subscribeAdminCloudLicenses,
   subscribeConnectedAppsCloud,
   toggleMasterKeyForAppCloud,
+  updateLicenseCalculationParamsCloud,
   updateLicenseCalculationsCloud,
   updateLicensePermissionsAndContactsCloud,
 } from './logic/firebaseLicense';
@@ -302,6 +304,34 @@ export default function App() {
     }
   };
 
+  const handleSaveCalculationParams = async (
+    license: ManagedLicenseRecord,
+    params: {
+      rawCipherPreview?: string;
+      cipherSnapshot?: Record<string, unknown> | null;
+      basementOverrides?: Record<string, unknown> | null;
+      locked: boolean;
+      actionLabel?: string;
+      details?: string;
+    }
+  ) => {
+    if (isCloudAdmin && db) {
+      await updateLicenseCalculationParamsCloud(license.keyHash, {
+        ...params,
+        existingAuditLog: license.auditLog,
+      });
+      showToast(
+        params.locked
+          ? `Параметры расчёта «${license.ownerName}» сохранены в Firebase!`
+          : `Фиксация варианта «${license.ownerName}» снята, параметры обновлены в Firebase!`,
+        'success'
+      );
+    } else {
+      updateLocalLicenseCalculationParams(license.keyHash, params);
+      showToast('Параметры расчёта сохранены локально.', 'info');
+    }
+  };
+
   const handleToggleMasterForApp = async (
     keyHash: string,
     appId: string,
@@ -462,12 +492,14 @@ export default function App() {
           <LicensesView
             licenses={licenses}
             isCloudAdmin={isCloudAdmin}
+            registeredApps={registeredApps}
             onOpenCreateModal={() => setIsCreateModalOpen(true)}
             onOpenEditModal={(rec) => setEditingLicense(rec)}
             onToggleActive={handleToggleActive}
             onToggleArchive={handleToggleArchive}
             onDeleteLicense={handleDeleteLicense}
             onUpdateCalculations={handleUpdateCalculations}
+            onSaveCalculationParams={handleSaveCalculationParams}
             onSeedDemoKeys={handleSeedDemoKeys}
           />
         )}

@@ -644,6 +644,56 @@ export function updateLocalLicenseOwnerAndContacts(
   writeLocalAdminLicenses(map);
 }
 
+/**
+ * Локальное обновление параметров расчёта, превью шифра и статуса фиксации
+ */
+export function updateLocalLicenseCalculationParams(
+  keyHash: string,
+  params: {
+    rawCipherPreview?: string;
+    cipherSnapshot?: Record<string, unknown> | null;
+    basementOverrides?: Record<string, unknown> | null;
+    locked: boolean;
+    actionLabel?: string;
+    details?: string;
+  }
+): void {
+  const map = readLocalAdminLicenses();
+  const existing = map[keyHash] ?? getAllLocalManagedLicenses().find((r) => r.keyHash === keyHash);
+  if (!existing) return;
+
+  const now = new Date().toISOString();
+  const safePreview = (params.rawCipherPreview ?? existing.rawCipherPreview ?? '').trim().slice(0, 200);
+  const nextLog = [
+    {
+      timestamp: now,
+      action:
+        params.actionLabel ||
+        (params.locked ? 'Правка параметров расчёта' : 'Снятие фиксации / правка параметров'),
+      details:
+        params.details ||
+        `Превью: ${safePreview || 'не указано'}; фиксация: ${params.locked ? 'вкл' : 'снята'}`,
+      author: 'local-admin',
+    },
+    ...(existing.auditLog || []),
+  ].slice(0, 50);
+
+  map[keyHash] = {
+    ...existing,
+    locked: Boolean(params.locked),
+    lockedAt: params.locked ? existing.lockedAt || now : null,
+    rawCipherPreview: safePreview,
+    ...(params.cipherSnapshot !== undefined ? { cipherSnapshot: params.cipherSnapshot } : {}),
+    ...(params.basementOverrides !== undefined
+      ? { basementOverrides: params.basementOverrides }
+      : {}),
+    adminRevision: (existing.adminRevision ?? 0) + 1,
+    auditLog: nextLog,
+    updatedAt: now,
+  };
+  writeLocalAdminLicenses(map);
+}
+
 // ============================================================================
 // Клиентская сессия, локальные снапшоты (offline-кэш) и проверка прав доступа
 // ============================================================================

@@ -224,7 +224,7 @@ export const GitHubRepoSyncModal: React.FC<GitHubRepoSyncModalProps> = ({
               </h3>
               <p className="text-[11px] text-slate-400 mt-0.5">
                 Обновляет <code className="text-sky-300">firebase-applet-config.json</code>,{' '}
-                переводит 3 приложения на строгую проверку через этот Центр, чинит сборку GitHub Pages и удаляет устаревшие файлы.
+                переводит 3 приложения на строгую проверку через этот Центр, чинит сборку GitHub Pages, заявки на изменения и прямые переходы <code className="text-emerald-300">?autoKey</code>.
               </p>
             </div>
           </div>

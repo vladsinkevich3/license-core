@@ -25,6 +25,8 @@ import {
   updateDoc,
   deleteDoc,
   Timestamp,
+  type DocumentData,
+  type UpdateData,
 } from 'firebase/firestore';
 import {
   FirebaseAppletConfig,
@@ -179,6 +181,12 @@ interface CloudAdminLicenseMetaDoc {
   isMaster?: boolean;
   masterApps?: string[];
   enabledCalculations?: Partial<EnabledCalculationsMap>;
+  auditLog?: Array<{
+    timestamp: string;
+    action: string;
+    details: string;
+    author?: string;
+  }>;
   createdBy: string;
   createdAt?: Timestamp | null;
   updatedAt?: Timestamp | null;
@@ -261,6 +269,7 @@ function mergeAdminAndStateDocs(
       masterApps,
       enabledCalculations,
       adminRevision: state?.adminRevision ?? 0,
+      auditLog: Array.isArray(meta?.auditLog) ? meta.auditLog : [],
       createdAt: tsToIso(meta?.createdAt ?? state?.createdAt),
       updatedAt: tsToIso(state?.updatedAt ?? meta?.updatedAt),
       source: 'cloud',
@@ -801,6 +810,123 @@ export async function updateLicensePermissionsAndContactsCloud(
         allowedModules,
       },
       { enabledCalculations, allowedModules }
+    );
+  });
+
+  dispatchLicenseChangeEvent();
+}
+
+function stripUndefinedDeep(value: unknown): unknown {
+  if (value === undefined) return undefined;
+  if (value === null || typeof value !== 'object') return value;
+  if (Array.isArray(value)) {
+    return value.map(stripUndefinedDeep).filter((v) => v !== undefined);
+  }
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+    const cleaned = stripUndefinedDeep(v);
+    if (cleaned !== undefined) {
+      out[k] = cleaned;
+    }
+  }
+  return out;
+}
+
+/**
+ * Обновление параметров расчёта пользователя (rawCipherPreview, cipherSnapshot, basementOverrides, locked)
+ * с инкрементом adminRevision и записью в auditLog.
+ */
+export async function updateLicenseCalculationParamsCloud(
+  keyHash: string,
+  params: {
+    rawCipherPreview?: string;
+    cipherSnapshot?: Record<string, unknown> | null;
+    basementOverrides?: Record<string, unknown> | null;
+    locked: boolean;
+    actionLabel?: string;
+    details?: string;
+    existingAuditLog?: Array<{
+      timestamp: string;
+      action: string;
+      details: string;
+      author?: string;
+    }>;
+  }
+): Promise<void> {
+  requireCloudAdminUid();
+  if (!db) return;
+
+  const now = serverTimestamp();
+  const safePreview = (params.rawCipherPreview ?? '').trim().slice(0, 200);
+  const cleanSnapshot =
+    params.cipherSnapshot !== undefined && params.cipherSnapshot !== null
+      ? (stripUndefinedDeep(params.cipherSnapshot) as Record<string, unknown>)
+      : null;
+  const cleanBasement =
+    params.basementOverrides !== undefined && params.basementOverrides !== null
+      ? (stripUndefinedDeep(params.basementOverrides) as Record<string, unknown>)
+      : null;
+
+  const statePatch: UpdateData<DocumentData> = {
+    locked: Boolean(params.locked),
+    lockedAt: params.locked ? now : null,
+    rawCipherPreview: safePreview,
+    adminRevision: increment(1),
+    updatedAt: now,
+  };
+  if (params.cipherSnapshot !== undefined) {
+    statePatch.cipherSnapshot = cleanSnapshot;
+  }
+  if (params.basementOverrides !== undefined) {
+    statePatch.basementOverrides = cleanBasement;
+  }
+
+  const authorEmail = auth?.currentUser?.email || auth?.currentUser?.uid || 'admin';
+  const prevLog = Array.isArray(params.existingAuditLog) ? params.existingAuditLog : [];
+  const nextLogEntry = {
+    timestamp: new Date().toISOString(),
+    action: params.actionLabel || (params.locked ? 'Правка параметров расчёта' : 'Снятие фиксации / правка параметров'),
+    details:
+      params.details ||
+      `Превью: ${safePreview || 'не указано'}; фиксация: ${params.locked ? 'вкл' : 'снята'}`,
+    author: authorEmail,
+  };
+  const nextAuditLog = [nextLogEntry, ...prevLog].slice(0, 50);
+
+  const batch = writeBatch(db);
+  batch.update(doc(db, LICENSES_COL, keyHash), statePatch);
+  batch.set(
+    doc(db, ADMIN_LICENSES_COL, keyHash),
+    {
+      auditLog: nextAuditLog,
+      updatedAt: now,
+    },
+    { merge: true }
+  );
+
+  try {
+    await batch.commit();
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, `${LICENSES_COL}/${keyHash}`);
+  }
+
+  const mirrorStatePatch: Record<string, unknown> = {
+    locked: Boolean(params.locked),
+    rawCipherPreview: safePreview,
+  };
+  if (params.cipherSnapshot !== undefined) {
+    mirrorStatePatch.cipherSnapshot = cleanSnapshot;
+  }
+  if (params.basementOverrides !== undefined) {
+    mirrorStatePatch.basementOverrides = cleanBasement;
+  }
+
+  void runOnConnectedMirrors(async (mirrorDb) => {
+    await mirrorUpdateRevision(
+      mirrorDb,
+      keyHash,
+      { auditLog: nextAuditLog },
+      mirrorStatePatch
     );
   });
 

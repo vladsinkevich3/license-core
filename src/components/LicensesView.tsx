@@ -34,8 +34,11 @@ import {
   Square,
   ChevronDown,
   RotateCcw,
+  SlidersHorizontal,
+  Lock,
+  Unlock,
 } from 'lucide-react';
-import { ManagedLicenseRecord } from '../types/licensing';
+import { ManagedLicenseRecord, RegisteredApp } from '../types/licensing';
 import {
   CALCULATION_DEFINITIONS,
   STANDARD_CALCULATION_KEYS,
@@ -47,10 +50,24 @@ import {
 } from '../logic/appRegistry';
 import { getSafeLicenseTelegramUrl, getSafeTelHref } from '../logic/contacts';
 import { exportLicensesToExcel } from '../export/excelExport';
+import { UserCalculationParamsEditor } from './UserCalculationParamsEditor';
+
+function buildAppLaunchUrl(
+  baseUrl: string,
+  keyCode: string,
+  scope?: 'cipher' | 'basement'
+): string {
+  const cleanBase = (baseUrl || '').trim();
+  if (!cleanBase) return '#';
+  const sep = cleanBase.includes('?') ? '&' : '?';
+  const scopePart = scope === 'basement' ? '&scope=basement' : '';
+  return `${cleanBase}${sep}autoKey=${encodeURIComponent(keyCode)}&adminMode=true${scopePart}`;
+}
 
 interface LicensesViewProps {
   licenses: ManagedLicenseRecord[];
   isCloudAdmin: boolean;
+  registeredApps?: RegisteredApp[];
   onOpenCreateModal: () => void;
   onOpenEditModal: (license: ManagedLicenseRecord) => void;
   onToggleActive: (license: ManagedLicenseRecord) => void;
@@ -60,18 +77,31 @@ interface LicensesViewProps {
     keyHash: string,
     nextCalculations: Record<string, boolean>
   ) => void;
+  onSaveCalculationParams: (
+    license: ManagedLicenseRecord,
+    params: {
+      rawCipherPreview?: string;
+      cipherSnapshot?: Record<string, unknown> | null;
+      basementOverrides?: Record<string, unknown> | null;
+      locked: boolean;
+      actionLabel?: string;
+      details?: string;
+    }
+  ) => Promise<void>;
   onSeedDemoKeys: () => void;
 }
 
 export const LicensesView: React.FC<LicensesViewProps> = ({
   licenses,
   isCloudAdmin,
+  registeredApps: propsRegisteredApps,
   onOpenCreateModal,
   onOpenEditModal,
   onToggleActive,
   onToggleArchive,
   onDeleteLicense,
   onUpdateCalculations,
+  onSaveCalculationParams,
   onSeedDemoKeys,
 }) => {
   const [searchQuery, setSearchQuery] = useState('');
@@ -81,8 +111,13 @@ export const LicensesView: React.FC<LicensesViewProps> = ({
   const [copiedHash, setCopiedHash] = useState<string | null>(null);
   const [isExporting, setIsExporting] = useState(false);
   const [expandedCipherHash, setExpandedCipherHash] = useState<string | null>(null);
+  const [editingParamsHash, setEditingParamsHash] = useState<string | null>(null);
+  const [unlockingHash, setUnlockingHash] = useState<string | null>(null);
 
-  const registeredApps = useMemo(() => getAllRegisteredApps(), []);
+  const registeredApps = useMemo(
+    () => (propsRegisteredApps && propsRegisteredApps.length > 0 ? propsRegisteredApps : getAllRegisteredApps()),
+    [propsRegisteredApps]
+  );
 
   // Копирование ключа в буфер
   const handleCopyKey = (key: string, hash: string) => {
@@ -519,96 +554,273 @@ export const LicensesView: React.FC<LicensesViewProps> = ({
                   </div>
                 </div>
 
-                {/* Быстрые переходы и кнопка раскрытия панели активированного шифра */}
-                <div className="pt-2.5 pb-2 flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-t border-slate-800/80">
+                {/* Кнопка раскрытия панели пользователя и индикатор фиксации */}
+                <div className="pt-2.5 pb-2 flex flex-wrap items-center justify-between gap-2 border-t border-slate-800/80">
                   <button
                     type="button"
-                    onClick={() => setExpandedCipherHash((prev) => (prev === rec.keyHash ? null : rec.keyHash))}
+                    data-testid={`toggle-user-panel-${rec.keyHash}`}
+                    onClick={() => {
+                      const nextExpanded = expandedCipherHash === rec.keyHash ? null : rec.keyHash;
+                      setExpandedCipherHash(nextExpanded);
+                      if (!nextExpanded && editingParamsHash === rec.keyHash) {
+                        setEditingParamsHash(null);
+                      }
+                    }}
                     className="inline-flex items-center gap-1.5 text-xs text-sky-400 hover:text-sky-300 font-semibold cursor-pointer"
                   >
-                    <Sparkles className="w-3.5 h-3.5 text-sky-400" />
+                    <ChevronDown
+                      className={`w-4 h-4 transition-transform ${
+                        expandedCipherHash === rec.keyHash ? 'rotate-180' : ''
+                      }`}
+                    />
                     <span>
                       {expandedCipherHash === rec.keyHash
-                        ? 'Скрыть активированный шифр и параметры ▲'
-                        : 'Показать активированный шифр и параметры ▼'}
+                        ? 'Скрыть панель расчётов и параметров'
+                        : 'Открыть расчёты, переходы в приложения и параметры'}
                     </span>
                   </button>
 
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    <span className="text-[10px] text-slate-400">Быстрый переход к расчётам:</span>
-                    <a
-                      href={`https://vladsinkevich3.github.io/teplofiz-lock/?autoKey=${encodeURIComponent(rec.keyCode)}&adminMode=true`}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      title="Перейти в Теплофизику с автоматической активацией ключа этого пользователя"
-                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-sky-600/20 hover:bg-sky-600/40 border border-sky-500/30 text-sky-300 text-[10px] font-bold"
-                    >
-                      <span>Теплофизика</span>
-                      <ExternalLink className="w-2.5 h-2.5 opacity-70" />
-                    </a>
-                    <a
-                      href={`https://vladsinkevich3.github.io/E-c-o-l-o-g-y-lock/?autoKey=${encodeURIComponent(rec.keyCode)}&adminMode=true`}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      title="Перейти в Экологию с автоматической активацией ключа этого пользователя"
-                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-emerald-600/20 hover:bg-emerald-600/40 border border-emerald-500/30 text-emerald-300 text-[10px] font-bold"
-                    >
-                      <span>Экология</span>
-                      <ExternalLink className="w-2.5 h-2.5 opacity-70" />
-                    </a>
-                    <a
-                      href={`https://vladsinkevich3.github.io/TGU-lock/?autoKey=${encodeURIComponent(rec.keyCode)}&adminMode=true`}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      title="Перейти в ТГУ с автоматической активацией ключа этого пользователя"
-                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-indigo-600/20 hover:bg-indigo-600/40 border border-indigo-500/30 text-indigo-300 text-[10px] font-bold"
-                    >
-                      <span>ТГУ</span>
-                      <ExternalLink className="w-2.5 h-2.5 opacity-70" />
-                    </a>
+                  <div className="flex flex-wrap items-center gap-2 text-[10px]">
+                    {rec.locked ? (
+                      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-amber-500/15 text-amber-300 border border-amber-500/30 font-semibold">
+                        <Lock className="w-3 h-3" />
+                        <span>Зафиксирован{rec.rawCipherPreview ? `: ${rec.rawCipherPreview}` : ''}</span>
+                      </span>
+                    ) : rec.rawCipherPreview ? (
+                      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-slate-800 text-slate-300 border border-slate-700">
+                        <Unlock className="w-3 h-3 text-emerald-400" />
+                        <span>{rec.rawCipherPreview}</span>
+                      </span>
+                    ) : null}
                   </div>
                 </div>
 
-                {/* Раскрывающаяся панель с активированным шифром, изменением параметров и учётом изменений (аудит) */}
+                {/* Раскрывающаяся панель с переходом к расчёту, правкой любых параметров и аудитом */}
                 {expandedCipherHash === rec.keyHash && (
-                  <div className="bg-slate-950 border border-sky-500/40 rounded-xl p-4 space-y-3 text-xs mb-3 animate-fadeIn">
-                    <div className="flex items-center justify-between border-b border-slate-800 pb-2">
-                      <div className="font-bold text-white flex items-center gap-1.5">
-                        <KeyRound className="w-4 h-4 text-sky-400" />
-                        <span>Расчёты и параметры пользователя: {rec.ownerName} (ключ: {rec.keyCode})</span>
+                  <div
+                    data-testid={`user-expanded-panel-${rec.keyHash}`}
+                    className="bg-slate-950 border border-sky-500/40 rounded-xl p-4 space-y-3.5 text-xs mb-3"
+                  >
+                    {/* Статус зафиксированного шифра / варианта */}
+                    <div
+                      className={`rounded-xl p-3 border space-y-1 ${
+                        rec.locked
+                          ? 'bg-amber-950/20 border-amber-500/35'
+                          : 'bg-slate-900/80 border-slate-800'
+                      }`}
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex items-center gap-1.5 font-bold">
+                          {rec.locked ? (
+                            <>
+                              <Lock className="w-3.5 h-3.5 text-amber-400" />
+                              <span className="text-amber-300">Шифр / вариант зафиксирован</span>
+                            </>
+                          ) : (
+                            <>
+                              <Unlock className="w-3.5 h-3.5 text-emerald-400" />
+                              <span className="text-emerald-300">Вариант свободен (фиксация не установлена)</span>
+                            </>
+                          )}
+                        </div>
+                        {rec.updatedAt && (
+                          <span className="text-[10px] text-slate-400 font-mono">
+                            Обновлено: {new Date(rec.updatedAt).toLocaleString('ru-RU')}
+                          </span>
+                        )}
                       </div>
+                      <div className="font-mono text-white text-xs break-all">
+                        {rec.rawCipherPreview || 'Превью шифра ещё не задано (нажмите «Параметры», чтобы задать)'}
+                      </div>
+                    </div>
+
+                    {/* Панель действий: Права, Параметры, Откл., Снять фиксацию */}
+                    <div className="flex flex-wrap items-center gap-2">
                       <button
                         type="button"
                         onClick={() => onOpenEditModal(rec)}
-                        className="inline-flex items-center gap-1 px-3 py-1 rounded-lg bg-sky-600 hover:bg-sky-500 text-white text-xs font-bold transition cursor-pointer shadow"
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-600/20 hover:bg-emerald-600/35 text-emerald-300 border border-emerald-500/35 text-xs font-bold transition cursor-pointer"
                       >
-                        <Edit3 className="w-3.5 h-3.5" />
-                        <span>Изменить параметры и шифр</span>
+                        <Shield className="w-3.5 h-3.5" />
+                        <span>Права и контакты</span>
                       </button>
+
+                      <button
+                        type="button"
+                        data-testid={`open-params-editor-${rec.keyHash}`}
+                        onClick={() =>
+                          setEditingParamsHash((prev) =>
+                            prev === rec.keyHash ? null : rec.keyHash
+                          )
+                        }
+                        className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border text-xs font-bold transition cursor-pointer ${
+                          editingParamsHash === rec.keyHash
+                            ? 'bg-indigo-600 text-white border-indigo-400 shadow'
+                            : 'bg-indigo-600/20 hover:bg-indigo-600/35 text-indigo-200 border-indigo-500/40'
+                        }`}
+                      >
+                        <SlidersHorizontal className="w-3.5 h-3.5" />
+                        <span>
+                          {editingParamsHash === rec.keyHash
+                            ? 'Скрыть редактор параметров'
+                            : 'Параметры (изменить и сохранить)'}
+                        </span>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => onToggleActive(rec)}
+                        className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border text-xs font-bold transition cursor-pointer ${
+                          rec.active
+                            ? 'bg-rose-950/50 hover:bg-rose-900/60 text-rose-300 border-rose-500/40'
+                            : 'bg-emerald-950/60 hover:bg-emerald-900/70 text-emerald-300 border-emerald-500/40'
+                        }`}
+                      >
+                        <Power className="w-3.5 h-3.5" />
+                        <span>{rec.active ? 'Откл.' : 'Вкл.'}</span>
+                      </button>
+
+                      {rec.locked && (
+                        <button
+                          type="button"
+                          disabled={unlockingHash === rec.keyHash}
+                          data-testid={`unlock-calc-btn-${rec.keyHash}`}
+                          onClick={async () => {
+                            setUnlockingHash(rec.keyHash);
+                            try {
+                              await onSaveCalculationParams(rec, {
+                                rawCipherPreview: rec.rawCipherPreview || '',
+                                locked: false,
+                                actionLabel: 'Снятие фиксации',
+                                details: `Снята фиксация варианта (${rec.rawCipherPreview || 'без превью'})`,
+                              });
+                            } finally {
+                              setUnlockingHash(null);
+                            }
+                          }}
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-amber-600/20 hover:bg-amber-600/35 text-amber-300 border border-amber-500/40 text-xs font-bold transition cursor-pointer disabled:opacity-50"
+                        >
+                          <RotateCcw className="w-3.5 h-3.5" />
+                          <span>
+                            {unlockingHash === rec.keyHash ? 'Снятие...' : 'Снять фиксацию'}
+                          </span>
+                        </button>
+                      )}
                     </div>
 
-                    <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-                      <div className="bg-slate-900 border border-slate-800 rounded-lg p-3 space-y-1">
-                        <div className="text-[11px] font-semibold text-sky-300">Превью активного шифра:</div>
-                        <div className="font-mono text-white text-xs bg-slate-950 p-2.5 rounded border border-slate-800 break-all">
-                          {rec.rawCipherPreview || 'Шифр ещё не зафиксирован в облаке'}
-                        </div>
+                    {/* Переход к расчёту пользователя в конкретном приложении */}
+                    <div className="bg-slate-900/70 border border-slate-800 rounded-xl p-3 space-y-2">
+                      <div className="text-[11px] font-bold text-sky-300 flex items-center gap-1.5">
+                        <ExternalLink className="w-3.5 h-3.5" />
+                        <span>Перейти к расчёту пользователя в приложении (режим редактирования):</span>
                       </div>
+                      <div className="flex flex-wrap items-center gap-2">
+                        {registeredApps.map((app) => {
+                          const hasAccess = hasAnyAccessForApp(
+                            rec.enabledCalculations,
+                            rec.masterApps,
+                            app.id
+                          );
+                          const isMasterApp = rec.masterApps?.includes(app.id);
+                          const isMultiScope = app.id === 'thermophysics' || app.id === 'ecology';
+                          const secondScopeLabel =
+                            app.id === 'thermophysics' ? 'Подвал' : 'Экономика';
 
-                      <div className="bg-slate-900 border border-slate-800 rounded-lg p-3 space-y-1">
-                        <div className="text-[11px] font-semibold text-emerald-300">Переопределения подвала / объекта:</div>
-                        <div className="font-mono text-slate-300 text-xs bg-slate-950 p-2.5 rounded border border-slate-800">
-                          {rec.basementOverrides ? JSON.stringify(rec.basementOverrides, null, 2) : 'Параметры подвала по умолчанию'}
-                        </div>
+                          return (
+                            <div
+                              key={app.id}
+                              className={`inline-flex items-center rounded-lg border overflow-hidden ${
+                                isMasterApp
+                                  ? 'border-amber-500/45 bg-amber-950/20'
+                                  : hasAccess
+                                  ? 'border-sky-500/40 bg-sky-950/25'
+                                  : 'border-slate-800 bg-slate-950/70 opacity-75'
+                              }`}
+                            >
+                              <a
+                                href={buildAppLaunchUrl(app.githubUrl, rec.keyCode, 'cipher')}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                data-testid={`launch-app-${app.id}-${rec.keyHash}`}
+                                title={`Открыть «${app.title}» с автоактивацией ключа ${rec.keyCode} и загрузкой расчёта пользователя`}
+                                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-[11px] font-bold text-white hover:bg-white/10 transition"
+                              >
+                                {isMasterApp && <Crown className="w-3 h-3 text-amber-400" />}
+                                <span>{app.shortTitle}</span>
+                                <ExternalLink className="w-3 h-3 opacity-70" />
+                              </a>
+                              {isMultiScope && (
+                                <a
+                                  href={buildAppLaunchUrl(app.githubUrl, rec.keyCode, 'basement')}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  title={`Открыть раздел «${secondScopeLabel}» в приложении «${app.shortTitle}»`}
+                                  className="px-2 py-1.5 text-[10px] font-semibold text-sky-300 border-l border-slate-700/80 hover:bg-white/10 transition"
+                                >
+                                  {secondScopeLabel}
+                                </a>
+                              )}
+                            </div>
+                          );
+                        })}
                       </div>
                     </div>
 
-                    {rec.cipherSnapshot && (
-                      <div className="bg-slate-900 border border-slate-800 rounded-lg p-3 space-y-1">
-                        <div className="text-[11px] font-semibold text-indigo-300">Снапшот расчёта пользователя:</div>
-                        <pre className="text-[10px] text-sky-200 font-mono bg-slate-950 p-2.5 rounded border border-slate-800 overflow-x-auto max-h-40">
-                          {JSON.stringify(rec.cipherSnapshot, null, 2)}
-                        </pre>
+                    {/* Инлайн-редактор любых параметров или превью */}
+                    {editingParamsHash === rec.keyHash ? (
+                      <UserCalculationParamsEditor
+                        license={rec}
+                        onSave={async (targetRec, params) => {
+                          await onSaveCalculationParams(targetRec, params);
+                          setEditingParamsHash(null);
+                        }}
+                        onCancel={() => setEditingParamsHash(null)}
+                      />
+                    ) : (
+                      <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                        <div className="bg-slate-900 border border-slate-800 rounded-lg p-3 space-y-1.5">
+                          <div className="flex items-center justify-between">
+                            <span className="text-[11px] font-semibold text-indigo-300">
+                              Снапшот основного расчёта:
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => setEditingParamsHash(rec.keyHash)}
+                              className="text-[10px] text-sky-400 hover:underline cursor-pointer"
+                            >
+                              Редактировать
+                            </button>
+                          </div>
+                          {rec.cipherSnapshot ? (
+                            <pre className="text-[10px] text-sky-200 font-mono bg-slate-950 p-2.5 rounded border border-slate-800 overflow-x-auto max-h-40">
+                              {JSON.stringify(rec.cipherSnapshot, null, 2)}
+                            </pre>
+                          ) : (
+                            <div className="text-[11px] text-slate-500 italic bg-slate-950 p-2.5 rounded border border-slate-800">
+                              Параметры основного расчёта ещё не сохранены
+                            </div>
+                          )}
+                        </div>
+
+                        <div className="bg-slate-900 border border-slate-800 rounded-lg p-3 space-y-1.5">
+                          <div className="flex items-center justify-between">
+                            <span className="text-[11px] font-semibold text-emerald-300">
+                              Переопределения подвала / объекта:
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => setEditingParamsHash(rec.keyHash)}
+                              className="text-[10px] text-sky-400 hover:underline cursor-pointer"
+                            >
+                              Редактировать
+                            </button>
+                          </div>
+                          <pre className="text-[10px] text-slate-300 font-mono bg-slate-950 p-2.5 rounded border border-slate-800 overflow-x-auto max-h-40">
+                            {rec.basementOverrides
+                              ? JSON.stringify(rec.basementOverrides, null, 2)
+                              : 'Параметры по умолчанию'}
+                          </pre>
+                        </div>
                       </div>
                     )}
 
@@ -626,7 +838,10 @@ export const LicensesView: React.FC<LicensesViewProps> = ({
                       {rec.auditLog && rec.auditLog.length > 0 ? (
                         <div className="space-y-1.5 max-h-36 overflow-y-auto">
                           {rec.auditLog.map((logItem, idx) => (
-                            <div key={idx} className="bg-slate-950 p-2 rounded border border-slate-800 text-[11px] flex items-start justify-between gap-2">
+                            <div
+                              key={idx}
+                              className="bg-slate-950 p-2 rounded border border-slate-800 text-[11px] flex items-start justify-between gap-2"
+                            >
                               <div>
                                 <span className="font-bold text-white">{logItem.action}:</span>{' '}
                                 <span className="text-slate-300">{logItem.details}</span>
@@ -639,7 +854,7 @@ export const LicensesView: React.FC<LicensesViewProps> = ({
                         </div>
                       ) : (
                         <p className="text-[11px] text-slate-500 italic">
-                          История изменений пуста. Все правки и переключения прав фиксируются автоматически.
+                          История изменений пуста. Все правки параметров и переключения прав фиксируются автоматически.
                         </p>
                       )}
                     </div>
