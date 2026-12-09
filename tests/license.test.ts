@@ -89,8 +89,13 @@ import {
   submitChangeRequest,
 } from '../src/logic/changeRequestsService';
 import {
+  buildEcologyChangeRequestModalTsx,
+  buildEcologyChangeRequestsLogicTs,
   patchClientAppTsxAutoKey,
   patchClientFirebaseTs,
+  patchEcologyAppTsxForChangeRequests,
+  patchEcologyEconomicsCalculatorTsx,
+  patchEcologyTaskCipherInputTsx,
   patchFirebaseLicenseTsStrictCentral,
   patchLocalLicenseTsStrictCentral,
   patchTguChangeRequestsTs,
@@ -580,3 +585,90 @@ export default function App() {
   assert.ok(firebaseImportMatch![1].includes('isSignedInAdmin'));
   assert.ok(firebaseImportMatch![1].includes('signInAdminWithGoogle'));
 });
+
+test('Ecology change request patchers wire Header, TaskCipherInput, EconomicsCalculator, and modal cleanly', () => {
+  const logicTs = buildEcologyChangeRequestsLogicTs();
+  const modalTsx = buildEcologyChangeRequestModalTsx();
+  assert.ok(logicTs.includes("appId: 'ecology'"));
+  assert.ok(logicTs.includes("status: 'pending'"));
+  assert.ok(modalTsx.includes('Мои заявки'));
+  assert.ok(modalTsx.includes('buildEcologyMailtoNotifyUrl'));
+
+  const sampleEcoApp = `
+import { LicenseModal } from './components/LicenseModal';
+export default function App() {
+  const [licenseModalScope, setLicenseModalScope] = useState<LicenseScope>('cipher');
+  return (
+    <div>
+      <Header
+        activeTab={activeTab}
+        onOpenLicenseModal={openLicenseModal}
+      />
+      <TaskCipherInput
+        cipher={cipher}
+        onOpenLicenseModal={() => openLicenseModal('cipher')}
+      />
+      <EconomicsCalculator
+        cipher={cipher}
+        onOpenLicenseModal={() => openLicenseModal('basement')}
+      />
+      <LicenseModal
+        isOpen={isLicenseModalOpen}
+        initialScope={licenseModalScope}
+        onClose={() => setIsLicenseModalOpen(false)}
+        onSuccess={handleLicenseActivated}
+      />
+    </div>
+  );
+}
+`;
+  const patched1 = patchEcologyAppTsxForChangeRequests(sampleEcoApp);
+  const patched2 = patchEcologyAppTsxForChangeRequests(patched1);
+  assert.equal(patched1, patched2);
+
+  const hdrSlice = patched1.slice(patched1.indexOf('<Header'), patched1.indexOf('/>', patched1.indexOf('<Header')) + 2);
+  const taskSlice = patched1.slice(patched1.indexOf('<TaskCipherInput'), patched1.indexOf('/>', patched1.indexOf('<TaskCipherInput')) + 2);
+  const econSlice = patched1.slice(patched1.indexOf('<EconomicsCalculator'), patched1.indexOf('/>', patched1.indexOf('<EconomicsCalculator')) + 2);
+  assert.ok(hdrSlice.includes('onOpenChangeRequest'));
+  assert.ok(taskSlice.includes('onOpenChangeRequest'));
+  assert.ok(econSlice.includes('onOpenChangeRequest'));
+
+  const sampleTask = `
+import { Calculator } from 'lucide-react';
+interface TaskCipherInputProps {
+  isCipherLocked: boolean;
+  isCipherLicensed: boolean;
+  onOpenLicenseModal: () => void;
+}
+export const TaskCipherInput: React.FC<TaskCipherInputProps> = ({
+  isCipherLocked,
+  isCipherLicensed,
+  onOpenLicenseModal,
+}) => (
+  <button><span>{isCipherLocked ? 'Вариант рассчитан и зафиксирован' : 'Рассчитать и зафиксировать'}</span></button>
+);
+`;
+  const patchedTask = patchEcologyTaskCipherInputTsx(sampleTask);
+  assert.equal(patchEcologyTaskCipherInputTsx(patchedTask), patchedTask);
+  assert.ok(patchedTask.includes('task-change-request-btn'));
+
+  const sampleEcon = `
+import { Calculator } from 'lucide-react';
+interface EconomicsCalculatorProps {
+  isEconomicsLocked: boolean;
+  isEconomicsLicensed: boolean;
+  onOpenLicenseModal: () => void;
+}
+export const EconomicsCalculator: React.FC<EconomicsCalculatorProps> = ({
+  isEconomicsLocked,
+  isEconomicsLicensed,
+  onOpenLicenseModal,
+}) => (
+  <button><span>{isEconomicsLocked ? 'Экономика рассчитана' : 'Рассчитать и зафиксировать'}</span></button>
+);
+`;
+  const patchedEcon = patchEcologyEconomicsCalculatorTsx(sampleEcon);
+  assert.equal(patchEcologyEconomicsCalculatorTsx(patchedEcon), patchedEcon);
+  assert.ok(patchedEcon.includes('economics-change-request-btn'));
+});
+

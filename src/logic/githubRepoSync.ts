@@ -503,6 +503,10 @@ export function patchLocalLicenseTsStrictCentral(original: string, appId: string
   let next = original;
 
   // 1. Безопасная очистка BUILT_IN_KEYS через сбалансированные скобки
+  next = next.replace(
+    /(\[\]\s*(?:\/\*\s*очищено:[^*]*\*\/\s*){2,})/g,
+    `[] /* очищено: строгая проверка через Единый Центр (${appId}) */`
+  );
   const builtInMatch = next.match(/export const BUILT_IN_KEYS[^=]*=\s*\[/);
   if (
     builtInMatch &&
@@ -1067,14 +1071,347 @@ export function patchTguChangeRequestsTs(original: string): string {
   return next;
 }
 
+export function buildEcologyChangeRequestsLogicTs(): string {
+  return `/**
+ * @license
+ * SPDX-License-Identifier: Apache-2.0
+ * Модуль заявок на изменение параметров и прав расчёта (Инженерная экология)
+ * - Сохраняет локальную историю заявок в localStorage
+ * - Отправляет заявки в Firebase Firestore (/change_requests) с appId='ecology' и status='pending'
+ * - Формирует быстрые ссылки уведомления администратора в Telegram и по Email
+ */
+
+import { doc, serverTimestamp, setDoc } from 'firebase/firestore';
+import { db } from '../firebase';
+import type { DecodedCipher } from './decodeCipher';
+import {
+  LicenseScope,
+  getActiveKeyHash,
+  getLocalPairIdForKeyHash,
+} from './license';
+import {
+  CreatorContactInfo,
+  DEFAULT_CREATOR_CONTACT,
+  getSafeTelegramUrl,
+  sanitizeCreatorContact,
+} from './creatorSettings';
+
+export const ADMIN_NOTIFICATION_EMAIL = 'vladsinkevich3@gmail.com';
+const LOCAL_ECOLOGY_REQUESTS_KEY = 'ecology_change_requests_v1';
+const CHANGE_REQUESTS_EVENT = 'ecology_change_requests_changed_v1';
+
+export type EcologyChangeRequestStatus = 'pending' | 'approved' | 'rejected';
+
+export interface EcologyChangeRequestItem {
+  fieldKey: string;
+  fieldLabel: string;
+  currentValue: string;
+  targetValue: string;
+}
+
+export interface EcologyChangeRequestRecord {
+  id: string;
+  appId: 'ecology';
+  scope: LicenseScope;
+  pairId: string | null;
+  keyHash: string | null;
+  keyPreview: string | null;
+  requesterName: string;
+  telegram: string;
+  phone: string;
+  message: string;
+  requestedCalculations: string[];
+  requestedChanges: EcologyChangeRequestItem[];
+  status: EcologyChangeRequestStatus;
+  createdAt: string;
+  source: 'cloud' | 'local';
+}
+
+export interface EcologyFieldPreset {
+  key: string;
+  label: string;
+  placeholder: string;
+}
+
+export const ECOLOGY_CIPHER_FIELD_PRESETS: EcologyFieldPreset[] = [
+  { key: 'cipher', label: 'Шифр задания целиком', placeholder: 'Например: Котельная – МНСК – ДМ – ...' },
+  { key: 'city', label: 'Город и климатология (cityCode)', placeholder: 'Например: ХАБ / МНСК / КЛГ' },
+  { key: 'fuel', label: 'Вид топлива (wallCode)', placeholder: 'Например: Природный газ' },
+  { key: 'furnace', label: 'Топка (roofCode)', placeholder: 'Укажите требуемую модель топки' },
+  { key: 'collector', label: 'Золоуловитель (basementCode)', placeholder: 'Укажите аппарат очистки' },
+  { key: 'fuelMode', label: 'Расход топлива Bт и часы τ', placeholder: 'Например: Bт = 1800, τ = 2100' },
+  { key: 'stack', label: 'Труба (H, w₀, tд)', placeholder: 'Например: H = 30 м, w₀ = 12 м/с' },
+  { key: 'unlock', label: 'Снять фиксацию ЭКО-1 (Шифр)', placeholder: 'Снять фиксацию (разблокировать)' },
+  { key: 'permissions', label: 'Права на расчёты (ЭКО-1 / ЭКО-2)', placeholder: 'Открыть оба раздела' },
+  { key: 'custom', label: 'Другой параметр', placeholder: 'Укажите желаемое значение' },
+];
+
+export const ECOLOGY_ECONOMICS_FIELD_PRESETS: EcologyFieldPreset[] = [
+  { key: 'economicsZone', label: 'Территория / коэффициент δ', placeholder: 'Например: Промышленная зона (δ = 0.8)' },
+  { key: 'economicsCurrency', label: 'Валюта экономики (BYN / у.е.)', placeholder: 'Переключить на BYN / у.е.' },
+  { key: 'economicsRates', label: 'Параметры ущерба и штрафов (γ, kн)', placeholder: 'Укажите требуемые значения' },
+  { key: 'unlockEconomics', label: 'Снять фиксацию ЭКО-2 (Экономика)', placeholder: 'Снять фиксацию (разблокировать)' },
+  { key: 'permissions', label: 'Права на расчёты (ЭКО-1 / ЭКО-2)', placeholder: 'Открыть ЭКО-2 (Экономика)' },
+  { key: 'custom', label: 'Другой параметр экономики', placeholder: 'Укажите желаемое значение' },
+];
+
+export function getEcologyFieldPresets(scope: LicenseScope): EcologyFieldPreset[] {
+  return scope === 'basement' ? ECOLOGY_ECONOMICS_FIELD_PRESETS : ECOLOGY_CIPHER_FIELD_PRESETS;
+}
+
+export function getEcologyCurrentFieldValue(
+  fieldKey: string,
+  cipher: DecodedCipher
+): string {
+  const ov = cipher.overrides || {};
+  const econ = ov.economicsOverrides || {};
+  switch (fieldKey) {
+    case 'cipher':
+      return cipher.rawCipher || \`\${cipher.cityCode}, \${cipher.wallCode}\`;
+    case 'city':
+      return cipher.cityCode || '';
+    case 'fuel':
+      return cipher.wallCode || '';
+    case 'furnace':
+      return cipher.roofCode || '';
+    case 'collector':
+      return cipher.basementCode || '';
+    case 'fuelMode':
+      return \`Bт=\${ov.fuelAnnual ?? '—'}, τ=\${ov.operatingHours ?? '—'}\`;
+    case 'stack':
+      return \`H=\${ov.stackHeight ?? cipher.floorsCount ?? '—'} м, w₀=\${ov.gasVelocity ?? '—'} м/с\`;
+    case 'economicsZone':
+      return econ.zoneId ? \`\${econ.zoneId} (δ=\${econ.delta ?? '—'})\` : econ.delta !== undefined ? \`δ=\${econ.delta}\` : 'По умолчанию';
+    case 'economicsCurrency':
+      return econ.currencyUnit === 'BYN' ? 'BYN' : 'у.е.';
+    case 'economicsRates':
+      return \`γ=\${econ.gamma ?? 2.4}, kн=\${econ.normEfficiency ?? 0.12}\`;
+    case 'unlock':
+    case 'unlockEconomics':
+      return 'Вариант зафиксирован';
+    case 'permissions':
+      return 'Текущие права ключа';
+    default:
+      return '';
+  }
+}
+
+function getSafeStorage(): Storage | null {
+  try {
+    if (typeof globalThis !== 'undefined' && 'localStorage' in globalThis && globalThis.localStorage) {
+      return globalThis.localStorage;
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+export function getLocalEcologyChangeRequests(): EcologyChangeRequestRecord[] {
+  const storage = getSafeStorage();
+  if (!storage) return [];
+  try {
+    const raw = storage.getItem(LOCAL_ECOLOGY_REQUESTS_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return (parsed as EcologyChangeRequestRecord[]).sort(
+      (a, b) => Date.parse(b.createdAt || '') - Date.parse(a.createdAt || '')
+    );
+  } catch {
+    return [];
+  }
+}
+
+function writeLocalEcologyChangeRequests(list: EcologyChangeRequestRecord[]): void {
+  const storage = getSafeStorage();
+  if (!storage) return;
+  try {
+    storage.setItem(LOCAL_ECOLOGY_REQUESTS_KEY, JSON.stringify(list.slice(0, 150)));
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent(CHANGE_REQUESTS_EVENT));
+    }
+  } catch {
+    // ignore quota errors
+  }
+}
+
+export function subscribeLocalEcologyChangeRequests(cb: () => void): () => void {
+  if (typeof window === 'undefined') return () => {};
+  const onCustom = () => cb();
+  const onStorage = (e: StorageEvent) => {
+    if (e.key === LOCAL_ECOLOGY_REQUESTS_KEY) cb();
+  };
+  window.addEventListener(CHANGE_REQUESTS_EVENT, onCustom);
+  window.addEventListener('storage', onStorage);
+  return () => {
+    window.removeEventListener(CHANGE_REQUESTS_EVENT, onCustom);
+    window.removeEventListener('storage', onStorage);
+  };
+}
+
+export function formatEcologyChangeRequestText(req: EcologyChangeRequestRecord): string {
+  const scopeLabel = req.scope === 'basement' ? 'ЭКО-2 (Экономика)' : 'ЭКО-1 (Шифр)';
+  const lines: string[] = [
+    \`Заявка на изменение расчёта Экологии (\${scopeLabel})\`,
+    \`ID: \${req.id}\`,
+    \`От: \${req.requesterName}\`,
+  ];
+  if (req.keyPreview) lines.push(\`Ключ: \${req.keyPreview}\`);
+  if (req.telegram) lines.push(\`Telegram: \${req.telegram}\`);
+  if (req.phone) lines.push(\`Телефон: \${req.phone}\`);
+  if (req.requestedChanges.length > 0) {
+    lines.push('');
+    lines.push('Что изменить:');
+    req.requestedChanges.forEach((ch, idx) => {
+      const fromPart = ch.currentValue ? \`\${ch.currentValue} -> \` : '';
+      lines.push(\`\${idx + 1}. \${ch.fieldLabel}: \${fromPart}\${ch.targetValue}\`);
+    });
+  }
+  if (req.message) {
+    lines.push('');
+    lines.push(\`Комментарий: \${req.message}\`);
+  }
+  return lines.join('\\n');
+}
+
+export function buildEcologyTelegramNotifyUrl(
+  req: EcologyChangeRequestRecord,
+  creatorInfo?: CreatorContactInfo
+): string {
+  const contact = creatorInfo ? sanitizeCreatorContact(creatorInfo) : DEFAULT_CREATOR_CONTACT;
+  const base = getSafeTelegramUrl(contact.telegram);
+  return \`\${base}?text=\${encodeURIComponent(formatEcologyChangeRequestText(req))}\`;
+}
+
+export function buildEcologyMailtoNotifyUrl(
+  req: EcologyChangeRequestRecord,
+  adminEmail = ADMIN_NOTIFICATION_EMAIL
+): string {
+  const scopeLabel = req.scope === 'basement' ? 'ЭКО-2 Экономика' : 'ЭКО-1 Шифр';
+  const subject = \`Запрос на изменение Экологии (\${scopeLabel}) — \${req.requesterName} [\${req.id}]\`;
+  const body = formatEcologyChangeRequestText(req);
+  const safeEmail = adminEmail.replace(/[\\r\\n\\s<>]/g, '');
+  return \`mailto:\${safeEmail}?subject=\${encodeURIComponent(subject)}&body=\${encodeURIComponent(body)}\`;
+}
+
+export async function submitEcologyChangeRequest(input: {
+  scope: LicenseScope;
+  requesterName: string;
+  telegram?: string;
+  phone?: string;
+  message?: string;
+  requestedChanges: EcologyChangeRequestItem[];
+}): Promise<EcologyChangeRequestRecord> {
+  const cleanName = input.requesterName.trim().slice(0, 120);
+  if (!cleanName) {
+    throw new Error('Укажите ваше имя или ФИО.');
+  }
+
+  const cleanChanges = input.requestedChanges
+    .map((c) => ({
+      fieldKey: (c.fieldKey || 'custom').trim().slice(0, 64),
+      fieldLabel: (c.fieldLabel || 'Параметр').trim().slice(0, 120),
+      currentValue: (c.currentValue || '').trim().slice(0, 240),
+      targetValue: (c.targetValue || '').trim().slice(0, 240),
+    }))
+    .filter((c) => Boolean(c.targetValue));
+
+  const cleanMessage = (input.message || '').trim().slice(0, 1000);
+  if (cleanChanges.length === 0 && !cleanMessage) {
+    throw new Error('Укажите хотя бы одно изменение или напишите комментарий.');
+  }
+
+  const activeHash =
+    getActiveKeyHash(input.scope) ||
+    getActiveKeyHash('cipher') ||
+    getActiveKeyHash('basement') ||
+    null;
+  const pairId = activeHash
+    ? getLocalPairIdForKeyHash(activeHash) || activeHash.slice(0, 12)
+    : null;
+  const keyPreview = activeHash ? \`Ключ \${activeHash.slice(0, 8).toUpperCase()}…\` : null;
+  const cleanTg = (input.telegram || '').trim().slice(0, 64);
+  const cleanPhone = (input.phone || '').trim().slice(0, 32);
+  const requesterContact = [cleanTg, cleanPhone].filter(Boolean).join(' · ').slice(0, 100);
+  const id = \`req_\${Date.now().toString(36)}_\${Math.random().toString(36).slice(2, 7)}\`;
+  const nowIso = new Date().toISOString();
+
+  let syncedToCloud = false;
+  if (db) {
+    try {
+      await setDoc(doc(db, 'change_requests', id), {
+        id,
+        appId: 'ecology',
+        scope: input.scope,
+        pairId,
+        requesterName: cleanName,
+        requesterContact,
+        telegram: cleanTg,
+        phone: cleanPhone,
+        keyHash: activeHash,
+        keyPreview,
+        message: cleanMessage,
+        comment: cleanMessage,
+        requestedCalculations:
+          input.scope === 'basement' ? ['ecology_2'] : ['ecology_1', 'ecology_2'],
+        requestedChanges: cleanChanges,
+        changes: cleanChanges.map((c) => ({
+          fieldKey: c.fieldKey,
+          fieldLabel: c.fieldLabel,
+          currentValue: c.currentValue,
+          requestedValue: c.targetValue,
+        })),
+        status: 'pending',
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+      syncedToCloud = true;
+    } catch (err) {
+      console.warn('Ошибка отправки заявки в Firestore, сохранено локально:', err);
+    }
+  }
+
+  const record: EcologyChangeRequestRecord = {
+    id,
+    appId: 'ecology',
+    scope: input.scope,
+    pairId,
+    keyHash: activeHash,
+    keyPreview,
+    requesterName: cleanName,
+    telegram: cleanTg,
+    phone: cleanPhone,
+    message: cleanMessage,
+    requestedCalculations:
+      input.scope === 'basement' ? ['ecology_2'] : ['ecology_1', 'ecology_2'],
+    requestedChanges: cleanChanges,
+    status: 'pending',
+    createdAt: nowIso,
+    source: syncedToCloud ? 'cloud' : 'local',
+  };
+
+  const prev = getLocalEcologyChangeRequests().filter((r) => r.id !== id);
+  writeLocalEcologyChangeRequests([record, ...prev]);
+
+  return record;
+}
+`;
+}
+
 export function buildEcologyChangeRequestModalTsx(): string {
   return `/**
  * @license
  * SPDX-License-Identifier: Apache-2.0
- * Модальное окно отправки заявки администратору на изменение расчётов (Инженерная экология)
+ * Модальное окно отправки и истории заявок администратору (Инженерная экология)
+ * Синхронизировано по возможностям с Теплофизикой и ТГУ:
+ * - Переключение разделов ЭКО-1 (Шифр) / ЭКО-2 (Экономика)
+ * - Таблица конкретных изменений (Параметр -> Текущее -> Желаемое) с автоподстановкой
+ * - Кнопки уведомления в Telegram, на Email и копирование текста
+ * - Вкладка «Мои заявки» с историей обращений
  */
 
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   X,
   Send,
@@ -1084,23 +1421,32 @@ import {
   AlertTriangle,
   MessageCircle,
   ExternalLink,
+  Mail,
+  Copy,
+  Check,
+  History,
+  ArrowRight,
+  Clock,
 } from 'lucide-react';
-import { doc, serverTimestamp, setDoc } from 'firebase/firestore';
-import { db } from '../firebase';
 import { DecodedCipher } from '../logic/decodeCipher';
-import { LicenseScope, getActiveKeyHash } from '../logic/license';
+import { LicenseScope } from '../logic/license';
 import {
   CreatorContactInfo,
   DEFAULT_CREATOR_CONTACT,
-  getSafeTelegramUrl,
+  sanitizeCreatorContact,
 } from '../logic/creatorSettings';
-
-interface ChangeRequestRow {
-  fieldKey: string;
-  fieldLabel: string;
-  currentValue: string;
-  targetValue: string;
-}
+import {
+  EcologyChangeRequestItem,
+  EcologyChangeRequestRecord,
+  buildEcologyMailtoNotifyUrl,
+  buildEcologyTelegramNotifyUrl,
+  formatEcologyChangeRequestText,
+  getEcologyCurrentFieldValue,
+  getEcologyFieldPresets,
+  getLocalEcologyChangeRequests,
+  submitEcologyChangeRequest,
+  subscribeLocalEcologyChangeRequests,
+} from '../logic/changeRequests';
 
 interface ChangeRequestModalProps {
   isOpen: boolean;
@@ -1111,15 +1457,17 @@ interface ChangeRequestModalProps {
   onSubmitted?: (message: string) => void;
 }
 
-const ECOLOGY_FIELD_PRESETS: Array<{ key: string; label: string; placeholder: string }> = [
-  { key: 'cipher', label: 'Шифр / город / котельная', placeholder: 'Например: МНСК-12...' },
-  { key: 'fuel', label: 'Вид топлива (wallCode)', placeholder: 'Например: Природный газ' },
-  { key: 'furnace', label: 'Топка и золоуловитель', placeholder: 'Укажите требуемую модель' },
-  { key: 'economics', label: 'Экономика и штрафы (разд. 6–7)', placeholder: 'Открыть/обновить параметры' },
-  { key: 'unlock', label: 'Снять фиксацию варианта', placeholder: 'Снять фиксацию (разблокировать)' },
-  { key: 'permissions', label: 'Права на расчёты (ЭКО-1 / ЭКО-2)', placeholder: 'Открыть оба раздела' },
-  { key: 'custom', label: 'Другой параметр', placeholder: 'Укажите желаемое значение' },
-];
+function fmtDateShort(iso?: string | null): string {
+  if (!iso) return '—';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '—';
+  return d.toLocaleString('ru-RU', {
+    day: '2-digit',
+    month: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+  });
+}
 
 export const ChangeRequestModal: React.FC<ChangeRequestModalProps> = ({
   isOpen,
@@ -1129,53 +1477,77 @@ export const ChangeRequestModal: React.FC<ChangeRequestModalProps> = ({
   onClose,
   onSubmitted,
 }) => {
+  const contact = useMemo(() => sanitizeCreatorContact(creatorInfo), [creatorInfo]);
+  const [viewMode, setViewMode] = useState<'form' | 'sent' | 'history'>('form');
+  const [scope, setScope] = useState<LicenseScope>(initialScope);
   const [requesterName, setRequesterName] = useState('');
   const [telegram, setTelegram] = useState('');
   const [phone, setPhone] = useState('');
   const [message, setMessage] = useState('');
-  const [rows, setRows] = useState<ChangeRequestRow[]>([]);
-  const [fieldKey, setFieldKey] = useState<string>(initialScope === 'basement' ? 'economics' : 'cipher');
+  const [rows, setRows] = useState<EcologyChangeRequestItem[]>([]);
+  const [fieldKey, setFieldKey] = useState<string>(initialScope === 'basement' ? 'economicsZone' : 'cipher');
   const [customLabel, setCustomLabel] = useState('');
   const [currentVal, setCurrentVal] = useState('');
   const [targetVal, setTargetVal] = useState('');
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
-  const [sentId, setSentId] = useState<string | null>(null);
+  const [lastRecord, setLastRecord] = useState<EcologyChangeRequestRecord | null>(null);
+  const [copiedId, setCopiedId] = useState(false);
+  const [historyList, setHistoryList] = useState<EcologyChangeRequestRecord[]>(() =>
+    getLocalEcologyChangeRequests()
+  );
+
+  const presets = useMemo(() => getEcologyFieldPresets(scope), [scope]);
+  const activePreset = presets.find((p) => p.key === fieldKey) ?? presets[0];
+
+  useEffect(() => {
+    const refresh = () => setHistoryList(getLocalEcologyChangeRequests());
+    refresh();
+    return subscribeLocalEcologyChangeRequests(refresh);
+  }, []);
 
   useEffect(() => {
     if (!isOpen) return;
+    setViewMode('form');
     setErrorMsg(null);
-    setSentId(null);
+    setLastRecord(null);
+    setCopiedId(false);
+    setScope(initialScope);
     setRows([]);
-    setFieldKey(initialScope === 'basement' ? 'economics' : 'cipher');
+    const defaultField = initialScope === 'basement' ? 'economicsZone' : 'cipher';
+    setFieldKey(defaultField);
     setCustomLabel('');
-    setCurrentVal(currentCipher.rawCipher || \`\${currentCipher.cityCode}, \${currentCipher.wallCode}\`);
+    setCurrentVal(getEcologyCurrentFieldValue(defaultField, currentCipher));
     setTargetVal('');
     if (currentCipher.studentName && !requesterName) {
-      setRequesterName(currentCipher.studentName);
+      const full = currentCipher.groupName
+        ? \`\${currentCipher.studentName} (\${currentCipher.groupName})\`
+        : currentCipher.studentName;
+      setRequesterName(full);
     }
   }, [isOpen, initialScope, currentCipher, requesterName]);
 
   if (!isOpen) return null;
 
-  const activePreset =
-    ECOLOGY_FIELD_PRESETS.find((p) => p.key === fieldKey) ?? ECOLOGY_FIELD_PRESETS[0];
+  const handleScopeSwitch = (nextScope: LicenseScope) => {
+    setScope(nextScope);
+    const nextField = nextScope === 'basement' ? 'economicsZone' : 'cipher';
+    setFieldKey(nextField);
+    setCurrentVal(getEcologyCurrentFieldValue(nextField, currentCipher));
+    setTargetVal('');
+  };
 
   const handleFieldChange = (nextKey: string) => {
     setFieldKey(nextKey);
-    if (nextKey === 'cipher') {
-      setCurrentVal(currentCipher.rawCipher || '');
-    } else if (nextKey === 'fuel') {
-      setCurrentVal(currentCipher.wallCode || '');
-    } else if (nextKey === 'furnace') {
-      setCurrentVal(\`\${currentCipher.roofCode} / \${currentCipher.basementCode}\`);
-    } else {
-      setCurrentVal('');
-    }
-    setTargetVal(nextKey === 'unlock' ? 'Снять фиксацию (разблокировать)' : '');
+    setCurrentVal(getEcologyCurrentFieldValue(nextKey, currentCipher));
+    setTargetVal(
+      nextKey === 'unlock' || nextKey === 'unlockEconomics'
+        ? 'Снять фиксацию (разблокировать)'
+        : ''
+    );
   };
 
-  const buildPendingRow = (): ChangeRequestRow | null => {
+  const buildPendingRow = (): EcologyChangeRequestItem | null => {
     const tv = targetVal.trim();
     if (!tv) return null;
     const label = fieldKey === 'custom' ? customLabel.trim() || 'Параметр' : activePreset.label;
@@ -1202,45 +1574,27 @@ export const ChangeRequestModal: React.FC<ChangeRequestModalProps> = ({
     e.preventDefault();
     setErrorMsg(null);
 
-    const cleanName = requesterName.trim().slice(0, 120);
-    if (!cleanName) {
-      setErrorMsg('Укажите ваше имя или ФИО.');
-      return;
-    }
-
     const pending = buildPendingRow();
     const allChanges = pending ? [...rows, pending] : [...rows];
-    if (allChanges.length === 0 && !message.trim()) {
-      setErrorMsg('Укажите хотя бы одно изменение или напишите комментарий.');
-      return;
-    }
-
-    const activeHash = getActiveKeyHash('cipher') || getActiveKeyHash('basement') || null;
-    const keyPreview = activeHash ? \`Ключ \${activeHash.slice(0, 8).toUpperCase()}…\` : null;
-    const id = \`req_\${Date.now().toString(36)}_\${Math.random().toString(36).slice(2, 7)}\`;
 
     setIsSubmitting(true);
     try {
-      if (!db) {
-        throw new Error('Нет подключения к базе Firebase.');
-      }
-      await setDoc(doc(db, 'change_requests', id), {
-        id,
-        appId: 'ecology',
-        requesterName: cleanName,
-        telegram: telegram.trim().slice(0, 64),
-        phone: phone.trim().slice(0, 32),
-        keyHash: activeHash,
-        keyPreview,
-        message: message.trim().slice(0, 1000),
-        requestedCalculations: ['ecology_1', 'ecology_2'],
+      const record = await submitEcologyChangeRequest({
+        scope,
+        requesterName,
+        telegram,
+        phone,
+        message,
         requestedChanges: allChanges,
-        status: 'pending',
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
       });
-      setSentId(id);
-      onSubmitted?.('Заявка на изменение отправлена в Единый Центр Лицензий!');
+      setLastRecord(record);
+      setViewMode('sent');
+      setHistoryList(getLocalEcologyChangeRequests());
+      onSubmitted?.(
+        record.source === 'cloud'
+          ? 'Заявка на изменение отправлена в Единый Центр Лицензий!'
+          : 'Заявка сохранена локально. Для мгновенной реакции отправьте уведомление в Telegram.'
+      );
     } catch (err) {
       setErrorMsg(
         err instanceof Error ? err.message : 'Не удалось отправить заявку в Единый Центр.'
@@ -1250,7 +1604,15 @@ export const ChangeRequestModal: React.FC<ChangeRequestModalProps> = ({
     }
   };
 
-  const tgAdminUrl = getSafeTelegramUrl(creatorInfo.telegram);
+  const handleCopyText = async (rec: EcologyChangeRequestRecord) => {
+    try {
+      await navigator.clipboard.writeText(formatEcologyChangeRequestText(rec));
+      setCopiedId(true);
+      window.setTimeout(() => setCopiedId(false), 1800);
+    } catch {
+      // ignore clipboard restrictions
+    }
+  };
 
   return (
     <div
@@ -1259,43 +1621,171 @@ export const ChangeRequestModal: React.FC<ChangeRequestModalProps> = ({
       aria-modal="true"
       aria-label="Запрос на изменение расчёта"
     >
-      <div className="bg-slate-900 border border-slate-700 rounded-2xl max-w-lg w-full p-5 space-y-4 shadow-2xl max-h-[90vh] overflow-y-auto text-xs text-slate-100">
-        <div className="flex items-center justify-between border-b border-slate-800 pb-3">
+      <div className="bg-slate-900 border border-slate-700 rounded-2xl max-w-xl w-full p-5 space-y-4 shadow-2xl max-h-[92vh] overflow-y-auto text-xs text-slate-100">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 pb-3">
           <div className="flex items-center gap-2">
             <Send className="w-4 h-4 text-amber-400" />
             <h3 className="text-sm font-bold text-white">Запрос на изменение расчёта (Экология)</h3>
           </div>
-          <button
-            type="button"
-            onClick={onClose}
-            className="p-1 text-slate-400 hover:text-white cursor-pointer"
-          >
-            <X className="w-4 h-4" />
-          </button>
+          <div className="flex items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => setViewMode('form')}
+              className={\`px-2.5 py-1 rounded-lg font-medium transition cursor-pointer \${
+                viewMode === 'form' || viewMode === 'sent'
+                  ? 'bg-amber-600/20 text-amber-200 border border-amber-500/40'
+                  : 'bg-slate-800 text-slate-300 hover:text-white'
+              }\`}
+            >
+              Новая заявка
+            </button>
+            <button
+              type="button"
+              onClick={() => setViewMode('history')}
+              className={\`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg font-medium transition cursor-pointer \${
+                viewMode === 'history'
+                  ? 'bg-sky-600/20 text-sky-200 border border-sky-500/40'
+                  : 'bg-slate-800 text-slate-300 hover:text-white'
+              }\`}
+            >
+              <History className="w-3.5 h-3.5" />
+              <span>Мои заявки ({historyList.length})</span>
+            </button>
+            <button
+              type="button"
+              onClick={onClose}
+              className="p-1 text-slate-400 hover:text-white cursor-pointer"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
         </div>
 
-        {sentId ? (
-          <div className="space-y-4 py-2">
+        {viewMode === 'history' ? (
+          <div className="space-y-2.5">
+            {historyList.length === 0 ? (
+              <div className="bg-slate-950/70 border border-slate-800 rounded-xl p-6 text-center text-slate-400">
+                Вы ещё не отправляли заявок на изменение из этого браузера.
+              </div>
+            ) : (
+              historyList.map((rec) => (
+                <div
+                  key={rec.id}
+                  className="bg-slate-950/80 border border-slate-800 rounded-xl p-3 space-y-2"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <span className="px-2 py-0.5 rounded bg-slate-800 text-slate-300 font-semibold">
+                        {rec.scope === 'basement' ? 'ЭКО-2 · Экономика' : 'ЭКО-1 · Шифр'}
+                      </span>
+                      <span className="font-mono text-[11px] text-slate-400">{rec.id}</span>
+                    </div>
+                    <div className="flex items-center gap-1.5 text-[11px] text-slate-400">
+                      <Clock className="w-3 h-3" />
+                      <span>{fmtDateShort(rec.createdAt)}</span>
+                      <span
+                        className={\`px-2 py-0.5 rounded font-semibold \${
+                          rec.source === 'cloud'
+                            ? 'bg-emerald-500/15 text-emerald-300'
+                            : 'bg-amber-500/15 text-amber-300'
+                        }\`}
+                      >
+                        {rec.source === 'cloud' ? 'В облаке' : 'Локально'}
+                      </span>
+                    </div>
+                  </div>
+                  {rec.requestedChanges.length > 0 && (
+                    <div className="space-y-1 text-[11px]">
+                      {rec.requestedChanges.map((c, idx) => (
+                        <div key={idx} className="flex flex-wrap items-center gap-1 text-slate-200">
+                          <span className="font-semibold text-slate-300">{c.fieldLabel}:</span>
+                          {c.currentValue && (
+                            <>
+                              <span className="text-slate-400">{c.currentValue}</span>
+                              <ArrowRight className="w-3 h-3 text-slate-500" />
+                            </>
+                          )}
+                          <span className="text-emerald-300 font-medium">{c.targetValue}</span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                  {rec.message && (
+                    <div className="text-[11px] text-slate-400 italic">«{rec.message}»</div>
+                  )}
+                  <div className="flex flex-wrap items-center justify-end gap-2 pt-1">
+                    <a
+                      href={buildEcologyTelegramNotifyUrl(rec, contact)}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-sky-600/20 hover:bg-sky-600/30 text-sky-300 border border-sky-500/30"
+                    >
+                      <MessageCircle className="w-3 h-3" />
+                      <span>Telegram</span>
+                    </a>
+                    <a
+                      href={buildEcologyMailtoNotifyUrl(rec)}
+                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700"
+                    >
+                      <Mail className="w-3 h-3" />
+                      <span>Email</span>
+                    </a>
+                  </div>
+                </div>
+              ))
+            )}
+          </div>
+        ) : viewMode === 'sent' && lastRecord ? (
+          <div className="space-y-4 py-1">
             <div className="flex items-start gap-2.5 bg-emerald-950/60 border border-emerald-500/40 rounded-xl p-3.5 text-emerald-200">
-              <CheckCircle2 className="w-5 h-5 text-emerald-400 shrink-0" />
+              <CheckCircle2 className="w-5 h-5 text-emerald-400 shrink-0 mt-0.5" />
               <div className="space-y-1">
-                <div className="font-bold text-white">Заявка отправлена администратору!</div>
+                <div className="font-bold text-white">Заявка оформлена и сохранена!</div>
                 <div className="text-[11px] text-emerald-300">
-                  ID: <span className="font-mono">{sentId}</span>. Администратор увидит её в Едином Центре Лицензий и применит изменения.
+                  ID: <span className="font-mono">{lastRecord.id}</span> ·{' '}
+                  {lastRecord.source === 'cloud'
+                    ? 'Отправлена администратору в Единый Центр Лицензий (Firebase).'
+                    : 'Сохранена локально — отправьте текст администратору в Telegram или на Email.'}
                 </div>
               </div>
             </div>
-            <div className="flex items-center justify-between gap-2">
+
+            <div className="flex flex-wrap items-center gap-2">
               <a
-                href={tgAdminUrl}
+                href={buildEcologyTelegramNotifyUrl(lastRecord, contact)}
                 target="_blank"
                 rel="noopener noreferrer"
-                className="inline-flex items-center gap-1.5 text-sky-400 hover:underline"
+                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-sky-600 hover:bg-sky-500 text-white font-semibold"
               >
                 <MessageCircle className="w-3.5 h-3.5" />
-                <span>Написать в Telegram ({creatorInfo.telegram})</span>
+                <span>Написать в Telegram ({contact.telegram})</span>
                 <ExternalLink className="w-3 h-3" />
               </a>
+              <a
+                href={buildEcologyMailtoNotifyUrl(lastRecord)}
+                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 font-medium"
+              >
+                <Mail className="w-3.5 h-3.5" />
+                <span>На Email</span>
+              </a>
+              <button
+                type="button"
+                onClick={() => void handleCopyText(lastRecord)}
+                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 font-medium cursor-pointer"
+              >
+                {copiedId ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
+                <span>{copiedId ? 'Скопировано' : 'Копировать текст'}</span>
+              </button>
+            </div>
+
+            <div className="flex justify-end gap-2 pt-2 border-t border-slate-800">
+              <button
+                type="button"
+                onClick={() => setViewMode('history')}
+                className="px-3.5 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 cursor-pointer"
+              >
+                Мои заявки
+              </button>
               <button
                 type="button"
                 onClick={onClose}
@@ -1307,6 +1797,31 @@ export const ChangeRequestModal: React.FC<ChangeRequestModalProps> = ({
           </div>
         ) : (
           <form onSubmit={handleSubmit} className="space-y-3">
+            <div className="grid grid-cols-2 gap-2">
+              <button
+                type="button"
+                onClick={() => handleScopeSwitch('cipher')}
+                className={\`py-2 px-3 rounded-xl font-semibold border transition cursor-pointer \${
+                  scope === 'cipher'
+                    ? 'bg-emerald-600/20 border-emerald-500 text-emerald-200'
+                    : 'bg-slate-950 border-slate-800 text-slate-400 hover:text-white'
+                }\`}
+              >
+                ЭКО-1 · Основной расчёт (Шифр)
+              </button>
+              <button
+                type="button"
+                onClick={() => handleScopeSwitch('basement')}
+                className={\`py-2 px-3 rounded-xl font-semibold border transition cursor-pointer \${
+                  scope === 'basement'
+                    ? 'bg-sky-600/20 border-sky-500 text-sky-200'
+                    : 'bg-slate-950 border-slate-800 text-slate-400 hover:text-white'
+                }\`}
+              >
+                ЭКО-2 · Экономика и штрафы
+              </button>
+            </div>
+
             <div className="space-y-1">
               <label className="text-slate-300 font-medium block">ФИО / Группа *</label>
               <input
@@ -1350,7 +1865,7 @@ export const ChangeRequestModal: React.FC<ChangeRequestModalProps> = ({
                   onChange={(e) => handleFieldChange(e.target.value)}
                   className="bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1.5 text-white"
                 >
-                  {ECOLOGY_FIELD_PRESETS.map((p) => (
+                  {presets.map((p) => (
                     <option key={p.key} value={p.key}>
                       {p.label}
                     </option>
@@ -1542,6 +2057,84 @@ export function patchEcologyLicenseModalTsxForChangeRequests(original: string): 
   return next;
 }
 
+export function patchEcologyTaskCipherInputTsx(original: string): string {
+  let next = original;
+  next = ensureNamedImports(next, 'lucide-react', ['Send']);
+  next = ensureNamedImports(next, '../logic/license', ['LicenseScope']);
+
+  if (!next.includes('onOpenChangeRequest?:')) {
+    next = next.replace(
+      /onOpenLicenseModal:\s*\(\)\s*=>\s*void;/,
+      `onOpenLicenseModal: () => void;\n  onOpenChangeRequest?: (scope?: LicenseScope) => void;`
+    );
+    next = next.replace(
+      /onOpenLicenseModal,\n\}\)\s*=>/,
+      `onOpenLicenseModal,\n  onOpenChangeRequest,\n}) =>`
+    );
+  }
+
+  if (!next.includes('task-change-request-btn')) {
+    next = next.replace(
+      /(<span>\{isCipherLocked \? 'Вариант рассчитан и зафиксирован' : 'Рассчитать и зафиксировать'\}<\/span>\s*<\/button>)/,
+      `$1
+          {isCipherLicensed && onOpenChangeRequest && (
+            <button
+              type="button"
+              data-testid="task-change-request-btn"
+              onClick={() => onOpenChangeRequest('cipher')}
+              className={\`px-3.5 py-2 rounded-xl text-xs font-semibold flex items-center gap-1.5 transition cursor-pointer border \${
+                isCipherLocked
+                  ? 'bg-amber-600/20 hover:bg-amber-600/30 text-amber-200 border-amber-500/40'
+                  : 'bg-slate-800 hover:bg-slate-700 text-slate-200 border-slate-700'
+              }\`}
+            >
+              <Send className="w-3.5 h-3.5 text-amber-300" />
+              <span>Запросить изменение</span>
+            </button>
+          )}`
+    );
+  }
+
+  return next;
+}
+
+export function patchEcologyEconomicsCalculatorTsx(original: string): string {
+  let next = original;
+  next = ensureNamedImports(next, 'lucide-react', ['Send']);
+  next = ensureNamedImports(next, '../logic/license', ['LicenseScope']);
+
+  if (!next.includes('onOpenChangeRequest?:')) {
+    next = next.replace(
+      /onOpenLicenseModal:\s*\(\)\s*=>\s*void;/,
+      `onOpenLicenseModal: () => void;\n  onOpenChangeRequest?: (scope?: LicenseScope) => void;`
+    );
+    next = next.replace(
+      /onOpenLicenseModal,\n\}\)\s*=>/,
+      `onOpenLicenseModal,\n  onOpenChangeRequest,\n}) =>`
+    );
+  }
+
+  if (!next.includes('economics-change-request-btn')) {
+    next = next.replace(
+      /(<span>\{isEconomicsLocked \? 'Экономика рассчитана' : 'Рассчитать и зафиксировать'\}<\/span>\s*<\/button>)/,
+      `$1
+          {isEconomicsLicensed && onOpenChangeRequest && (
+            <button
+              type="button"
+              data-testid="economics-change-request-btn"
+              onClick={() => onOpenChangeRequest('basement')}
+              className="px-3.5 py-2 rounded-xl bg-amber-600/20 hover:bg-amber-600/30 text-amber-200 border border-amber-500/40 text-xs font-semibold flex items-center gap-1.5 transition cursor-pointer"
+            >
+              <Send className="w-3.5 h-3.5 text-amber-300" />
+              <span>Запросить изменение</span>
+            </button>
+          )}`
+    );
+  }
+
+  return next;
+}
+
 export function patchEcologyAppTsxForChangeRequests(original: string): string {
   let next = original;
   if (!next.includes("from './components/ChangeRequestModal'")) {
@@ -1558,11 +2151,64 @@ export function patchEcologyAppTsxForChangeRequests(original: string): string {
     );
   }
 
-  if (!next.includes('onOpenChangeRequest={(scope)')) {
-    next = next.replace(
-      /(<Header[\s\S]*?onOpenLicenseModal=\{\(\w*\)\s*=>\s*openLicenseModal\([^)]*\)\})/,
-      `$1\n        onOpenChangeRequest={(scope) => {\n          setChangeRequestScope(scope ?? (activeTab === 'economics' ? 'basement' : 'cipher'));\n          setIsChangeRequestModalOpen(true);\n        }}`
-    );
+  // 1. Вставляем onOpenChangeRequest внутрь <Header ... /> (строго внутри тега <Header, не проваливаясь ниже!)
+  const headerStart = next.indexOf('<Header');
+  if (headerStart !== -1) {
+    const headerClose = next.indexOf('/>', headerStart);
+    if (headerClose !== -1) {
+      const headerTag = next.slice(headerStart, headerClose + 2);
+      if (!headerTag.includes('onOpenChangeRequest')) {
+        const updatedHeader = headerTag.replace(
+          /onOpenLicenseModal=\{[^\n}]+\}/,
+          `$&
+        onOpenChangeRequest={(scope) => {
+          setChangeRequestScope(scope ?? (activeTab === 'economics' ? 'basement' : 'cipher'));
+          setIsChangeRequestModalOpen(true);
+        }}`
+        );
+        next = `${next.slice(0, headerStart)}${updatedHeader}${next.slice(headerClose + 2)}`;
+      }
+    }
+  }
+
+  // 2. Передаём onOpenChangeRequest в <TaskCipherInput ... />
+  const taskStart = next.indexOf('<TaskCipherInput');
+  if (taskStart !== -1) {
+    const taskClose = next.indexOf('/>', taskStart);
+    if (taskClose !== -1) {
+      const taskTag = next.slice(taskStart, taskClose + 2);
+      if (!taskTag.includes('onOpenChangeRequest')) {
+        const updatedTask = taskTag.replace(
+          /onOpenLicenseModal=\{\(\)\s*=>\s*openLicenseModal\('cipher'\)\}/,
+          `$&
+            onOpenChangeRequest={(scope) => {
+              setChangeRequestScope(scope ?? 'cipher');
+              setIsChangeRequestModalOpen(true);
+            }}`
+        );
+        next = `${next.slice(0, taskStart)}${updatedTask}${next.slice(taskClose + 2)}`;
+      }
+    }
+  }
+
+  // 3. Передаём onOpenChangeRequest в <EconomicsCalculator ... />
+  const econStart = next.indexOf('<EconomicsCalculator');
+  if (econStart !== -1) {
+    const econClose = next.indexOf('/>', econStart);
+    if (econClose !== -1) {
+      const econTag = next.slice(econStart, econClose + 2);
+      if (!econTag.includes('onOpenChangeRequest')) {
+        const updatedEcon = econTag.replace(
+          /onOpenLicenseModal=\{\(\)\s*=>\s*openLicenseModal\('basement'\)\}/,
+          `$&
+            onOpenChangeRequest={(scope) => {
+              setChangeRequestScope(scope ?? 'basement');
+              setIsChangeRequestModalOpen(true);
+            }}`
+        );
+        next = `${next.slice(0, econStart)}${updatedEcon}${next.slice(econClose + 2)}`;
+      }
+    }
   }
 
   if (!next.includes('<ChangeRequestModal')) {
@@ -2194,6 +2840,27 @@ export async function analyzeGitHubRepository(
       }
 
       if (appId === 'ecology') {
+        const crLogic = await fetchRepoFileWithSha(
+          target.repo,
+          'src/logic/changeRequests.ts',
+          defaultBranch,
+          token
+        );
+        const desiredCrLogic = buildEcologyChangeRequestsLogicTs();
+        if (!crLogic.exists || crLogic.content.trim() !== desiredCrLogic.trim()) {
+          actions.push({
+            id: `${target.repo}:eco-cr-logic`,
+            repo: target.repo,
+            path: 'src/logic/changeRequests.ts',
+            kind: crLogic.exists ? 'update' : 'create',
+            reason:
+              'Добавляет сервис заявок на изменение (история, Telegram/Email, пресеты ЭКО-1/ЭКО-2, запись в change_requests)',
+            selected: true,
+            sha: crLogic.sha,
+            content: desiredCrLogic,
+          });
+        }
+
         const crm = await fetchRepoFileWithSha(
           target.repo,
           'src/components/ChangeRequestModal.tsx',
@@ -2207,7 +2874,8 @@ export async function analyzeGitHubRepository(
             repo: target.repo,
             path: 'src/components/ChangeRequestModal.tsx',
             kind: crm.exists ? 'update' : 'create',
-            reason: 'Добавляет модальное окно «Запрос на изменение» для Экологии',
+            reason:
+              'Обновляет окно «Запрос на изменение» для Экологии (история «Мои заявки», ЭКО-1/ЭКО-2, Telegram/Email)',
             selected: true,
             sha: crm.sha,
             content: desiredCrm,
@@ -2247,6 +2915,54 @@ export async function analyzeGitHubRepository(
                 selected: true,
                 sha: lm.sha,
                 content: patchedLm,
+              });
+            }
+          }
+        }
+
+        if (!treeAvailable || fileShaMap.has('src/components/TaskCipherInput.tsx')) {
+          const taskFile = await fetchRepoFileWithSha(
+            target.repo,
+            'src/components/TaskCipherInput.tsx',
+            defaultBranch,
+            token
+          );
+          if (taskFile.exists) {
+            const patchedTask = patchEcologyTaskCipherInputTsx(taskFile.content);
+            if (patchedTask !== taskFile.content) {
+              actions.push({
+                id: `${target.repo}:eco-task`,
+                repo: target.repo,
+                path: 'src/components/TaskCipherInput.tsx',
+                kind: 'update',
+                reason: 'Добавляет кнопку «Запросить изменение» на баннер расчёта ЭКО-1',
+                selected: true,
+                sha: taskFile.sha,
+                content: patchedTask,
+              });
+            }
+          }
+        }
+
+        if (!treeAvailable || fileShaMap.has('src/components/EconomicsCalculator.tsx')) {
+          const econFile = await fetchRepoFileWithSha(
+            target.repo,
+            'src/components/EconomicsCalculator.tsx',
+            defaultBranch,
+            token
+          );
+          if (econFile.exists) {
+            const patchedEcon = patchEcologyEconomicsCalculatorTsx(econFile.content);
+            if (patchedEcon !== econFile.content) {
+              actions.push({
+                id: `${target.repo}:eco-econ`,
+                repo: target.repo,
+                path: 'src/components/EconomicsCalculator.tsx',
+                kind: 'update',
+                reason: 'Добавляет кнопку «Запросить изменение» на экран экономики ЭКО-2',
+                selected: true,
+                sha: econFile.sha,
+                content: patchedEcon,
               });
             }
           }
