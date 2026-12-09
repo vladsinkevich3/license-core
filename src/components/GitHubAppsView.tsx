@@ -22,6 +22,8 @@ import {
   RefreshCw,
   Cloud,
   FolderGit2,
+  X,
+  Play,
 } from 'lucide-react';
 import { GithubIcon } from './GithubIcon';
 import { GitHubRepoSyncModal } from './GitHubRepoSyncModal';
@@ -82,6 +84,30 @@ export const GitHubAppsView: React.FC<GitHubAppsViewProps> = ({
   const [copiedSnippet, setCopiedSnippet] = useState(false);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [selectedSnippetAppId, setSelectedSnippetAppId] = useState<string>('thermophysics');
+  const [calcSimulationResult, setCalcSimulationResult] = useState<{
+    appName: string;
+    success: boolean;
+    message: string;
+    timestamp: string;
+  } | null>(null);
+
+  const handleSimulateCalculation = (app: RegisteredApp, hasAccess: boolean, isMaster: boolean) => {
+    if (!hasAccess && !isMaster) {
+      setCalcSimulationResult({
+        appName: app.title,
+        success: false,
+        message: `Ошибка активации: у данного ключа нет прав доступа к расчётам приложения «${app.shortTitle}».`,
+        timestamp: new Date().toLocaleTimeString(),
+      });
+      return;
+    }
+    setCalcSimulationResult({
+      appName: app.title,
+      success: true,
+      message: `Лицензия успешно проверена и активирована! Расчёт для приложения «${app.shortTitle}» запущен (${isMaster ? 'Мастер-лицензия' : 'Сквозной доступ'}).`,
+      timestamp: new Date().toLocaleTimeString(),
+    });
+  };
   const [diagnostic, setDiagnostic] = useState<FirebaseConnectionDiagnostic>(() =>
     getLastConnectionDiagnostic()
   );
@@ -486,37 +512,88 @@ await submitChangeRequest({
               </div>
             )}
 
+            {calcSimulationResult && (
+              <div
+                className={`p-3.5 rounded-xl border text-xs flex items-start gap-2.5 ${
+                  calcSimulationResult.success
+                    ? 'bg-emerald-950/50 border-emerald-500/50 text-emerald-200'
+                    : 'bg-rose-950/50 border-rose-500/50 text-rose-200'
+                }`}
+              >
+                {calcSimulationResult.success ? (
+                  <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />
+                ) : (
+                  <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
+                )}
+                <div className="space-y-0.5 flex-1">
+                  <div className="font-bold flex items-center justify-between">
+                    <span>
+                      {calcSimulationResult.success
+                        ? 'Лицензия успешно активирована и расчёт запущен!'
+                        : 'Ошибка проверки лицензии'}
+                    </span>
+                    <span className="text-[10px] opacity-70 font-mono">
+                      {calcSimulationResult.timestamp}
+                    </span>
+                  </div>
+                  <div>{calcSimulationResult.message}</div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setCalcSimulationResult(null)}
+                  className="text-slate-400 hover:text-white cursor-pointer p-0.5"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            )}
+
             <div className="space-y-1">
               <div className="text-[11px] font-semibold text-slate-400 uppercase tracking-wider">
-                Доступность по приложениям:
+                Доступность и запуск расчётов по приложениям:
               </div>
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
                 {testResult.appResults.map(({ app, hasAccess, isMaster }) => (
                   <div
                     key={app.id}
-                    className={`p-2.5 rounded-lg border text-xs flex items-center justify-between ${
+                    className={`p-3 rounded-xl border text-xs flex flex-col justify-between gap-3 ${
                       hasAccess
                         ? 'bg-emerald-950/30 border-emerald-500/40 text-emerald-200'
-                        : 'bg-slate-900 border-slate-800 text-slate-500'
+                        : 'bg-slate-900 border-slate-800 text-slate-400'
                     }`}
                   >
-                    <div>
-                      <div className="font-bold">{app.shortTitle}</div>
-                      <div className="text-[10px] text-slate-400">
-                        {isMaster
-                          ? '👑 Мастер-доступ'
-                          : hasAccess
-                          ? '✓ Доступ открыт'
-                          : '✗ Нет прав'}
+                    <div className="flex items-center justify-between">
+                      <div>
+                        <div className="font-bold text-white">{app.shortTitle}</div>
+                        <div className="text-[10px] text-slate-400">
+                          {isMaster
+                            ? '👑 Мастер-доступ'
+                            : hasAccess
+                            ? '✓ Доступ открыт'
+                            : '✗ Нет прав'}
+                        </div>
                       </div>
+                      <span
+                        className={`w-5 h-5 rounded-full flex items-center justify-center text-[10px] ${
+                          hasAccess ? 'bg-emerald-500 text-slate-950 font-bold' : 'bg-slate-800 text-slate-500'
+                        }`}
+                      >
+                        {hasAccess ? '✓' : '—'}
+                      </span>
                     </div>
-                    <span
-                      className={`w-4 h-4 rounded-full flex items-center justify-center text-[10px] ${
-                        hasAccess ? 'bg-emerald-500 text-slate-950 font-bold' : 'bg-slate-800'
+
+                    <button
+                      type="button"
+                      onClick={() => handleSimulateCalculation(app, hasAccess, isMaster)}
+                      className={`w-full py-1.5 px-3 rounded-lg text-xs font-bold transition cursor-pointer flex items-center justify-center gap-1.5 ${
+                        hasAccess
+                          ? 'bg-emerald-600 hover:bg-emerald-500 text-white shadow'
+                          : 'bg-slate-800 hover:bg-slate-700 text-slate-300'
                       }`}
                     >
-                      {hasAccess ? '✓' : '—'}
-                    </span>
+                      <Play className="w-3.5 h-3.5 fill-current" />
+                      <span>Рассчитать</span>
+                    </button>
                   </div>
                 ))}
               </div>

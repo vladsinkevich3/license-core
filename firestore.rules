@@ -63,16 +63,9 @@ service cloud.firestore {
       allow get: if isAdmin() && isValidId(requestId);
       allow list: if isAdmin();
       allow create: if isValidId(requestId) &&
-                       request.resource.data.keys().hasAll(['id', 'appId', 'requesterName', 'status']) &&
-                       request.resource.data.appId is string &&
-                       request.resource.data.appId.size() > 0 &&
-                       request.resource.data.appId.size() <= 80 &&
-                       request.resource.data.requesterName is string &&
-                       request.resource.data.requesterName.size() > 0 &&
-                       request.resource.data.requesterName.size() <= 120 &&
                        request.resource.data.status == 'pending' &&
-                       (!('message' in request.resource.data) ||
-                         (request.resource.data.message is string && request.resource.data.message.size() <= 1000));
+                       request.resource.data.appId is string &&
+                       request.resource.data.requesterName is string;
       allow update, delete: if isAdmin() && isValidId(requestId);
     }
 

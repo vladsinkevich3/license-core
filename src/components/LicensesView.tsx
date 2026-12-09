@@ -80,6 +80,7 @@ export const LicensesView: React.FC<LicensesViewProps> = ({
   const [masterOnly, setMasterOnly] = useState(false);
   const [copiedHash, setCopiedHash] = useState<string | null>(null);
   const [isExporting, setIsExporting] = useState(false);
+  const [expandedCipherHash, setExpandedCipherHash] = useState<string | null>(null);
 
   const registeredApps = useMemo(() => getAllRegisteredApps(), []);
 
@@ -517,6 +518,133 @@ export const LicensesView: React.FC<LicensesViewProps> = ({
                     {rec.createdAt ? `Создан: ${new Date(rec.createdAt).toLocaleDateString('ru-RU')}` : ''}
                   </div>
                 </div>
+
+                {/* Быстрые переходы и кнопка раскрытия панели активированного шифра */}
+                <div className="pt-2.5 pb-2 flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-t border-slate-800/80">
+                  <button
+                    type="button"
+                    onClick={() => setExpandedCipherHash((prev) => (prev === rec.keyHash ? null : rec.keyHash))}
+                    className="inline-flex items-center gap-1.5 text-xs text-sky-400 hover:text-sky-300 font-semibold cursor-pointer"
+                  >
+                    <Sparkles className="w-3.5 h-3.5 text-sky-400" />
+                    <span>
+                      {expandedCipherHash === rec.keyHash
+                        ? 'Скрыть активированный шифр и параметры ▲'
+                        : 'Показать активированный шифр и параметры ▼'}
+                    </span>
+                  </button>
+
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="text-[10px] text-slate-400">Быстрый переход к расчётам:</span>
+                    <a
+                      href={`https://vladsinkevich3.github.io/teplofiz-lock/?autoKey=${encodeURIComponent(rec.keyCode)}&adminMode=true`}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      title="Перейти в Теплофизику с автоматической активацией ключа этого пользователя"
+                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-sky-600/20 hover:bg-sky-600/40 border border-sky-500/30 text-sky-300 text-[10px] font-bold"
+                    >
+                      <span>Теплофизика</span>
+                      <ExternalLink className="w-2.5 h-2.5 opacity-70" />
+                    </a>
+                    <a
+                      href={`https://vladsinkevich3.github.io/E-c-o-l-o-g-y-lock/?autoKey=${encodeURIComponent(rec.keyCode)}&adminMode=true`}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      title="Перейти в Экологию с автоматической активацией ключа этого пользователя"
+                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-emerald-600/20 hover:bg-emerald-600/40 border border-emerald-500/30 text-emerald-300 text-[10px] font-bold"
+                    >
+                      <span>Экология</span>
+                      <ExternalLink className="w-2.5 h-2.5 opacity-70" />
+                    </a>
+                    <a
+                      href={`https://vladsinkevich3.github.io/TGU-lock/?autoKey=${encodeURIComponent(rec.keyCode)}&adminMode=true`}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      title="Перейти в ТГУ с автоматической активацией ключа этого пользователя"
+                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-indigo-600/20 hover:bg-indigo-600/40 border border-indigo-500/30 text-indigo-300 text-[10px] font-bold"
+                    >
+                      <span>ТГУ</span>
+                      <ExternalLink className="w-2.5 h-2.5 opacity-70" />
+                    </a>
+                  </div>
+                </div>
+
+                {/* Раскрывающаяся панель с активированным шифром, изменением параметров и учётом изменений (аудит) */}
+                {expandedCipherHash === rec.keyHash && (
+                  <div className="bg-slate-950 border border-sky-500/40 rounded-xl p-4 space-y-3 text-xs mb-3 animate-fadeIn">
+                    <div className="flex items-center justify-between border-b border-slate-800 pb-2">
+                      <div className="font-bold text-white flex items-center gap-1.5">
+                        <KeyRound className="w-4 h-4 text-sky-400" />
+                        <span>Расчёты и параметры пользователя: {rec.ownerName} (ключ: {rec.keyCode})</span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => onOpenEditModal(rec)}
+                        className="inline-flex items-center gap-1 px-3 py-1 rounded-lg bg-sky-600 hover:bg-sky-500 text-white text-xs font-bold transition cursor-pointer shadow"
+                      >
+                        <Edit3 className="w-3.5 h-3.5" />
+                        <span>Изменить параметры и шифр</span>
+                      </button>
+                    </div>
+
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                      <div className="bg-slate-900 border border-slate-800 rounded-lg p-3 space-y-1">
+                        <div className="text-[11px] font-semibold text-sky-300">Превью активного шифра:</div>
+                        <div className="font-mono text-white text-xs bg-slate-950 p-2.5 rounded border border-slate-800 break-all">
+                          {rec.rawCipherPreview || 'Шифр ещё не зафиксирован в облаке'}
+                        </div>
+                      </div>
+
+                      <div className="bg-slate-900 border border-slate-800 rounded-lg p-3 space-y-1">
+                        <div className="text-[11px] font-semibold text-emerald-300">Переопределения подвала / объекта:</div>
+                        <div className="font-mono text-slate-300 text-xs bg-slate-950 p-2.5 rounded border border-slate-800">
+                          {rec.basementOverrides ? JSON.stringify(rec.basementOverrides, null, 2) : 'Параметры подвала по умолчанию'}
+                        </div>
+                      </div>
+                    </div>
+
+                    {rec.cipherSnapshot && (
+                      <div className="bg-slate-900 border border-slate-800 rounded-lg p-3 space-y-1">
+                        <div className="text-[11px] font-semibold text-indigo-300">Снапшот расчёта пользователя:</div>
+                        <pre className="text-[10px] text-sky-200 font-mono bg-slate-950 p-2.5 rounded border border-slate-800 overflow-x-auto max-h-40">
+                          {JSON.stringify(rec.cipherSnapshot, null, 2)}
+                        </pre>
+                      </div>
+                    )}
+
+                    {/* Учет изменений и история аудита */}
+                    <div className="bg-slate-900 border border-slate-800 rounded-lg p-3 space-y-2">
+                      <div className="flex items-center justify-between">
+                        <span className="text-[11px] font-bold text-amber-300 flex items-center gap-1.5">
+                          <Clock className="w-3.5 h-3.5" />
+                          <span>Учет изменений и аудит параметров ({rec.auditLog?.length || 0}):</span>
+                        </span>
+                        <span className="text-[10px] text-slate-400 font-mono">
+                          Ревизия админа: rev.{rec.adminRevision}
+                        </span>
+                      </div>
+                      {rec.auditLog && rec.auditLog.length > 0 ? (
+                        <div className="space-y-1.5 max-h-36 overflow-y-auto">
+                          {rec.auditLog.map((logItem, idx) => (
+                            <div key={idx} className="bg-slate-950 p-2 rounded border border-slate-800 text-[11px] flex items-start justify-between gap-2">
+                              <div>
+                                <span className="font-bold text-white">{logItem.action}:</span>{' '}
+                                <span className="text-slate-300">{logItem.details}</span>
+                              </div>
+                              <span className="text-[10px] text-slate-500 font-mono shrink-0">
+                                {new Date(logItem.timestamp).toLocaleString('ru-RU')}
+                              </span>
+                            </div>
+                          ))}
+                        </div>
+                      ) : (
+                        <p className="text-[11px] text-slate-500 italic">
+                          История изменений пуста. Все правки и переключения прав фиксируются автоматически.
+                        </p>
+                      )}
+                    </div>
+                  </div>
+                )}
 
                 {/* Нижний блок: Интерактивное управление 5 расчётами + пресеты */}
                 <div className="bg-slate-950/70 border border-slate-800/80 rounded-xl p-3 space-y-2">

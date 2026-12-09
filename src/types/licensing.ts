@@ -82,6 +82,12 @@ export interface ManagedLicenseRecord {
   createdAt?: string | null;
   updatedAt?: string | null;
   source?: 'cloud' | 'local';
+  auditLog?: Array<{
+    timestamp: string;
+    action: string;
+    details: string;
+    author?: string;
+  }>;
 }
 
 export type ChangeRequestStatus = 'pending' | 'approved' | 'rejected';

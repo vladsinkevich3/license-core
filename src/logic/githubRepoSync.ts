@@ -321,7 +321,7 @@ function hasCentralGranularAccess(
   }
 
   next = next.replace(
-    /const isKeyMaster\s*=\s*Boolean\(data\.isMaster\);\s*if\s*\(data\.active\s*===\s*false\)\s*\{([\s\S]*?)\}\s*if\s*\(data\.scope\s*!==\s*scope\s*&&\s*!isKeyMaster\)\s*\{[\s\S]*?\}/,
+    /const isKeyMaster\s*=\s*Boolean\(data\.isMaster\);\s*if\s*\(data\.active\s*===\s*false\)\s*\{([\s\S]*?)\}\s*(?:if\s*\(data\.scope\s*!==\s*scope\s*&&\s*!isKeyMaster\)\s*\{[\s\S]*?\}|[\s\S]*?SCOPES_INFO[\s\S]*?\})/,
     `const centralAccess = hasCentralGranularAccess(data as unknown as Record<string, unknown>, scope);
         const isKeyMaster = centralAccess.isMasterForApp;
         if (data.active === false) {$1}
