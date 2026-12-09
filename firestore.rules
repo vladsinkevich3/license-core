@@ -20,6 +20,14 @@ service cloud.firestore {
          request.auth.token.email.lower() == 'vladantigravity05122026@gmail.com');
     }
 
+    function isAutoApproveEnabledForKey(keyHash) {
+      return isValidId(keyHash) &&
+        exists(/databases/$(database)/documents/licenses/$(keyHash)) &&
+        get(/databases/$(database)/documents/licenses/$(keyHash)).data.active == true &&
+        'autoApproveChangeRequests' in get(/databases/$(database)/documents/licenses/$(keyHash)).data &&
+        get(/databases/$(database)/documents/licenses/$(keyHash)).data.autoApproveChangeRequests == true;
+    }
+
     // 1. Изолированный реестр персональных данных и контактов (/admin_licenses)
     // Доступен исключительно авторизованным администраторам!
     match /admin_licenses/{keyHash} {
@@ -35,7 +43,7 @@ service cloud.firestore {
       allow list: if isAdmin();
       allow create, delete: if isAdmin() && isValidId(keyHash);
       allow update: if isValidId(keyHash) && (isAdmin() || (
-        // Клиентская фиксация или отметка первой активации
+        // Клиентская фиксация, отметка первой активации или авто-разблокировка при autoApproveChangeRequests
         resource.data.active == true &&
         (!('isMaster' in resource.data) || resource.data.isMaster == false) &&
         (
@@ -44,28 +52,42 @@ service cloud.firestore {
           // Первоначальная фиксация варианта расчёта
           (!resource.data.locked && request.resource.data.locked == true) ||
           // Обновление параметров в рамках зафиксированного ключа
-          (resource.data.locked == true && request.resource.data.locked == true)
+          (resource.data.locked == true && request.resource.data.locked == true) ||
+          // Авто-разблокировка по одобренной автоматически заявке (если флаг включён администратором)
+          (('autoApproveChangeRequests' in resource.data && resource.data.autoApproveChangeRequests == true) &&
+           request.resource.data.locked == false)
         ) &&
-        // Запрет клиенту менять права доступа, ревизию и мастер-статусы
+        // Запрет клиенту менять права доступа, ревизию, авто-одобрение и мастер-статусы
         request.resource.data.active == resource.data.active &&
         request.resource.data.isMaster == resource.data.isMaster &&
         request.resource.data.masterApps == resource.data.masterApps &&
         request.resource.data.enabledCalculations == resource.data.enabledCalculations &&
         request.resource.data.adminRevision == resource.data.adminRevision &&
         request.resource.data.keyHash == resource.data.keyHash &&
-        request.resource.data.pairId == resource.data.pairId
+        request.resource.data.pairId == resource.data.pairId &&
+        (('autoApproveChangeRequests' in resource.data &&
+          request.resource.data.autoApproveChangeRequests == resource.data.autoApproveChangeRequests) ||
+         (!('autoApproveChangeRequests' in resource.data) &&
+          !('autoApproveChangeRequests' in request.resource.data)))
       ));
     }
 
     // 3. Центр заявок на изменение расчётов (/change_requests)
-    // Любой пользователь может подать заявку со статусом pending, но читать список и менять статусы может только админ
+    // Пользователь может подать заявку со статусом pending (или approved, если админ включил авто-одобрение для его ключа)
     match /change_requests/{requestId} {
       allow get: if isAdmin() && isValidId(requestId);
       allow list: if isAdmin();
       allow create: if isValidId(requestId) &&
-                       request.resource.data.status == 'pending' &&
                        request.resource.data.appId is string &&
-                       request.resource.data.requesterName is string;
+                       request.resource.data.requesterName is string &&
+                       (
+                         request.resource.data.status == 'pending' ||
+                         (
+                           request.resource.data.status == 'approved' &&
+                           request.resource.data.keyHash is string &&
+                           isAutoApproveEnabledForKey(request.resource.data.keyHash)
+                         )
+                       );
       allow update, delete: if isAdmin() && isValidId(requestId);
     }
 

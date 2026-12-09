@@ -17,6 +17,7 @@ import {
   Lock,
   Unlock,
   Check,
+  Zap,
 } from 'lucide-react';
 import { ManagedLicenseRecord, EnabledCalculationsMap } from '../types/licensing';
 import {
@@ -40,6 +41,7 @@ interface EditLicenseModalProps {
       phone?: string;
       notes?: string;
       enabledCalculations: EnabledCalculationsMap;
+      autoApproveChangeRequests?: boolean;
     }
   ) => Promise<void>;
   onToggleMasterForApp: (keyHash: string, appId: string, makeMaster: boolean) => void;
@@ -59,6 +61,9 @@ export const EditLicenseModal: React.FC<EditLicenseModalProps> = ({
   const [calcs, setCalcs] = useState<EnabledCalculationsMap>(() =>
     normalizeEnabledCalculations(license?.enabledCalculations)
   );
+  const [autoApproveChangeRequests, setAutoApproveChangeRequests] = useState<boolean>(
+    Boolean(license?.autoApproveChangeRequests)
+  );
   const [isSaving, setIsSaving] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
@@ -69,6 +74,7 @@ export const EditLicenseModal: React.FC<EditLicenseModalProps> = ({
     setPhone(license.phone || '');
     setNotes(license.notes || '');
     setCalcs(normalizeEnabledCalculations(license.enabledCalculations));
+    setAutoApproveChangeRequests(Boolean(license.autoApproveChangeRequests));
     setErrorMsg(null);
   }, [license, isOpen]);
 
@@ -104,6 +110,7 @@ export const EditLicenseModal: React.FC<EditLicenseModalProps> = ({
         phone: phone.trim(),
         notes: notes.trim(),
         enabledCalculations: calcs,
+        autoApproveChangeRequests,
       });
       onClose();
     } catch (err) {
@@ -312,6 +319,31 @@ export const EditLicenseModal: React.FC<EditLicenseModalProps> = ({
               })}
             </div>
           </div>
+
+          {/* Автоматический ответ на Запрос на изменение */}
+          <label
+            className={`flex items-start gap-2.5 p-3 rounded-xl border cursor-pointer select-none transition ${
+              autoApproveChangeRequests
+                ? 'bg-teal-950/35 border-teal-500/50 text-teal-100'
+                : 'bg-slate-950/70 border-slate-800 text-slate-300'
+            }`}
+          >
+            <input
+              type="checkbox"
+              checked={autoApproveChangeRequests}
+              onChange={(e) => setAutoApproveChangeRequests(e.target.checked)}
+              className="mt-0.5 rounded border-slate-700 bg-slate-900 text-teal-500"
+            />
+            <div className="space-y-0.5">
+              <div className="font-semibold text-white flex items-center gap-1.5">
+                <Zap className="w-3.5 h-3.5 text-teal-400" />
+                <span>Автоматический ответ на «Запрос на изменение»</span>
+              </div>
+              <div className="text-[11px] text-slate-400 leading-snug">
+                При включении заявки этого пользователя будут одобряться автоматически, а фиксация варианта — сниматься сразу после отправки.
+              </div>
+            </div>
+          </label>
 
           {errorMsg && (
             <div className="bg-rose-950/60 border border-rose-700 px-3 py-2 rounded-xl text-rose-200 text-xs">

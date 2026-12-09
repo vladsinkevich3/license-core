@@ -4,7 +4,7 @@
  * Единый Центр Управления Лицензиями и Доступами к Расчётам для Приложений на GitHub
  */
 
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { onAuthStateChanged, User } from 'firebase/auth';
 import {
   Navbar,
@@ -43,6 +43,7 @@ import {
   createUnifiedLicenseLocal,
   deleteLocalLicense,
   getAllLocalManagedLicenses,
+  setLocalLicenseAutoApprove,
   setLocalLicensesActive,
   setLocalLicensesArchived,
   subscribeLicenseChanges,
@@ -55,6 +56,7 @@ import {
   createUnifiedLicenseCloud,
   deleteLicensesCloud,
   seedBuiltInLicensesCloud,
+  setLicenseAutoApproveCloud,
   setLicensesActiveCloud,
   setLicensesArchivedCloud,
   setMasterKeysForAppCloud,
@@ -109,6 +111,7 @@ export default function App() {
   const [toast, setToast] = useState<{ message: string; type: 'success' | 'error' | 'info' } | null>(
     null
   );
+  const autoProcessedRequestIdsRef = useRef<Set<string>>(new Set());
 
   const showToast = (message: string, type: 'success' | 'error' | 'info' = 'success') => {
     setToast({ message, type });
@@ -229,6 +232,7 @@ export default function App() {
       phone?: string;
       notes?: string;
       enabledCalculations: EnabledCalculationsMap;
+      autoApproveChangeRequests?: boolean;
     }
   ) => {
     if (isCloudAdmin && db) {
@@ -237,6 +241,23 @@ export default function App() {
     } else {
       updateLocalLicenseOwnerAndContacts(keyHash, params);
       showToast('Лицензия сохранена локально.', 'info');
+    }
+  };
+
+  const handleToggleAutoApprove = async (license: ManagedLicenseRecord) => {
+    const nextEnabled = !license.autoApproveChangeRequests;
+    if (isCloudAdmin && db) {
+      await setLicenseAutoApproveCloud(license.keyHash, nextEnabled, license.auditLog);
+      showToast(
+        `Авто-одобрение заявок для «${license.ownerName}» ${nextEnabled ? 'включено' : 'отключено'}.`,
+        'success'
+      );
+    } else {
+      setLocalLicenseAutoApprove(license.keyHash, nextEnabled);
+      showToast(
+        `Авто-одобрение заявок для «${license.ownerName}» ${nextEnabled ? 'включено' : 'отключено'} (локально).`,
+        'info'
+      );
     }
   };
 
@@ -363,6 +384,69 @@ export default function App() {
       showToast(err instanceof Error ? err.message : 'Ошибка назначения мастера', 'error');
     }
   };
+
+  // Автоматическое одобрение входящих заявок (pending) для пользователей с включённым autoApproveChangeRequests
+  useEffect(() => {
+    if (requests.length === 0 || licenses.length === 0) return;
+
+    const autoCandidates = requests.filter((req) => {
+      if (req.status !== 'pending' || !req.keyHash) return false;
+      if (autoProcessedRequestIdsRef.current.has(req.id)) return false;
+      const matched = licenses.find((l) => l.keyHash === req.keyHash);
+      return Boolean(matched && matched.active && matched.autoApproveChangeRequests);
+    });
+
+    if (autoCandidates.length === 0) return;
+
+    for (const req of autoCandidates) {
+      const lic = licenses.find((l) => l.keyHash === req.keyHash);
+      if (!lic) continue;
+      autoProcessedRequestIdsRef.current.add(req.id);
+
+      const wantsUnlock =
+        !req.requestedChanges ||
+        req.requestedChanges.length === 0 ||
+        req.requestedChanges.some((ch) => ch.fieldKey !== 'permissions');
+
+      void (async () => {
+        try {
+          await updateChangeRequestStatus(
+            req.id,
+            'approved',
+            'Автоматический ответ: заявка одобрена автоматически.',
+            { reviewedBy: 'auto_approve', autoApproved: true }
+          );
+
+          if (lic.locked && wantsUnlock) {
+            if (isCloudAdmin && db) {
+              await updateLicenseCalculationParamsCloud(lic.keyHash, {
+                rawCipherPreview: lic.rawCipherPreview || '',
+                locked: false,
+                actionLabel: 'Авто-одобрение заявки',
+                details: `Заявка ${req.id} (${req.requesterName}) одобрена автоматически, фиксация снята`,
+                existingAuditLog: lic.auditLog,
+              });
+            } else {
+              updateLocalLicenseCalculationParams(lic.keyHash, {
+                rawCipherPreview: lic.rawCipherPreview || '',
+                locked: false,
+                actionLabel: 'Авто-одобрение заявки',
+                details: `Заявка ${req.id} (${req.requesterName}) одобрена автоматически, фиксация снята`,
+              });
+            }
+          }
+
+          showToast(
+            `Заявка ${req.id} (${req.requesterName}) одобрена автоматически!`,
+            'success'
+          );
+        } catch (err) {
+          autoProcessedRequestIdsRef.current.delete(req.id);
+          console.warn('Ошибка авто-одобрения заявки:', err);
+        }
+      })();
+    }
+  }, [requests, licenses, isCloudAdmin]);
 
   // --- Действия над заявками ---
 
@@ -497,6 +581,7 @@ export default function App() {
             onOpenEditModal={(rec) => setEditingLicense(rec)}
             onToggleActive={handleToggleActive}
             onToggleArchive={handleToggleArchive}
+            onToggleAutoApprove={handleToggleAutoApprove}
             onDeleteLicense={handleDeleteLicense}
             onUpdateCalculations={handleUpdateCalculations}
             onSaveCalculationParams={handleSaveCalculationParams}

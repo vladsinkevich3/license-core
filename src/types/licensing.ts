@@ -78,6 +78,7 @@ export interface ManagedLicenseRecord {
   masterApps: string[];
   enabledCalculations: EnabledCalculationsMap;
   adminRevision: number;
+  autoApproveChangeRequests?: boolean;
   createdBy?: string;
   createdAt?: string | null;
   updatedAt?: string | null;
@@ -114,6 +115,7 @@ export interface ChangeRequestRecord {
   adminNote?: string;
   reviewedAt?: string | null;
   reviewedBy?: string | null;
+  autoApproved?: boolean;
   createdAt: string;
   updatedAt: string;
   source?: 'cloud' | 'local';
@@ -159,6 +161,7 @@ export interface CreateUnifiedLicenseParams {
   notes?: string;
   enabledCalculations: EnabledCalculationsMap;
   masterApps?: string[];
+  autoApproveChangeRequests?: boolean;
 }
 
 export interface PaginatedLoadState {

@@ -18,6 +18,7 @@
         "enabledCalculations": { "type": "object" },
         "allowedModules": { "type": "object" },
         "adminRevision": { "type": "integer" },
+        "autoApproveChangeRequests": { "type": "boolean" },
         "createdBy": { "type": "string", "maxLength": 128 }
       },
       "required": ["keyHash", "scope", "pairId", "active", "activated", "locked", "adminRevision"]
@@ -43,6 +44,7 @@
         "masterApps": { "type": "array" },
         "enabledCalculations": { "type": "object" },
         "allowedModules": { "type": "object" },
+        "autoApproveChangeRequests": { "type": "boolean" },
         "createdBy": { "type": "string", "maxLength": 128 }
       },
       "required": ["keyHash", "keyCode", "ownerName", "scope", "pairId", "active"]
@@ -64,7 +66,8 @@
         "requestedChanges": { "type": "array" },
         "status": { "type": "string", "enum": ["pending", "approved", "rejected"] },
         "adminNote": { "type": "string", "maxLength": 500 },
-        "reviewedBy": { "type": "string", "maxLength": 128 }
+        "reviewedBy": { "type": "string", "maxLength": 128 },
+        "autoApproved": { "type": "boolean" }
       },
       "required": ["id", "appId", "requesterName", "status"]
     },

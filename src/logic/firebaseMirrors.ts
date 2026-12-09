@@ -349,6 +349,7 @@ export async function pushLicensesToMirror(
         masterApps,
         enabledCalculations,
         allowedModules,
+        autoApproveChangeRequests: Boolean(r.autoApproveChangeRequests),
         createdBy: user.uid,
         updatedAt: now,
       };
@@ -369,6 +370,7 @@ export async function pushLicensesToMirror(
         masterApps,
         enabledCalculations,
         allowedModules,
+        autoApproveChangeRequests: Boolean(r.autoApproveChangeRequests),
         adminRevision: r.adminRevision ?? 0,
         createdBy: user.uid,
         updatedAt: now,
@@ -461,6 +463,9 @@ export async function pullLicensesFromMirror(mirrorId: string): Promise<ManagedL
       masterApps,
       enabledCalculations,
       adminRevision: typeof state?.adminRevision === 'number' ? state.adminRevision : 0,
+      autoApproveChangeRequests: Boolean(
+        state?.autoApproveChangeRequests ?? meta?.autoApproveChangeRequests
+      ),
       source: 'cloud',
     });
   }

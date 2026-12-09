@@ -72,6 +72,7 @@ import {
   hasCalculationAccess,
   getAllLocalManagedLicenses,
   hashLicenseKey,
+  setLocalLicenseAutoApprove,
   setLocalLicensesActive,
   toggleLocalMasterKeyForApp,
   updateLocalLicenseCalculationParams,
@@ -590,7 +591,7 @@ test('Ecology change request patchers wire Header, TaskCipherInput, EconomicsCal
   const logicTs = buildEcologyChangeRequestsLogicTs();
   const modalTsx = buildEcologyChangeRequestModalTsx();
   assert.ok(logicTs.includes("appId: 'ecology'"));
-  assert.ok(logicTs.includes("status: 'pending'"));
+  assert.ok(logicTs.includes("status: isAutoApproved ? 'approved' : 'pending'"));
   assert.ok(modalTsx.includes('Мои заявки'));
   assert.ok(modalTsx.includes('buildEcologyMailtoNotifyUrl'));
 
@@ -671,4 +672,39 @@ export const EconomicsCalculator: React.FC<EconomicsCalculatorProps> = ({
   assert.equal(patchEcologyEconomicsCalculatorTsx(patchedEcon), patchedEcon);
   assert.ok(patchedEcon.includes('economics-change-request-btn'));
 });
+
+test('per-user auto-approve and Ecology export fix behave properly', async () => {
+  const created = await createUnifiedLicenseLocal({
+    ownerName: 'Авто Пользователь',
+    enabledCalculations: { ecology_1: true, ecology_2: true },
+    autoApproveChangeRequests: true,
+  });
+  let found = getAllLocalManagedLicenses().find((r) => r.keyHash === created.keyHash);
+  assert.equal(found?.autoApproveChangeRequests, true);
+
+  setLocalLicenseAutoApprove(created.keyHash, false);
+  found = getAllLocalManagedLicenses().find((r) => r.keyHash === created.keyHash);
+  assert.equal(found?.autoApproveChangeRequests, false);
+  assert.equal(found?.adminRevision, 1);
+
+  const normalizedAuto = normalizeIncomingChangeRequestDoc('req_auto_1', {
+    appId: 'ecology',
+    requesterName: 'Тест Авто',
+    status: 'approved',
+    autoApproved: true,
+    reviewedBy: 'auto_approve',
+  });
+  assert.equal(normalizedAuto.autoApproved, true);
+  assert.equal(normalizedAuto.status, 'approved');
+
+  const ecoLogic = buildEcologyChangeRequestsLogicTs();
+  assert.ok(!ecoLogic.includes('getLocalPairIdForKeyHash'));
+  assert.ok(ecoLogic.includes('getSavedKeySnapshot'));
+  assert.ok(ecoLogic.includes('autoApproveChangeRequests'));
+  assert.ok(ecoLogic.includes('clearCalculationLock'));
+
+  const ecoModal = buildEcologyChangeRequestModalTsx();
+  assert.ok(ecoModal.includes('Заявка одобрена автоматически!'));
+});
+
 

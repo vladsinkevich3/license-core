@@ -624,7 +624,7 @@ export async function loadCentralLicenseByKeyForAdmin(
 function patchTeplofizSubmitChangeRequestCloud(source: string): string {
   if (
     !source.includes('export async function submitChangeRequestCloud') ||
-    source.includes("appId: 'thermophysics'")
+    source.includes('CENTRAL_AUTO_APPROVE_CR_V1')
   ) {
     return source;
   }
@@ -641,10 +641,10 @@ function patchTeplofizSubmitChangeRequestCloud(source: string): string {
   );
   fnBody = fnBody.replace(/pairId:\s*cloudPairId,/g, 'pairId: resolvedPairId,');
 
-  // Заполняем все поля совместимые с Единым Центром (appId, requesterName, requestedChanges, message, contacts)
-  fnBody = fnBody.replace(
-    /const cleanContact = \(input\.requesterContact \?\? ''\)\.trim\(\)\.slice\(0, 100\);\s*\n\s*const cleanComment = \(input\.comment \?\? ''\)\.trim\(\)\.slice\(0, 500\);\s*\n\s*if \(cleanName\) payload\.requesterName = cleanName;\s*\n\s*if \(cleanContact\) payload\.requesterContact = cleanContact;\s*\n\s*if \(cleanComment\) payload\.comment = cleanComment;/,
-    `const cleanContact = (input.requesterContact ?? '').trim().slice(0, 100);
+  if (!fnBody.includes("appId: 'thermophysics'") && !fnBody.includes("payload.appId = 'thermophysics'")) {
+    fnBody = fnBody.replace(
+      /const cleanContact = \(input\.requesterContact \?\? ''\)\.trim\(\)\.slice\(0, 100\);\s*\n\s*const cleanComment = \(input\.comment \?\? ''\)\.trim\(\)\.slice\(0, 500\);\s*\n\s*if \(cleanName\) payload\.requesterName = cleanName;\s*\n\s*if \(cleanContact\) payload\.requesterContact = cleanContact;\s*\n\s*if \(cleanComment\) payload\.comment = cleanComment;/,
+      `const cleanContact = (input.requesterContact ?? '').trim().slice(0, 100);
   const cleanComment = (input.comment ?? '').trim().slice(0, 500);
   const looksLikeTg = cleanContact.startsWith('@') || cleanContact.toLowerCase().includes('t.me/');
   payload.appId = 'thermophysics';
@@ -663,6 +663,54 @@ function patchTeplofizSubmitChangeRequestCloud(source: string): string {
     else payload.phone = cleanContact;
   }
   if (cleanComment) payload.comment = cleanComment;`
+    );
+  }
+
+  // CENTRAL_AUTO_APPROVE_CR_V1: проверка autoApproveChangeRequests на /licenses/{keyHash}
+  fnBody = fnBody.replace(
+    /try\s*\{\s*\n\s*await setDoc\(doc\(db,\s*CHANGE_REQUESTS_COL,\s*id\),\s*payload\);\s*\n\s*return\s*\{\s*syncedToCloud:\s*true,\s*id\s*\};/,
+    `try {
+    // CENTRAL_AUTO_APPROVE_CR_V1: автоматический ответ на заявку, если включён в Едином Центре
+    let isAutoApproved = false;
+    try {
+      const licSnap = await getDoc(doc(db, LICENSES_COL, input.keyHash));
+      if (licSnap.exists()) {
+        const licData = licSnap.data() as Record<string, unknown>;
+        if (licData.active !== false && licData.autoApproveChangeRequests === true) {
+          isAutoApproved = true;
+          payload.status = 'approved';
+          payload.autoApproved = true;
+          payload.appliedAutomatically = true;
+          payload.adminNote = 'Автоматический ответ: заявка одобрена автоматически.';
+          payload.adminComment = 'Автоматический ответ: заявка одобрена автоматически.';
+          payload.reviewedBy = 'auto_approve';
+          payload.resolvedBy = 'auto_approve';
+          payload.reviewedAt = now;
+          payload.resolvedAt = now;
+        }
+      }
+    } catch {
+      // fallback to pending
+    }
+    await setDoc(doc(db, CHANGE_REQUESTS_COL, id), payload);
+    if (isAutoApproved && cleanChanges.some((c) => c.fieldKey !== 'permissions')) {
+      try {
+        await updateDoc(doc(db, LICENSES_COL, input.keyHash), {
+          locked: false,
+          lockedAt: null,
+          updatedAt: serverTimestamp(),
+        });
+      } catch {
+        // ignore unlock failure
+      }
+      try {
+        clearCalculationLock(input.scope);
+        dispatchLicenseChangeEvent();
+      } catch {
+        // ignore
+      }
+    }
+    return { syncedToCloud: true, id };`
   );
 
   return `${source.slice(0, fnStart)}${fnBody}${source.slice(nextExport)}`;
@@ -1035,13 +1083,61 @@ export function patchClientFirebaseTs(original: string): string {
 // ============================================================================
 
 export function patchTguChangeRequestsTs(original: string): string {
-  let next = original;
+  let next = ensureNamedImports(original, 'firebase/firestore', ['getDoc']);
 
   // 1. В Firestore rule требуется status == 'pending' при создании документа!
   next = next.replace(
     /(const payload:\s*Record<string,\s*unknown>\s*=\s*\{[\s\S]*?status:\s*)'new'/,
     "$1'pending'"
   );
+
+  // 1b. Авто-одобрение для ТГУ при наличии флага autoApproveChangeRequests на /licenses/{keyHash}
+  if (!next.includes('CENTRAL_TGU_AUTO_APPROVE_V1')) {
+    next = next.replace(
+      /(try\s*\{\s*\n\s*await setDoc\(doc\(db,\s*CHANGE_REQUESTS_COL,\s*id\),\s*payload\);)/,
+      `// CENTRAL_TGU_AUTO_APPROVE_V1
+  let isAutoApproved = false;
+  if (validKeyHash) {
+    try {
+      const licSnap = await getDoc(doc(db, 'licenses', validKeyHash));
+      if (licSnap.exists()) {
+        const licData = licSnap.data() as Record<string, unknown>;
+        if (licData.active !== false && licData.autoApproveChangeRequests === true) {
+          isAutoApproved = true;
+          payload.status = 'approved';
+          payload.autoApproved = true;
+          payload.adminNote = 'Автоматический ответ: заявка одобрена автоматически.';
+          payload.adminComment = 'Автоматический ответ: заявка одобрена автоматически.';
+          payload.reviewedBy = 'auto_approve';
+          payload.resolvedBy = 'auto_approve';
+          payload.reviewedAt = serverTimestamp();
+          payload.resolvedAt = serverTimestamp();
+        }
+      }
+    } catch {
+      // fallback to pending
+    }
+  }
+  try {
+    await setDoc(doc(db, CHANGE_REQUESTS_COL, id), payload);
+    if (
+      isAutoApproved &&
+      validKeyHash &&
+      (cleanRequestedChanges.length === 0 ||
+        cleanRequestedChanges.some((c) => c.fieldKey !== 'permissions'))
+    ) {
+      try {
+        await updateDoc(doc(db, 'licenses', validKeyHash), {
+          locked: false,
+          lockedAt: null,
+          updatedAt: serverTimestamp(),
+        });
+      } catch {
+        // ignore unlock failure
+      }
+    }`
+    );
+  }
 
   // 2. В mapCloudDocToRequest принимаем 'pending' как 'new', 'approved' как 'resolved',
   //    а также adminNote / reviewedBy / reviewedAt из Единого Центра
@@ -1077,17 +1173,20 @@ export function buildEcologyChangeRequestsLogicTs(): string {
  * SPDX-License-Identifier: Apache-2.0
  * Модуль заявок на изменение параметров и прав расчёта (Инженерная экология)
  * - Сохраняет локальную историю заявок в localStorage
- * - Отправляет заявки в Firebase Firestore (/change_requests) с appId='ecology' и status='pending'
+ * - Отправляет заявки в Firebase Firestore (/change_requests) с appId='ecology'
+ * - Поддерживает автоматическое одобрение заявок при включённом авто-ответе в Едином Центре
  * - Формирует быстрые ссылки уведомления администратора в Telegram и по Email
  */
 
-import { doc, serverTimestamp, setDoc } from 'firebase/firestore';
+import { doc, getDoc, serverTimestamp, setDoc, updateDoc } from 'firebase/firestore';
 import { db } from '../firebase';
 import type { DecodedCipher } from './decodeCipher';
 import {
   LicenseScope,
+  clearCalculationLock,
+  dispatchLicenseChangeEvent,
   getActiveKeyHash,
-  getLocalPairIdForKeyHash,
+  getSavedKeySnapshot,
 } from './license';
 import {
   CreatorContactInfo,
@@ -1123,6 +1222,8 @@ export interface EcologyChangeRequestRecord {
   requestedCalculations: string[];
   requestedChanges: EcologyChangeRequestItem[];
   status: EcologyChangeRequestStatus;
+  autoApproved?: boolean;
+  adminNote?: string;
   createdAt: string;
   source: 'cloud' | 'local';
 }
@@ -1328,7 +1429,7 @@ export async function submitEcologyChangeRequest(input: {
     getActiveKeyHash('basement') ||
     null;
   const pairId = activeHash
-    ? getLocalPairIdForKeyHash(activeHash) || activeHash.slice(0, 12)
+    ? getSavedKeySnapshot(activeHash)?.pairId || activeHash.slice(0, 12)
     : null;
   const keyPreview = activeHash ? \`Ключ \${activeHash.slice(0, 8).toUpperCase()}…\` : null;
   const cleanTg = (input.telegram || '').trim().slice(0, 64);
@@ -1338,9 +1439,27 @@ export async function submitEcologyChangeRequest(input: {
   const nowIso = new Date().toISOString();
 
   let syncedToCloud = false;
+  let isAutoApproved = false;
+  let autoAdminNote = '';
+
   if (db) {
     try {
-      await setDoc(doc(db, 'change_requests', id), {
+      if (activeHash) {
+        try {
+          const licSnap = await getDoc(doc(db, 'licenses', activeHash));
+          if (licSnap.exists()) {
+            const licData = licSnap.data() as Record<string, unknown>;
+            if (licData.active !== false && licData.autoApproveChangeRequests === true) {
+              isAutoApproved = true;
+              autoAdminNote = 'Автоматический ответ: заявка одобрена автоматически.';
+            }
+          }
+        } catch {
+          // ignore license check fallback
+        }
+      }
+
+      const cloudPayload: Record<string, unknown> = {
         id,
         appId: 'ecology',
         scope: input.scope,
@@ -1362,11 +1481,56 @@ export async function submitEcologyChangeRequest(input: {
           currentValue: c.currentValue,
           requestedValue: c.targetValue,
         })),
-        status: 'pending',
+        status: isAutoApproved ? 'approved' : 'pending',
+        autoApproved: isAutoApproved,
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
-      });
+      };
+
+      if (isAutoApproved) {
+        cloudPayload.adminNote = autoAdminNote;
+        cloudPayload.adminComment = autoAdminNote;
+        cloudPayload.reviewedBy = 'auto_approve';
+        cloudPayload.resolvedBy = 'auto_approve';
+        cloudPayload.reviewedAt = serverTimestamp();
+        cloudPayload.resolvedAt = serverTimestamp();
+      }
+
+      await setDoc(doc(db, 'change_requests', id), cloudPayload);
       syncedToCloud = true;
+
+      const wantsUnlock =
+        cleanChanges.length === 0 || cleanChanges.some((c) => c.fieldKey !== 'permissions');
+      if (isAutoApproved && activeHash && wantsUnlock) {
+        try {
+          await updateDoc(doc(db, 'licenses', activeHash), {
+            locked: false,
+            lockedAt: null,
+            updatedAt: serverTimestamp(),
+          });
+        } catch {
+          // ignore remote unlock failure
+        }
+        try {
+          const touchesBasement =
+            input.scope === 'basement' ||
+            cleanChanges.some(
+              (c) => c.fieldKey === 'unlockEconomics' || c.fieldKey.startsWith('economics')
+            );
+          const touchesCipher =
+            input.scope === 'cipher' ||
+            cleanChanges.some((c) =>
+              ['unlock', 'cipher', 'city', 'fuel', 'furnace', 'collector', 'fuelMode', 'stack'].includes(
+                c.fieldKey
+              )
+            );
+          if (touchesBasement) clearCalculationLock('basement');
+          if (touchesCipher) clearCalculationLock('cipher');
+          dispatchLicenseChangeEvent();
+        } catch {
+          // ignore local unlock error
+        }
+      }
     } catch (err) {
       console.warn('Ошибка отправки заявки в Firestore, сохранено локально:', err);
     }
@@ -1386,7 +1550,9 @@ export async function submitEcologyChangeRequest(input: {
     requestedCalculations:
       input.scope === 'basement' ? ['ecology_2'] : ['ecology_1', 'ecology_2'],
     requestedChanges: cleanChanges,
-    status: 'pending',
+    status: isAutoApproved ? 'approved' : 'pending',
+    autoApproved: isAutoApproved,
+    adminNote: autoAdminNote || undefined,
     createdAt: nowIso,
     source: syncedToCloud ? 'cloud' : 'local',
   };
@@ -1591,7 +1757,9 @@ export const ChangeRequestModal: React.FC<ChangeRequestModalProps> = ({
       setViewMode('sent');
       setHistoryList(getLocalEcologyChangeRequests());
       onSubmitted?.(
-        record.source === 'cloud'
+        record.status === 'approved'
+          ? 'Заявка одобрена автоматически! Изменение параметров доступно сразу.'
+          : record.source === 'cloud'
           ? 'Заявка на изменение отправлена в Единый Центр Лицензий!'
           : 'Заявка сохранена локально. Для мгновенной реакции отправьте уведомление в Telegram.'
       );
@@ -1683,6 +1851,11 @@ export const ChangeRequestModal: React.FC<ChangeRequestModalProps> = ({
                     <div className="flex items-center gap-1.5 text-[11px] text-slate-400">
                       <Clock className="w-3 h-3" />
                       <span>{fmtDateShort(rec.createdAt)}</span>
+                      {rec.status === 'approved' && (
+                        <span className="px-2 py-0.5 rounded font-semibold bg-teal-500/20 text-teal-300 border border-teal-500/30">
+                          {rec.autoApproved ? 'Одобрена авто-ответом' : 'Одобрена'}
+                        </span>
+                      )}
                       <span
                         className={\`px-2 py-0.5 rounded font-semibold \${
                           rec.source === 'cloud'
@@ -1740,10 +1913,16 @@ export const ChangeRequestModal: React.FC<ChangeRequestModalProps> = ({
             <div className="flex items-start gap-2.5 bg-emerald-950/60 border border-emerald-500/40 rounded-xl p-3.5 text-emerald-200">
               <CheckCircle2 className="w-5 h-5 text-emerald-400 shrink-0 mt-0.5" />
               <div className="space-y-1">
-                <div className="font-bold text-white">Заявка оформлена и сохранена!</div>
+                <div className="font-bold text-white">
+                  {lastRecord.status === 'approved'
+                    ? 'Заявка одобрена автоматически!'
+                    : 'Заявка оформлена и сохранена!'}
+                </div>
                 <div className="text-[11px] text-emerald-300">
                   ID: <span className="font-mono">{lastRecord.id}</span> ·{' '}
-                  {lastRecord.source === 'cloud'
+                  {lastRecord.status === 'approved'
+                    ? lastRecord.adminNote || 'Автоматический ответ активирован: можно сразу вносить изменения в расчёт.'
+                    : lastRecord.source === 'cloud'
                     ? 'Отправлена администратору в Единый Центр Лицензий (Firebase).'
                     : 'Сохранена локально — отправьте текст администратору в Telegram или на Email.'}
                 </div>

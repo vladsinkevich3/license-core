@@ -201,6 +201,7 @@ export function normalizeIncomingChangeRequestDoc(
       (typeof raw.reviewedBy === 'string' && raw.reviewedBy) ||
       (typeof raw.resolvedBy === 'string' && raw.resolvedBy) ||
       null,
+    autoApproved: Boolean(raw.autoApproved) || raw.reviewedBy === 'auto_approve',
     createdAt: tsToIso(raw.createdAt as Timestamp | null),
     updatedAt: tsToIso(raw.updatedAt as Timestamp | null),
     source: 'cloud',
@@ -440,9 +441,13 @@ export function subscribeAdminChangeRequestsCloud(
 export async function updateChangeRequestStatus(
   requestId: string,
   status: ChangeRequestStatus,
-  adminNote = ''
+  adminNote = '',
+  options?: { reviewedBy?: string; autoApproved?: boolean }
 ): Promise<void> {
   const now = new Date().toISOString();
+  const reviewer =
+    options?.reviewedBy || auth?.currentUser?.email || auth?.currentUser?.uid || 'admin';
+  const isAuto = Boolean(options?.autoApproved);
 
   // Локальное обновление
   const list = getLocalChangeRequests();
@@ -453,7 +458,8 @@ export async function updateChangeRequestStatus(
       status,
       adminNote: adminNote.trim().slice(0, 500),
       reviewedAt: now,
-      reviewedBy: auth?.currentUser?.email || 'admin',
+      reviewedBy: reviewer,
+      autoApproved: isAuto,
       updatedAt: now,
     };
     writeLocalChangeRequests(list);
@@ -462,7 +468,6 @@ export async function updateChangeRequestStatus(
   // Облачное обновление
   if (db && auth && isSignedInAdmin(auth.currentUser)) {
     const cleanAdminNote = adminNote.trim().slice(0, 500);
-    const reviewer = auth?.currentUser?.email || auth?.currentUser?.uid || 'admin';
     try {
       await updateDoc(doc(db, CHANGE_REQUESTS_COL, requestId), {
         status,
@@ -472,6 +477,7 @@ export async function updateChangeRequestStatus(
         resolvedAt: serverTimestamp(),
         reviewedBy: reviewer,
         resolvedBy: reviewer,
+        autoApproved: isAuto,
         updatedAt: serverTimestamp(),
       });
     } catch (err) {

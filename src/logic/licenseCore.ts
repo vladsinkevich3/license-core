@@ -331,6 +331,7 @@ export function getAllLocalManagedLicenses(): ManagedLicenseRecord[] {
       masterApps,
       enabledCalculations,
       adminRevision: 0,
+      autoApproveChangeRequests: false,
       source: 'local',
       createdAt: '2026-01-01T00:00:00.000Z',
       updatedAt: '2026-01-01T00:00:00.000Z',
@@ -364,6 +365,7 @@ export function getAllLocalManagedLicenses(): ManagedLicenseRecord[] {
       masterApps,
       isMaster: masterApps.length > 0,
       enabledCalculations,
+      autoApproveChangeRequests: Boolean(rec.autoApproveChangeRequests),
       source: 'local',
     });
   }
@@ -423,6 +425,7 @@ export async function createUnifiedLicenseLocal(
     masterApps,
     enabledCalculations,
     adminRevision: 0,
+    autoApproveChangeRequests: Boolean(params.autoApproveChangeRequests),
     createdAt: now,
     updatedAt: now,
     source: 'local',
@@ -602,6 +605,33 @@ export function updateLocalLicenseCalculations(
   writeLocalAdminLicenses(map);
 }
 
+export function setLocalLicenseAutoApprove(keyHash: string, enabled: boolean): void {
+  const map = readLocalAdminLicenses();
+  const existing = map[keyHash] ?? getAllLocalManagedLicenses().find((r) => r.keyHash === keyHash);
+  if (!existing) return;
+  const now = new Date().toISOString();
+  const nextLog = [
+    {
+      timestamp: now,
+      action: enabled ? 'Включено авто-одобрение заявок' : 'Отключено авто-одобрение заявок',
+      details: enabled
+        ? 'Запросы на изменение от этого пользователя будут одобряться автоматически.'
+        : 'Запросы на изменение переведены в режим ручной проверки администратором.',
+      author: 'local-admin',
+    },
+    ...(existing.auditLog || []),
+  ].slice(0, 50);
+
+  map[keyHash] = {
+    ...existing,
+    autoApproveChangeRequests: Boolean(enabled),
+    adminRevision: (existing.adminRevision ?? 0) + 1,
+    auditLog: nextLog,
+    updatedAt: now,
+  };
+  writeLocalAdminLicenses(map);
+}
+
 /**
  * Обновление контактов и данных владельца
  */
@@ -613,6 +643,7 @@ export function updateLocalLicenseOwnerAndContacts(
     phone?: string;
     notes?: string;
     enabledCalculations?: EnabledCalculationsMap;
+    autoApproveChangeRequests?: boolean;
   }
 ): void {
   const map = readLocalAdminLicenses();
@@ -633,11 +664,16 @@ export function updateLocalLicenseOwnerAndContacts(
     telegram: contactsCheck.telegram,
     phone: contactsCheck.phone,
     notes: (params.notes ?? existing.notes ?? '').trim().slice(0, 300),
+    ...(typeof params.autoApproveChangeRequests === 'boolean'
+      ? { autoApproveChangeRequests: params.autoApproveChangeRequests }
+      : {}),
     ...(params.enabledCalculations
       ? {
           enabledCalculations: normalizeEnabledCalculations(params.enabledCalculations),
           adminRevision: (existing.adminRevision ?? 0) + 1,
         }
+      : typeof params.autoApproveChangeRequests === 'boolean'
+      ? { adminRevision: (existing.adminRevision ?? 0) + 1 }
       : {}),
     updatedAt: new Date().toISOString(),
   };

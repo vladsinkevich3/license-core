@@ -27,6 +27,7 @@ import {
   User,
   Shield,
   Tag,
+  Zap,
 } from 'lucide-react';
 import { ChangeRequestRecord, ChangeRequestStatus } from '../types/licensing';
 import { getAllRegisteredApps } from '../logic/appRegistry';
@@ -273,6 +274,13 @@ export const ChangeRequestsView: React.FC<ChangeRequestsViewProps> = ({
                         ? 'Одобрена'
                         : 'Отклонена'}
                     </span>
+
+                    {(req.autoApproved || req.reviewedBy === 'auto_approve') && (
+                      <span className="inline-flex items-center gap-1 text-[10px] font-bold px-2 py-0.5 rounded bg-teal-500/15 text-teal-300 border border-teal-500/35">
+                        <Zap className="w-3 h-3 text-teal-400" />
+                        <span>Авто-ответ</span>
+                      </span>
+                    )}
 
                     <span className="text-[11px] text-slate-400 font-mono">
                       ID: {req.id}

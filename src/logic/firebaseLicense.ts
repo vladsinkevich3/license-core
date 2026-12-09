@@ -160,6 +160,7 @@ interface CloudLicenseStateDoc {
   masterApps?: string[];
   enabledCalculations?: Partial<EnabledCalculationsMap>;
   adminRevision: number;
+  autoApproveChangeRequests?: boolean;
   createdBy: string;
   createdAt?: Timestamp | null;
   updatedAt?: Timestamp | null;
@@ -181,6 +182,7 @@ interface CloudAdminLicenseMetaDoc {
   isMaster?: boolean;
   masterApps?: string[];
   enabledCalculations?: Partial<EnabledCalculationsMap>;
+  autoApproveChangeRequests?: boolean;
   auditLog?: Array<{
     timestamp: string;
     action: string;
@@ -269,6 +271,9 @@ function mergeAdminAndStateDocs(
       masterApps,
       enabledCalculations,
       adminRevision: state?.adminRevision ?? 0,
+      autoApproveChangeRequests: Boolean(
+        state?.autoApproveChangeRequests ?? meta?.autoApproveChangeRequests
+      ),
       auditLog: Array.isArray(meta?.auditLog) ? meta.auditLog : [],
       createdAt: tsToIso(meta?.createdAt ?? state?.createdAt),
       updatedAt: tsToIso(state?.updatedAt ?? meta?.updatedAt),
@@ -492,6 +497,7 @@ export async function createUnifiedLicenseCloud(
     masterApps,
     enabledCalculations,
     allowedModules,
+    autoApproveChangeRequests: Boolean(params.autoApproveChangeRequests),
     createdBy: uid,
     createdAt: now,
     updatedAt: now,
@@ -513,6 +519,7 @@ export async function createUnifiedLicenseCloud(
     masterApps,
     enabledCalculations,
     allowedModules,
+    autoApproveChangeRequests: Boolean(params.autoApproveChangeRequests),
     adminRevision: 0,
     createdBy: uid,
     createdAt: now,
@@ -744,6 +751,70 @@ export async function updateLicenseCalculationsCloud(
   dispatchLicenseChangeEvent();
 }
 
+export async function setLicenseAutoApproveCloud(
+  keyHash: string,
+  enabled: boolean,
+  existingAuditLog?: Array<{
+    timestamp: string;
+    action: string;
+    details: string;
+    author?: string;
+  }>
+): Promise<void> {
+  requireCloudAdminUid();
+  if (!db) return;
+
+  const now = serverTimestamp();
+  const authorEmail = auth?.currentUser?.email || auth?.currentUser?.uid || 'admin';
+  const prevLog = Array.isArray(existingAuditLog) ? existingAuditLog : [];
+  const nextLogEntry = {
+    timestamp: new Date().toISOString(),
+    action: enabled ? 'Включено авто-одобрение заявок' : 'Отключено авто-одобрение заявок',
+    details: enabled
+      ? 'Запросы на изменение от этого пользователя будут одобряться автоматически.'
+      : 'Запросы на изменение переведены в режим ручной проверки администратором.',
+    author: authorEmail,
+  };
+  const nextAuditLog = [nextLogEntry, ...prevLog].slice(0, 50);
+
+  const batch = writeBatch(db);
+  batch.set(
+    doc(db, ADMIN_LICENSES_COL, keyHash),
+    {
+      autoApproveChangeRequests: Boolean(enabled),
+      auditLog: nextAuditLog,
+      updatedAt: now,
+    },
+    { merge: true }
+  );
+  batch.set(
+    doc(db, LICENSES_COL, keyHash),
+    {
+      autoApproveChangeRequests: Boolean(enabled),
+      adminRevision: increment(1),
+      updatedAt: now,
+    },
+    { merge: true }
+  );
+
+  try {
+    await batch.commit();
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, `${LICENSES_COL}/${keyHash}`);
+  }
+
+  void runOnConnectedMirrors(async (mirrorDb) => {
+    await mirrorUpdateRevision(
+      mirrorDb,
+      keyHash,
+      { autoApproveChangeRequests: Boolean(enabled), auditLog: nextAuditLog },
+      { autoApproveChangeRequests: Boolean(enabled) }
+    );
+  });
+
+  dispatchLicenseChangeEvent();
+}
+
 /**
  * Обновление контактов и прав ключа
  */
@@ -755,6 +826,7 @@ export async function updateLicensePermissionsAndContactsCloud(
     phone?: string;
     notes?: string;
     enabledCalculations: EnabledCalculationsMap;
+    autoApproveChangeRequests?: boolean;
   }
 ): Promise<void> {
   requireCloudAdminUid();
@@ -774,8 +846,7 @@ export async function updateLicensePermissionsAndContactsCloud(
   const allowedModules = getAllowedModulesMap(enabledCalculations);
   const now = serverTimestamp();
 
-  const batch = writeBatch(db);
-  batch.update(doc(db, ADMIN_LICENSES_COL, keyHash), {
+  const metaUpdate: UpdateData<DocumentData> = {
     ownerName: cleanName,
     telegram: contactsCheck.telegram,
     phone: contactsCheck.phone,
@@ -783,13 +854,36 @@ export async function updateLicensePermissionsAndContactsCloud(
     enabledCalculations,
     allowedModules,
     updatedAt: now,
-  });
-  batch.update(doc(db, LICENSES_COL, keyHash), {
+  };
+  const stateUpdate: UpdateData<DocumentData> = {
     enabledCalculations,
     allowedModules,
     adminRevision: increment(1),
     updatedAt: now,
-  });
+  };
+  const mirrorStateUpdate: Record<string, unknown> = {
+    enabledCalculations,
+    allowedModules,
+  };
+  const mirrorMetaUpdate: Record<string, unknown> = {
+    ownerName: cleanName,
+    telegram: contactsCheck.telegram,
+    phone: contactsCheck.phone,
+    notes: cleanNotes,
+    enabledCalculations,
+    allowedModules,
+  };
+
+  if (typeof params.autoApproveChangeRequests === 'boolean') {
+    metaUpdate.autoApproveChangeRequests = params.autoApproveChangeRequests;
+    stateUpdate.autoApproveChangeRequests = params.autoApproveChangeRequests;
+    mirrorMetaUpdate.autoApproveChangeRequests = params.autoApproveChangeRequests;
+    mirrorStateUpdate.autoApproveChangeRequests = params.autoApproveChangeRequests;
+  }
+
+  const batch = writeBatch(db);
+  batch.update(doc(db, ADMIN_LICENSES_COL, keyHash), metaUpdate);
+  batch.update(doc(db, LICENSES_COL, keyHash), stateUpdate);
 
   try {
     await batch.commit();
@@ -801,15 +895,8 @@ export async function updateLicensePermissionsAndContactsCloud(
     await mirrorUpdateRevision(
       mirrorDb,
       keyHash,
-      {
-        ownerName: cleanName,
-        telegram: contactsCheck.telegram,
-        phone: contactsCheck.phone,
-        notes: cleanNotes,
-        enabledCalculations,
-        allowedModules,
-      },
-      { enabledCalculations, allowedModules }
+      mirrorMetaUpdate,
+      mirrorStateUpdate
     );
   });
 
@@ -1100,6 +1187,7 @@ export async function importLicensesIntoPrimaryCloud(
         masterApps,
         enabledCalculations,
         allowedModules,
+        autoApproveChangeRequests: Boolean(r.autoApproveChangeRequests),
         createdBy: uid,
         createdAt: now,
         updatedAt: now,
@@ -1121,6 +1209,7 @@ export async function importLicensesIntoPrimaryCloud(
         masterApps,
         enabledCalculations,
         allowedModules,
+        autoApproveChangeRequests: Boolean(r.autoApproveChangeRequests),
         adminRevision: r.adminRevision ?? 0,
         createdBy: uid,
         createdAt: now,

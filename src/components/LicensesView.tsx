@@ -37,6 +37,7 @@ import {
   SlidersHorizontal,
   Lock,
   Unlock,
+  Zap,
 } from 'lucide-react';
 import { ManagedLicenseRecord, RegisteredApp } from '../types/licensing';
 import {
@@ -72,6 +73,7 @@ interface LicensesViewProps {
   onOpenEditModal: (license: ManagedLicenseRecord) => void;
   onToggleActive: (license: ManagedLicenseRecord) => void;
   onToggleArchive: (license: ManagedLicenseRecord) => void;
+  onToggleAutoApprove: (license: ManagedLicenseRecord) => void;
   onDeleteLicense: (license: ManagedLicenseRecord) => void;
   onUpdateCalculations: (
     keyHash: string,
@@ -99,6 +101,7 @@ export const LicensesView: React.FC<LicensesViewProps> = ({
   onOpenEditModal,
   onToggleActive,
   onToggleArchive,
+  onToggleAutoApprove,
   onDeleteLicense,
   onUpdateCalculations,
   onSaveCalculationParams,
@@ -108,6 +111,7 @@ export const LicensesView: React.FC<LicensesViewProps> = ({
   const [selectedAppFilter, setSelectedAppFilter] = useState<string>('all');
   const [statusFilter, setStatusFilter] = useState<'all' | 'active' | 'disabled' | 'archived'>('all');
   const [masterOnly, setMasterOnly] = useState(false);
+  const [autoApproveOnly, setAutoApproveOnly] = useState(false);
   const [copiedHash, setCopiedHash] = useState<string | null>(null);
   const [isExporting, setIsExporting] = useState(false);
   const [expandedCipherHash, setExpandedCipherHash] = useState<string | null>(null);
@@ -165,9 +169,12 @@ export const LicensesView: React.FC<LicensesViewProps> = ({
       // Фильтр только мастер-лицензии
       if (masterOnly && (!rec.masterApps || rec.masterApps.length === 0)) return false;
 
+      // Фильтр только авто-одобрение заявок
+      if (autoApproveOnly && !rec.autoApproveChangeRequests) return false;
+
       return true;
     });
-  }, [licenses, searchQuery, selectedAppFilter, statusFilter, masterOnly]);
+  }, [licenses, searchQuery, selectedAppFilter, statusFilter, masterOnly, autoApproveOnly]);
 
   // Быстрое переключение одного расчёта из 5
   const handleToggleSingleCalculation = (
@@ -331,6 +338,17 @@ export const LicensesView: React.FC<LicensesViewProps> = ({
             <span className="text-[11px]">Только мастер-лицензии</span>
           </label>
 
+          <label className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-slate-950 border border-slate-800 text-slate-300 hover:text-white cursor-pointer select-none">
+            <input
+              type="checkbox"
+              checked={autoApproveOnly}
+              onChange={(e) => setAutoApproveOnly(e.target.checked)}
+              className="rounded border-slate-700 bg-slate-900 text-emerald-500 focus:ring-0"
+            />
+            <Zap className="w-3.5 h-3.5 text-emerald-400" />
+            <span className="text-[11px]">Авто-одобрение заявок</span>
+          </label>
+
           <div className="ml-auto text-slate-400 text-[11px]">
             Найдено записей:{' '}
             <span className="font-semibold text-white">{filteredLicenses.length}</span>
@@ -434,6 +452,17 @@ export const LicensesView: React.FC<LicensesViewProps> = ({
                       </div>
                     )}
 
+                    {/* Бейдж автоматического ответа на заявки */}
+                    {rec.autoApproveChangeRequests && (
+                      <span
+                        title="Включено автоматическое одобрение заявок на изменение"
+                        className="inline-flex items-center gap-1 text-[10px] font-bold px-2 py-0.5 rounded bg-teal-500/15 text-teal-300 border border-teal-500/35"
+                      >
+                        <Zap className="w-3 h-3 text-teal-400" />
+                        <span>Авто-ответ: ВКЛ</span>
+                      </span>
+                    )}
+
                     {/* Хеш ключа (сокращённый) */}
                     <span
                       title={rec.keyHash}
@@ -451,6 +480,27 @@ export const LicensesView: React.FC<LicensesViewProps> = ({
 
                   {/* Кнопки управления */}
                   <div className="flex items-center gap-1 self-end sm:self-center">
+                    <button
+                      type="button"
+                      data-testid={`toggle-auto-approve-${rec.keyHash}`}
+                      onClick={() => onToggleAutoApprove(rec)}
+                      title={
+                        rec.autoApproveChangeRequests
+                          ? 'Отключить автоматическое одобрение заявок на изменение для этого пользователя'
+                          : 'Включить автоматическое одобрение заявок на изменение для этого пользователя'
+                      }
+                      className={`inline-flex items-center gap-1 px-2 py-1.5 rounded-lg border text-[11px] font-semibold transition cursor-pointer ${
+                        rec.autoApproveChangeRequests
+                          ? 'bg-teal-950/70 hover:bg-teal-900/70 text-teal-300 border-teal-500/50'
+                          : 'bg-slate-800 hover:bg-slate-700 text-slate-400 hover:text-slate-200 border-slate-700'
+                      }`}
+                    >
+                      <Zap className={`w-3.5 h-3.5 ${rec.autoApproveChangeRequests ? 'text-teal-400' : ''}`} />
+                      <span className="hidden sm:inline">
+                        {rec.autoApproveChangeRequests ? 'Авто-ответ: ВКЛ' : 'Авто-ответ'}
+                      </span>
+                    </button>
+
                     <button
                       type="button"
                       onClick={() => onOpenEditModal(rec)}

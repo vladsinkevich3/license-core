@@ -16,6 +16,7 @@ import {
   Crown,
   Sparkles,
   Check,
+  Zap,
 } from 'lucide-react';
 import {
   CALCULATION_DEFINITIONS,
@@ -44,6 +45,7 @@ export const CreateLicenseModal: React.FC<CreateLicenseModalProps> = ({
   const [notes, setNotes] = useState('');
   const [calcs, setCalcs] = useState<EnabledCalculationsMap>(() => fullEnabledCalculations());
   const [masterApps, setMasterApps] = useState<string[]>([]);
+  const [autoApproveChangeRequests, setAutoApproveChangeRequests] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
@@ -86,6 +88,7 @@ export const CreateLicenseModal: React.FC<CreateLicenseModalProps> = ({
         notes: notes.trim(),
         enabledCalculations: calcs,
         masterApps,
+        autoApproveChangeRequests,
       });
       onClose();
     } catch (err) {
@@ -299,6 +302,31 @@ export const CreateLicenseModal: React.FC<CreateLicenseModalProps> = ({
               })}
             </div>
           </div>
+
+          {/* Автоматический ответ на Запрос на изменение */}
+          <label
+            className={`flex items-start gap-2.5 p-3 rounded-xl border cursor-pointer select-none transition ${
+              autoApproveChangeRequests
+                ? 'bg-teal-950/35 border-teal-500/50 text-teal-100'
+                : 'bg-slate-950/70 border-slate-800 text-slate-300'
+            }`}
+          >
+            <input
+              type="checkbox"
+              checked={autoApproveChangeRequests}
+              onChange={(e) => setAutoApproveChangeRequests(e.target.checked)}
+              className="mt-0.5 rounded border-slate-700 bg-slate-900 text-teal-500"
+            />
+            <div className="space-y-0.5">
+              <div className="font-semibold text-white flex items-center gap-1.5">
+                <Zap className="w-3.5 h-3.5 text-teal-400" />
+                <span>Автоматический ответ на «Запрос на изменение»</span>
+              </div>
+              <div className="text-[11px] text-slate-400 leading-snug">
+                Заявки этого пользователя будут одобряться автоматически сразу при отправке.
+              </div>
+            </div>
+          </label>
 
           {errorMsg && (
             <div className="bg-rose-950/60 border border-rose-700 px-3 py-2 rounded-xl text-rose-200 text-xs">
