@@ -450,26 +450,39 @@ function ensureNamedImports(
 ): string {
   const escaped = modulePath.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   const importRegex = new RegExp(
-    `import\\s*\\{([\\s\\S]*?)\\}\\s*from\\s*['"]${escaped}['"];?`
+    `(^|\\n)(import\\s*\\{)([^}]*)(\\}\\s*from\\s*['"]${escaped}['"];?)`
   );
   const match = source.match(importRegex);
   if (match && match.index !== undefined) {
-    const existingBody = match[1];
-    const existingNames = existingBody
+    const leadingNewline = match[1];
+    const existingBody = match[3];
+    const rawTokens = existingBody
       .split(',')
-      .map((s) => s.trim().split(/\s+as\s+/)[0].trim())
+      .map((s) => s.trim())
       .filter(Boolean);
-    const missing = names.filter((n) => !existingNames.includes(n));
-    if (missing.length === 0) return source;
+
+    const seenKeys = new Set<string>();
+    const dedupedTokens: string[] = [];
+    for (const token of rawTokens) {
+      const localKey = token.replace(/^type\s+/, '').split(/\s+as\s+/)[0].trim();
+      if (!localKey || seenKeys.has(localKey)) continue;
+      seenKeys.add(localKey);
+      dedupedTokens.push(token);
+    }
+
+    const hadDuplicates = dedupedTokens.length !== rawTokens.length;
+    const missing = names.filter((n) => !seenKeys.has(n));
+    if (!hadDuplicates && missing.length === 0) {
+      return source;
+    }
+
+    const finalTokens = [...dedupedTokens, ...missing];
     const isMultiLine = existingBody.includes('\n');
-    const trimmed = existingBody.trimEnd().replace(/,\s*$/, '');
-    const updatedBody = isMultiLine
-      ? `${trimmed},\n  ${missing.join(',\n  ')},\n`
-      : `${trimmed}, ${missing.join(', ')}`;
-    return source.replace(
-      importRegex,
-      `import {${isMultiLine ? '' : ' '}${updatedBody.trimStart()}${isMultiLine ? '' : ' '}} from '${modulePath}';`
-    );
+    const replacement = isMultiLine
+      ? `${leadingNewline}import {\n  ${finalTokens.join(',\n  ')},\n} from '${modulePath}';`
+      : `${leadingNewline}import { ${finalTokens.join(', ')} } from '${modulePath}';`;
+
+    return source.replace(importRegex, replacement);
   }
 
   // Insert right after last top-level import

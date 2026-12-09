@@ -89,6 +89,7 @@ import {
   submitChangeRequest,
 } from '../src/logic/changeRequestsService';
 import {
+  patchClientAppTsxAutoKey,
   patchClientFirebaseTs,
   patchFirebaseLicenseTsStrictCentral,
   patchLocalLicenseTsStrictCentral,
@@ -548,4 +549,34 @@ test('updateLocalLicenseCalculationParams edits arbitrary parameters, toggles lo
   assert.equal(updated?.auditLog?.length, 2);
 });
 
+test('patchClientAppTsxAutoKey deduplicates repeated auth imports and ignores preceding import blocks', () => {
+  const brokenTguApp = `import { Header } from './components/Header';
+import { syncLockToCloud } from './logic/firebaseLicense';
+import {
+  auth,
+  isSignedInAdmin,
+  auth,
+  signInAdminWithGoogle,
+} from './firebase';
 
+export default function App() {
+  const [isVariantLocked, setIsVariantLocked] = useState<boolean>(() => false);
+  const effectiveTguMaster = isTguMasterMode;
+  const handleCalculate = useCallback(() => {}, []);
+  return <main className="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 lg:px-8 py-6"></main>;
+}
+`;
+  const fixed1 = patchClientAppTsxAutoKey(brokenTguApp, 'tgu');
+  const fixed2 = patchClientAppTsxAutoKey(fixed1, 'tgu');
+  assert.equal(fixed1, fixed2);
+
+  // Header import untouched
+  assert.ok(fixed1.includes("import { Header } from './components/Header';"));
+  // Firebase import deduplicated cleanly (only one `auth`)
+  const firebaseImportMatch = fixed1.match(/import\s*\{([^}]*)\}\s*from\s*'\.\/firebase';/);
+  assert.ok(firebaseImportMatch);
+  const authOccurrences = (firebaseImportMatch![1].match(/\bauth\b/g) || []).length;
+  assert.equal(authOccurrences, 1);
+  assert.ok(firebaseImportMatch![1].includes('isSignedInAdmin'));
+  assert.ok(firebaseImportMatch![1].includes('signInAdminWithGoogle'));
+});
