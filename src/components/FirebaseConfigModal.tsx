@@ -39,6 +39,7 @@ import {
   verifyFirestoreConnection,
   isLocalAdminBypassActive,
   setLocalAdminBypassActive,
+  signInAdminWithGoogleRedirect,
 } from '../firebase';
 import {
   BUILT_IN_MIRROR_TARGETS,
@@ -373,6 +374,27 @@ export const FirebaseConfigModal: React.FC<FirebaseConfigModalProps> = ({
               className={`px-3 py-1.5 rounded-lg text-xs font-semibold cursor-pointer ${localAdminActive ? 'bg-emerald-600 hover:bg-emerald-500 text-white' : 'bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700'}`}
             >
               {localAdminActive ? 'Админ-режим ВКЛ (Выключить)' : 'Включить админ-режим'}
+            </button>
+          </div>
+
+          <div className="pt-2 border-t border-slate-900 flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <div className="font-semibold text-white">Онлайн вход в Google (через редирект)</div>
+              <div className="text-[10px] text-slate-400">Надежный онлайн-доступ без блокировки всплывающих окон</div>
+            </div>
+            <button
+              type="button"
+              onClick={async () => {
+                try {
+                  await signInAdminWithGoogleRedirect();
+                } catch (err) {
+                  setErrorMsg(err instanceof Error ? err.message : 'Ошибка редиректа входа');
+                }
+              }}
+              className="px-3 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-500 text-white font-semibold text-xs cursor-pointer inline-flex items-center gap-1.5"
+            >
+              <LogIn className="w-3.5 h-3.5" />
+              <span>Войти через Google (Online Redirect)</span>
             </button>
           </div>
         </div>

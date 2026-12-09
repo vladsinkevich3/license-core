@@ -9,6 +9,8 @@ import {
   getAuth,
   GoogleAuthProvider,
   signInWithPopup,
+  signInWithRedirect,
+  getRedirectResult,
   signOut,
   Auth,
   User,
@@ -392,6 +394,19 @@ export async function signInAdminWithGoogle(): Promise<User> {
   provider.setCustomParameters({ prompt: 'select_account' });
   const result = await signInWithPopup(currentAuth, provider);
   return result.user;
+}
+
+export async function signInAdminWithGoogleRedirect(): Promise<void> {
+  if (!getFirebaseAuth()) {
+    tryAutoInitFirebase();
+  }
+  const currentAuth = getFirebaseAuth();
+  if (!currentAuth) {
+    throw new Error('Firebase Auth не инициализирован.');
+  }
+  const provider = new GoogleAuthProvider();
+  provider.setCustomParameters({ prompt: 'select_account' });
+  await signInWithRedirect(currentAuth, provider);
 }
 
 export async function signOutAdmin(): Promise<void> {
