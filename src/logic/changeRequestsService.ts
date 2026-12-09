@@ -1,0 +1,367 @@
+/**
+ * @license
+ * SPDX-License-Identifier: Apache-2.0
+ * Сервис заявок на изменение расчётов (change_requests):
+ * - Real-time синхронизация с Firebase Firestore и локальный fallback
+ * - Курсорная пагинация без среза на 200 записей
+ * - Фильтрация по appId (приложение-источник), статусам (pending/approved/rejected)
+ * - Одобрение/отклонение с комментарием администратора (adminNote)
+ */
+
+import {
+  collection,
+  doc,
+  documentId,
+  limit,
+  onSnapshot,
+  orderBy,
+  query,
+  serverTimestamp,
+  startAfter,
+  updateDoc,
+  deleteDoc,
+  setDoc,
+  Timestamp,
+} from 'firebase/firestore';
+import { db, auth, isSignedInAdmin, OperationType, handleFirestoreError } from '../firebase';
+import {
+  ChangeRequestItem,
+  ChangeRequestRecord,
+  ChangeRequestStatus,
+} from '../types/licensing';
+import { validateLicenseContacts } from './contacts';
+
+const CHANGE_REQUESTS_COL = 'change_requests';
+const LOCAL_REQUESTS_KEY = 'unified_local_change_requests_v2';
+const REQUESTS_CHANGE_EVENT = 'unified_change_requests_changed_v2';
+const FIRESTORE_PAGE_SIZE = 200;
+
+function getSafeStorage(): Storage | null {
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      return window.localStorage;
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+function dispatchChangeRequestEvent(): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.dispatchEvent(new CustomEvent(REQUESTS_CHANGE_EVENT));
+  } catch {
+    // ignore
+  }
+}
+
+function tsToIso(val?: Timestamp | null): string {
+  if (!val) return new Date().toISOString();
+  if (typeof (val as Timestamp).toDate === 'function') {
+    return (val as Timestamp).toDate().toISOString();
+  }
+  return String(val);
+}
+
+/**
+ * Чтение локальных заявок
+ */
+export function getLocalChangeRequests(): ChangeRequestRecord[] {
+  const storage = getSafeStorage();
+  if (!storage) return [];
+  try {
+    const raw = storage.getItem(LOCAL_REQUESTS_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? (parsed as ChangeRequestRecord[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+function writeLocalChangeRequests(list: ChangeRequestRecord[]): void {
+  const storage = getSafeStorage();
+  if (!storage) return;
+  storage.setItem(LOCAL_REQUESTS_KEY, JSON.stringify(list));
+  dispatchChangeRequestEvent();
+}
+
+export function subscribeLocalChangeRequests(
+  callback: (list: ChangeRequestRecord[]) => void
+): () => void {
+  if (typeof window === 'undefined') return () => {};
+  const handler = () => callback(getLocalChangeRequests());
+  window.addEventListener(REQUESTS_CHANGE_EVENT, handler);
+  window.addEventListener('storage', handler);
+  return () => {
+    window.removeEventListener(REQUESTS_CHANGE_EVENT, handler);
+    window.removeEventListener('storage', handler);
+  };
+}
+
+/**
+ * Отправка новой заявки (клиентская операция)
+ */
+export async function submitChangeRequest(params: {
+  appId: string;
+  requesterName: string;
+  telegram?: string;
+  phone?: string;
+  keyHash?: string | null;
+  keyPreview?: string | null;
+  message?: string;
+  requestedCalculations?: string[];
+  requestedChanges?: ChangeRequestItem[];
+}): Promise<ChangeRequestRecord> {
+  const cleanName = params.requesterName.trim().slice(0, 120);
+  if (!cleanName) throw new Error('Укажите ваше имя или ФИО.');
+
+  const contactsCheck = validateLicenseContacts({
+    telegram: params.telegram,
+    phone: params.phone,
+  });
+  if (!contactsCheck.ok) {
+    throw new Error(contactsCheck.error || 'Проверьте формат контактов.');
+  }
+
+  const id = `req_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
+  const now = new Date().toISOString();
+
+  const record: ChangeRequestRecord = {
+    id,
+    appId: params.appId || 'thermophysics',
+    requesterName: cleanName,
+    telegram: contactsCheck.telegram || '',
+    phone: contactsCheck.phone || '',
+    keyHash: params.keyHash || null,
+    keyPreview: params.keyPreview || null,
+    message: (params.message || '').trim().slice(0, 1000),
+    requestedCalculations: params.requestedCalculations || [],
+    requestedChanges: params.requestedChanges || [],
+    status: 'pending',
+    createdAt: now,
+    updatedAt: now,
+    source: db ? 'cloud' : 'local',
+  };
+
+  // Локальное сохранение
+  const localList = getLocalChangeRequests();
+  writeLocalChangeRequests([record, ...localList]);
+
+  // Облачное сохранение в Firestore (если есть соединение)
+  if (db) {
+    try {
+      await setDoc(doc(db, CHANGE_REQUESTS_COL, id), {
+        id,
+        appId: record.appId,
+        requesterName: record.requesterName,
+        telegram: record.telegram,
+        phone: record.phone,
+        keyHash: record.keyHash,
+        keyPreview: record.keyPreview,
+        message: record.message,
+        requestedCalculations: record.requestedCalculations,
+        requestedChanges: record.requestedChanges,
+        status: 'pending',
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    } catch (err) {
+      console.warn('Не удалось отправить заявку в Firestore, сохранена локально:', err);
+    }
+  }
+
+  return record;
+}
+
+/**
+ * Курсорная пагинация для полной загрузки заявок (> 200 записей)
+ */
+export function subscribeAdminChangeRequestsCloud(
+  onData: (records: ChangeRequestRecord[]) => void,
+  onError: (err: Error) => void
+): () => void {
+  if (!db || !auth || !isSignedInAdmin(auth.currentUser)) {
+    // В локальном режиме читаем локальные заявки
+    onData(getLocalChangeRequests());
+    return subscribeLocalChangeRequests(onData);
+  }
+
+  const database = db;
+  let disposed = false;
+
+  interface PageBucket {
+    cursorKey?: string;
+    docs: Map<string, ChangeRequestRecord>;
+    unsub?: () => void;
+  }
+
+  const pages: PageBucket[] = [];
+  let loadedPage0 = false;
+
+  const emitMerged = () => {
+    if (disposed || !loadedPage0) return;
+    const merged = new Map<string, ChangeRequestRecord>();
+    for (const p of pages) {
+      for (const [k, v] of p.docs.entries()) {
+        merged.set(k, v);
+      }
+    }
+    const list = Array.from(merged.values()).sort((a, b) => {
+      const ta = Date.parse(a.createdAt || '');
+      const tb = Date.parse(b.createdAt || '');
+      return tb - ta;
+    });
+    onData(list);
+  };
+
+  const tearDownFrom = (startIndex: number) => {
+    while (pages.length > startIndex) {
+      const popped = pages.pop();
+      popped?.unsub?.();
+    }
+  };
+
+  const attachPage = (pageIndex: number, afterId?: string) => {
+    if (disposed) return;
+    if (pages[pageIndex]) {
+      if (pages[pageIndex].cursorKey === afterId) return;
+      tearDownFrom(pageIndex);
+    }
+
+    const bucket: PageBucket = {
+      cursorKey: afterId,
+      docs: new Map<string, ChangeRequestRecord>(),
+    };
+    pages[pageIndex] = bucket;
+
+    const q = afterId
+      ? query(
+          collection(database, CHANGE_REQUESTS_COL),
+          orderBy(documentId()),
+          startAfter(afterId),
+          limit(FIRESTORE_PAGE_SIZE)
+        )
+      : query(
+          collection(database, CHANGE_REQUESTS_COL),
+          orderBy(documentId()),
+          limit(FIRESTORE_PAGE_SIZE)
+        );
+
+    bucket.unsub = onSnapshot(
+      q,
+      (snap) => {
+        if (disposed) return;
+        bucket.docs.clear();
+        snap.docs.forEach((d) => {
+          const raw = d.data();
+          const rec: ChangeRequestRecord = {
+            id: d.id,
+            appId: raw.appId || 'thermophysics',
+            requesterName: raw.requesterName || 'Пользователь',
+            telegram: raw.telegram || '',
+            phone: raw.phone || '',
+            keyHash: raw.keyHash || null,
+            keyPreview: raw.keyPreview || null,
+            message: raw.message || '',
+            requestedCalculations: raw.requestedCalculations || [],
+            requestedChanges: raw.requestedChanges || [],
+            status: raw.status || 'pending',
+            adminNote: raw.adminNote || '',
+            reviewedAt: tsToIso(raw.reviewedAt),
+            reviewedBy: raw.reviewedBy || null,
+            createdAt: tsToIso(raw.createdAt),
+            updatedAt: tsToIso(raw.updatedAt),
+            source: 'cloud',
+          };
+          bucket.docs.set(d.id, rec);
+        });
+
+        if (pageIndex === 0) loadedPage0 = true;
+
+        if (snap.docs.length === FIRESTORE_PAGE_SIZE && pageIndex < 25) {
+          const lastId = snap.docs[snap.docs.length - 1].id;
+          attachPage(pageIndex + 1, lastId);
+        } else {
+          tearDownFrom(pageIndex + 1);
+        }
+
+        emitMerged();
+      },
+      (error) => {
+        try {
+          handleFirestoreError(error, OperationType.LIST, CHANGE_REQUESTS_COL);
+        } catch (wrapped) {
+          onError(wrapped as Error);
+        }
+      }
+    );
+  };
+
+  attachPage(0, undefined);
+
+  return () => {
+    disposed = true;
+    tearDownFrom(0);
+  };
+}
+
+/**
+ * Обновление статуса заявки (Одобрение / Отклонение) администратором
+ */
+export async function updateChangeRequestStatus(
+  requestId: string,
+  status: ChangeRequestStatus,
+  adminNote = ''
+): Promise<void> {
+  const now = new Date().toISOString();
+
+  // Локальное обновление
+  const list = getLocalChangeRequests();
+  const idx = list.findIndex((r) => r.id === requestId);
+  if (idx >= 0) {
+    list[idx] = {
+      ...list[idx],
+      status,
+      adminNote: adminNote.trim().slice(0, 500),
+      reviewedAt: now,
+      reviewedBy: auth?.currentUser?.email || 'admin',
+      updatedAt: now,
+    };
+    writeLocalChangeRequests(list);
+  }
+
+  // Облачное обновление
+  if (db && auth && isSignedInAdmin(auth.currentUser)) {
+    try {
+      await updateDoc(doc(db, CHANGE_REQUESTS_COL, requestId), {
+        status,
+        adminNote: adminNote.trim().slice(0, 500),
+        reviewedAt: serverTimestamp(),
+        reviewedBy: auth.currentUser.email || auth.currentUser.uid,
+        updatedAt: serverTimestamp(),
+      });
+    } catch (err) {
+      handleFirestoreError(err, OperationType.UPDATE, `${CHANGE_REQUESTS_COL}/${requestId}`);
+    }
+  }
+}
+
+/**
+ * Удаление заявки
+ */
+export async function deleteChangeRequest(requestId: string): Promise<void> {
+  // Локальное удаление
+  const list = getLocalChangeRequests().filter((r) => r.id !== requestId);
+  writeLocalChangeRequests(list);
+
+  // Облачное удаление
+  if (db && auth && isSignedInAdmin(auth.currentUser)) {
+    try {
+      await deleteDoc(doc(db, CHANGE_REQUESTS_COL, requestId));
+    } catch (err) {
+      handleFirestoreError(err, OperationType.DELETE, `${CHANGE_REQUESTS_COL}/${requestId}`);
+    }
+  }
+}

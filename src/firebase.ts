@@ -83,6 +83,54 @@ export function initLicenseFirebase(config: FirebaseAppletConfig): void {
   }
 }
 
+export function tryAutoInitFirebase(): boolean {
+  if (isFirebaseConfigured) return true;
+  if (typeof window === 'undefined') return false;
+
+  const envProject = (import.meta as any).env?.VITE_FIREBASE_PROJECT_ID;
+  const envApiKey = (import.meta as any).env?.VITE_FIREBASE_API_KEY;
+  if (envProject && envApiKey && envProject !== 'remixed-project-id') {
+    initLicenseFirebase({
+      projectId: envProject,
+      apiKey: envApiKey,
+      appId: (import.meta as any).env?.VITE_FIREBASE_APP_ID || `${envProject}-app`,
+      authDomain: (import.meta as any).env?.VITE_FIREBASE_AUTH_DOMAIN || `${envProject}.firebaseapp.com`,
+      firestoreDatabaseId: (import.meta as any).env?.VITE_FIREBASE_DATABASE_ID,
+      storageBucket: (import.meta as any).env?.VITE_FIREBASE_STORAGE_BUCKET,
+    });
+    return true;
+  }
+
+  try {
+    const raw = window.localStorage.getItem('unified_license_firebase_config_v1');
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (parsed?.projectId && parsed?.apiKey && parsed.projectId !== 'remixed-project-id') {
+        initLicenseFirebase(parsed);
+        return true;
+      }
+    }
+  } catch {
+    // ignore
+  }
+
+  return false;
+}
+
+export function saveCustomFirebaseConfig(config: FirebaseAppletConfig): void {
+  if (typeof window === 'undefined') return;
+  window.localStorage.setItem('unified_license_firebase_config_v1', JSON.stringify(config));
+  initLicenseFirebase(config);
+}
+
+export function clearCustomFirebaseConfig(): void {
+  if (typeof window === 'undefined') return;
+  window.localStorage.removeItem('unified_license_firebase_config_v1');
+  isFirebaseConfigured = false;
+  activeProjectId = '';
+  FIREBASE_PROJECT_ID = '';
+}
+
 export type GoogleAuthErrorKind =
   | 'unauthorized-domain'
   | 'popup-blocked'

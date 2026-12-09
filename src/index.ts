@@ -1,10 +1,16 @@
+/**
+ * @license
+ * SPDX-License-Identifier: Apache-2.0
+ * Главный экспорт библиотеки @vladsinkevich3/license-core
+ */
+
 export * from './firebase';
-export * from './logic/license';
-export * from './logic/firebaseLicense';
-export * from './logic/changeRequests';
+export * from './types/licensing';
+export * from './logic/appRegistry';
+export * from './logic/contacts';
+export * from './logic/licenseCore';
 export * from './logic/creatorSettings';
-export { AdminLicensesTab } from './components/AdminLicensesTab';
+export * from './logic/changeRequestsService';
+export * from './logic/firebaseLicense';
+export * from './export/excelExport';
 export { AdminCreatorContactCard } from './components/AdminCreatorContactCard';
-export { LicenseModal } from './components/LicenseModal';
-export { ChangeRequestModal } from './components/ChangeRequestModal';
-export * from './export/adminLicensesExport';

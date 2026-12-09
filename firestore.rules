@@ -1,0 +1,66 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Вспомогательная функция проверки прав администратора
+    function isAdmin() {
+      return request.auth != null &&
+        request.auth.token.email_verified == true &&
+        (request.auth.token.email.lower() == 'vladsinkevich3@gmail.com' ||
+         request.auth.token.email.lower() == 'vladautodesk2024@gmail.com');
+    }
+
+    // 1. Изолированный реестр персональных данных и контактов (/admin_licenses)
+    // Доступен исключительно авторизованным администраторам!
+    match /admin_licenses/{keyHash} {
+      allow read, write: if isAdmin();
+    }
+
+    // 2. Публичный реестр состояния лицензий (/licenses)
+    // Клиентские калькуляторы могут читать статус лицензии, фиксировать вариант при первой активации
+    match /licenses/{keyHash} {
+      allow read: if true;
+      allow create, delete: if isAdmin();
+      allow update: if isAdmin() || (
+        // Клиентская фиксация или отметка первой активации
+        resource.data.active == true &&
+        (!resource.data.isMaster || resource.data.isMaster == false) &&
+        (
+          // Первая активация
+          (!resource.data.activated && request.resource.data.activated == true) ||
+          // Первоначальная фиксация варианта расчёта
+          (!resource.data.locked && request.resource.data.locked == true) ||
+          // Обновление параметров в рамках зафиксированного ключа
+          (resource.data.locked == true && request.resource.data.locked == true)
+        ) &&
+        // Запрет клиенту менять права доступа и мастер-статусы
+        request.resource.data.active == resource.data.active &&
+        request.resource.data.isMaster == resource.data.isMaster &&
+        request.resource.data.masterApps == resource.data.masterApps &&
+        request.resource.data.enabledCalculations == resource.data.enabledCalculations
+      );
+    }
+
+    // 3. Центр заявок на изменение расчётов (/change_requests)
+    // Любой пользователь может подать заявку, но читать список и менять статусы может только админ
+    match /change_requests/{requestId} {
+      allow read: if isAdmin();
+      allow create: if request.resource.data.requesterName is string &&
+                       request.resource.data.requesterName.size() > 0 &&
+                       request.resource.data.status == 'pending';
+      allow update, delete: if isAdmin();
+    }
+
+    // 4. Настройки приложения и реестр подключённых GitHub-приложений (/app_settings)
+    match /app_settings/{docId} {
+      allow read: if true;
+      allow write: if isAdmin();
+    }
+
+    // 5. Тестовый документ проверки подключения к Firestore
+    match /test/connection {
+      allow read: if true;
+      allow write: if isAdmin();
+    }
+  }
+}
