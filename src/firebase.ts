@@ -143,11 +143,36 @@ export function initLicenseFirebase(config: FirebaseAppletConfig): void {
   }
 }
 
+const CUSTOM_CONFIG_STORAGE_KEY = 'unified_license_firebase_config_v1';
+
+export function hasCustomFirebaseOverride(): boolean {
+  if (typeof window === 'undefined') return false;
+  try {
+    return Boolean(window.localStorage.getItem(CUSTOM_CONFIG_STORAGE_KEY));
+  } catch {
+    return false;
+  }
+}
+
 export function tryAutoInitFirebase(): boolean {
   if (isFirebaseConfigured) return true;
   if (typeof window === 'undefined') return false;
 
-  // 1. Проверка firebase-applet-config.json в корне проекта (Vite static glob)
+  // 1. Пользовательское переключение базы (например, subtle-grove-94cnq из localStorage)
+  try {
+    const raw = window.localStorage.getItem(CUSTOM_CONFIG_STORAGE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (parsed?.projectId && parsed?.apiKey && parsed.projectId !== 'remixed-project-id') {
+        initLicenseFirebase(parsed);
+        return true;
+      }
+    }
+  } catch {
+    // ignore
+  }
+
+  // 2. Проверка firebase-applet-config.json в корне проекта (Vite static glob)
   try {
     const configModules = import.meta.glob<{ default?: FirebaseAppletConfig } & FirebaseAppletConfig>(
       ['../firebase-applet-config.json', '/firebase-applet-config.json'],
@@ -165,7 +190,7 @@ export function tryAutoInitFirebase(): boolean {
     // ignore in non-Vite runtimes (e.g. Node tests)
   }
 
-  // 2. Переменные окружения Vite (VITE_FIREBASE_*)
+  // 3. Переменные окружения Vite (VITE_FIREBASE_*)
   try {
     const env = import.meta.env as Record<string, string | undefined> | undefined;
     const envProject = env?.VITE_FIREBASE_PROJECT_ID;
@@ -185,26 +210,12 @@ export function tryAutoInitFirebase(): boolean {
     // ignore
   }
 
-  // 3. Конфигурация из localStorage (сохранённая через модальное окно)
-  try {
-    const raw = window.localStorage.getItem('unified_license_firebase_config_v1');
-    if (raw) {
-      const parsed = JSON.parse(raw);
-      if (parsed?.projectId && parsed?.apiKey && parsed.projectId !== 'remixed-project-id') {
-        initLicenseFirebase(parsed);
-        return true;
-      }
-    }
-  } catch {
-    // ignore
-  }
-
   return false;
 }
 
 export function saveCustomFirebaseConfig(config: FirebaseAppletConfig): void {
   if (typeof window === 'undefined') return;
-  window.localStorage.setItem('unified_license_firebase_config_v1', JSON.stringify(config));
+  window.localStorage.setItem(CUSTOM_CONFIG_STORAGE_KEY, JSON.stringify(config));
   connectionTested = false;
   initLicenseFirebase(config);
 }
@@ -226,6 +237,11 @@ export function clearCustomFirebaseConfig(): void {
   FIREBASE_PROJECT_ID = '';
   lastConnectionStatus = 'unconfigured';
   lastConnectionError = '';
+}
+
+export function resetToDefaultFirebaseConfig(): boolean {
+  clearCustomFirebaseConfig();
+  return tryAutoInitFirebase();
 }
 
 export type GoogleAuthErrorKind =

@@ -666,6 +666,7 @@ export interface CachedLicenseSnapshot {
   cipherSnapshot?: Record<string, unknown> | null;
   basementOverrides?: Record<string, unknown> | null;
   rawCipherPreview?: string;
+  isCloud?: boolean;
   cachedAt: string;
 }
 
@@ -881,6 +882,11 @@ export function hasCalculationAccess(
   return false;
 }
 
+export interface ActivateLicenseOptions {
+  /** Разрешить ли локальные встроенные демо-ключи (для строгого центрального режима передаётся false) */
+  allowBuiltInFallback?: boolean;
+}
+
 /**
  * Локальная / оффлайн-активация ключа (по кешу снапшотов или локальному/встроенному реестру).
  */
@@ -888,24 +894,30 @@ export async function activateLicenseLocal(
   scope: LicenseScope,
   rawKey: string,
   subject: LicenseSubject = CURRENT_APP_SUBJECT,
-  targetAppId?: AppId
+  targetAppId?: AppId,
+  options?: ActivateLicenseOptions
 ): Promise<ActivationResult> {
   const trimmed = rawKey.trim().toUpperCase();
   if (!trimmed) {
     return { success: false, message: 'Введите ключ активации.' };
   }
 
+  const allowBuiltInFallback = options?.allowBuiltInFallback !== false;
   const appId = targetAppId || subjectToAppId(subject);
   const keyHash = await hashLicenseKey(trimmed);
 
-  // 1. Проверяем локальный реестр (включает встроенные демо-ключи + созданные локально)
-  const localRecords = getAllLocalManagedLicenses();
+  // 1. Проверяем локальный реестр (если разрешён локальный fallback)
+  const localRecords = allowBuiltInFallback ? getAllLocalManagedLicenses() : [];
   const localMatch = localRecords.find(
     (r) => r.keyHash === keyHash || r.keyCode.toUpperCase() === trimmed
   );
 
   // 2. Проверяем закешированный облачный снапшот (offline fallback)
-  const cachedSnap = getCachedLicenseSnapshot(keyHash);
+  const rawCachedSnap = getCachedLicenseSnapshot(keyHash);
+  const cachedSnap =
+    rawCachedSnap && (!allowBuiltInFallback ? rawCachedSnap.isCloud !== false : true)
+      ? rawCachedSnap
+      : null;
 
   const source = localMatch
     ? {
@@ -931,14 +943,16 @@ export async function activateLicenseLocal(
         adminRevision: cachedSnap.adminRevision,
         subject: cachedSnap.subject,
         pairId: cachedSnap.pairId,
-        isCloud: true,
+        isCloud: cachedSnap.isCloud !== false,
       }
     : null;
 
   if (!source) {
     return {
       success: false,
-      message: 'Ключ не найден в локальном реестре и кеше. Проверьте правильность ввода или подключение к сети.',
+      message: allowBuiltInFallback
+        ? 'Ключ не найден в локальном реестре и кеше. Проверьте правильность ввода или подключение к сети.'
+        : 'Ключ не найден в Едином Центре Лицензий или локальном кеше. Проверьте подключение к сети.',
     };
   }
 
@@ -1014,6 +1028,7 @@ export async function activateLicenseLocal(
     masterApps: source.masterApps,
     enabledCalculations: source.enabledCalculations,
     adminRevision: source.adminRevision,
+    isCloud: source.isCloud,
     cachedAt: new Date().toISOString(),
   });
 

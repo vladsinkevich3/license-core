@@ -12,6 +12,7 @@ export * from './logic/licenseCore';
 export * from './logic/creatorSettings';
 export * from './logic/changeRequestsService';
 export * from './logic/firebaseLicense';
+export * from './logic/firebaseMirrors';
 export * from './export/excelExport';
 export { AdminCreatorContactCard } from './components/AdminCreatorContactCard';
 export { LicenseModal } from './components/LicenseModal';

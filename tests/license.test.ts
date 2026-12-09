@@ -62,6 +62,7 @@ import {
 } from '../src/logic/appRegistry';
 import {
   activateLicenseLocal,
+  BUILT_IN_KEYS,
   cacheLicenseSnapshot,
   clearAllLicenses,
   createUnifiedLicenseLocal,
@@ -73,6 +74,12 @@ import {
   setLocalLicensesActive,
   toggleLocalMasterKeyForApp,
 } from '../src/logic/licenseCore';
+import {
+  getAllowedModulesList,
+  inferLegacyScopeFromCalculations,
+  isStrictCentralOnlyMode,
+  setCentralHubOptions,
+} from '../src/logic/firebaseLicense';
 import {
   formatChangeRequestSummaryText,
   getLocalChangeRequests,
@@ -284,3 +291,91 @@ test('submitChangeRequest always tags source appId and formats summary', async (
   assert.match(summary, /tgu/);
   assert.match(summary, /31 — Природный газ/);
 });
+
+test('strictCentralOnly disables built-in local key fallback while still honoring cached snapshots', async () => {
+  const builtInSample = BUILT_IN_KEYS[0];
+
+  // With fallback allowed (default), built-in key succeeds locally
+  const localAllowed = await activateLicenseLocal(
+    builtInSample.scope,
+    builtInSample.code,
+    builtInSample.subject
+  );
+  assert.equal(localAllowed.success, true);
+
+  // With strict mode (allowBuiltInFallback: false), built-in local keys are rejected
+  const strictRejected = await activateLicenseLocal(
+    builtInSample.scope,
+    builtInSample.code,
+    builtInSample.subject,
+    undefined,
+    { allowBuiltInFallback: false }
+  );
+  assert.equal(strictRejected.success, false);
+
+  // If a cloud snapshot was previously cached for a key, offline cache still works in strict mode
+  const cachedKey = 'UNI-STRI-CTCA-CHED';
+  const cachedHash = await hashLicenseKey(cachedKey);
+  cacheLicenseSnapshot({
+    keyHash: cachedHash,
+    scope: 'cipher',
+    subject: 'tgu',
+    pairId: 'strict_cache_pair',
+    active: true,
+    activated: true,
+    locked: false,
+    isMaster: false,
+    masterApps: [],
+    enabledCalculations: {
+      thermophysics_1: false,
+      thermophysics_2: false,
+      ecology_1: false,
+      ecology_2: false,
+      tgu_1: true,
+    },
+    adminRevision: 2,
+    cachedAt: new Date().toISOString(),
+  });
+  const strictCached = await activateLicenseLocal('cipher', cachedKey, 'tgu', 'tgu', {
+    allowBuiltInFallback: false,
+  });
+  assert.equal(strictCached.success, true);
+
+  setCentralHubOptions({ strictCentralOnly: true });
+  assert.equal(isStrictCentralOnlyMode(), true);
+  setCentralHubOptions({ strictCentralOnly: false });
+  assert.equal(isStrictCentralOnlyMode(), false);
+});
+
+test('getAllowedModulesList and inferLegacyScopeFromCalculations stay compatible with TGU-lock and legacy apps', () => {
+  const modules = getAllowedModulesList({
+    thermophysics_1: true,
+    thermophysics_2: false,
+    ecology_1: true,
+    ecology_2: false,
+    tgu_1: true,
+  });
+  assert.deepEqual(modules, ['thermophysics_1', 'ecology_1', 'tgu_1']);
+
+  assert.equal(
+    inferLegacyScopeFromCalculations({
+      thermophysics_1: false,
+      thermophysics_2: true,
+      ecology_1: false,
+      ecology_2: false,
+      tgu_1: false,
+    }),
+    'basement'
+  );
+  assert.equal(
+    inferLegacyScopeFromCalculations({
+      thermophysics_1: true,
+      thermophysics_2: true,
+      ecology_1: false,
+      ecology_2: false,
+      tgu_1: false,
+    }),
+    'cipher'
+  );
+});
+

@@ -73,6 +73,7 @@ import {
   getAllRegisteredApps,
   subscribeConnectedApps,
 } from './logic/appRegistry';
+import { initEnabledMirrorClients } from './logic/firebaseMirrors';
 import { Shield, Sparkles, CheckCircle2, AlertTriangle, X } from 'lucide-react';
 
 export default function App() {
@@ -132,6 +133,11 @@ export default function App() {
       }
     });
     return unsub;
+  }, [isFirebaseReady]);
+
+  // Инициализация зеркальных клиентов (Вариант 2: subtle-grove-94cnq и TGU-lock)
+  useEffect(() => {
+    initEnabledMirrorClients();
   }, [isFirebaseReady]);
 
   // Слушатель реестра подключённых приложений (локальный + Firestore /app_settings/github_apps)
@@ -550,6 +556,7 @@ export default function App() {
       <FirebaseConfigModal
         isOpen={isFirebaseModalOpen}
         onClose={() => setIsFirebaseModalOpen(false)}
+        licenses={licenses}
         onConfigSaved={() => {
           const ready = checkFirebaseConfigured;
           setIsFirebaseReady(ready);

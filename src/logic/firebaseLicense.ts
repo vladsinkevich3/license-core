@@ -27,13 +27,20 @@ import {
   Timestamp,
 } from 'firebase/firestore';
 import {
+  FirebaseAppletConfig,
   db,
   auth,
+  initLicenseFirebase,
   isSignedInAdmin,
   OperationType,
   handleFirestoreError,
   isPermissionOrOfflineError,
 } from '../firebase';
+import {
+  mirrorSingleDelete,
+  mirrorUpdateRevision,
+  runOnConnectedMirrors,
+} from './firebaseMirrors';
 import {
   ActivationResult,
   ActiveLicenseSession,
@@ -82,6 +89,57 @@ import {
 export const LICENSES_COL = 'licenses';
 export const ADMIN_LICENSES_COL = 'admin_licenses';
 export const FIRESTORE_PAGE_SIZE = 200;
+
+let strictCentralOnlyMode = false;
+
+export interface CentralLicenseHubOptions {
+  strictCentralOnly?: boolean;
+}
+
+export function setCentralHubOptions(options: CentralLicenseHubOptions): void {
+  if (typeof options.strictCentralOnly === 'boolean') {
+    strictCentralOnlyMode = options.strictCentralOnly;
+  }
+}
+
+export function isStrictCentralOnlyMode(): boolean {
+  return strictCentralOnlyMode;
+}
+
+/**
+ * Единая точка подключения клиентских приложений (Теплофизика, Экология, ТГУ)
+ * к центральному реестру лицензий без локального fallback на встроенные ключи.
+ */
+export function initCentralLicenseHub(
+  config: FirebaseAppletConfig,
+  options: CentralLicenseHubOptions = { strictCentralOnly: true }
+): void {
+  initLicenseFirebase(config);
+  setCentralHubOptions({ strictCentralOnly: options.strictCentralOnly ?? true });
+}
+
+export function getAllowedModulesList(calcs: EnabledCalculationsMap): string[] {
+  return Object.keys(calcs).filter((k) => Boolean(calcs[k]));
+}
+
+export function getAllowedModulesMap(calcs: EnabledCalculationsMap): Record<string, boolean> {
+  return {
+    calc_1: Boolean(calcs.thermophysics_1),
+    calc_2: Boolean(calcs.thermophysics_2),
+    calc_3: Boolean(calcs.ecology_1),
+    calc_4: Boolean(calcs.ecology_2),
+    calc_5: Boolean(calcs.tgu_1),
+  };
+}
+
+export function inferLegacyScopeFromCalculations(calcs: EnabledCalculationsMap): LicenseScope {
+  const hasPrimary = Boolean(calcs.thermophysics_1 || calcs.ecology_1 || calcs.tgu_1);
+  const hasBasement = Boolean(calcs.thermophysics_2 || calcs.ecology_2);
+  if (hasBasement && !hasPrimary) {
+    return 'basement';
+  }
+  return 'cipher';
+}
 
 interface CloudLicenseStateDoc {
   keyHash: string;
@@ -395,6 +453,8 @@ export async function createUnifiedLicenseCloud(
   }
 
   const enabledCalculations = normalizeEnabledCalculations(params.enabledCalculations);
+  const allowedModules = getAllowedModulesMap(enabledCalculations);
+  const inferredScope = inferLegacyScopeFromCalculations(enabledCalculations);
   const masterApps = normalizeMasterApps(params.masterApps);
   const pairId = generateUnifiedPairId();
 
@@ -414,7 +474,7 @@ export async function createUnifiedLicenseCloud(
     keyHash,
     keyCode,
     ownerName: cleanName,
-    scope: 'cipher',
+    scope: inferredScope,
     subject: 'teplofiz',
     pairId,
     active: true,
@@ -422,6 +482,7 @@ export async function createUnifiedLicenseCloud(
     isMaster: masterApps.length > 0,
     masterApps,
     enabledCalculations,
+    allowedModules,
     createdBy: uid,
     createdAt: now,
     updatedAt: now,
@@ -432,7 +493,7 @@ export async function createUnifiedLicenseCloud(
 
   const statePayload: Record<string, unknown> = {
     keyHash,
-    scope: 'cipher',
+    scope: inferredScope,
     subject: 'teplofiz',
     pairId,
     active: true,
@@ -442,6 +503,7 @@ export async function createUnifiedLicenseCloud(
     isMaster: masterApps.length > 0,
     masterApps,
     enabledCalculations,
+    allowedModules,
     adminRevision: 0,
     createdBy: uid,
     createdAt: now,
@@ -457,6 +519,25 @@ export async function createUnifiedLicenseCloud(
   } catch (error) {
     handleFirestoreError(error, OperationType.CREATE, `${ADMIN_LICENSES_COL}/${keyHash}`);
   }
+
+  // Вариант 2: автоматическая репликация в подключённые зеркальные базы (subtle-grove-94cnq и др.)
+  void runOnConnectedMirrors(async (mirrorDb, mirrorUid) => {
+    const mBatch = writeBatch(mirrorDb);
+    const mNow = serverTimestamp();
+    mBatch.set(doc(mirrorDb, ADMIN_LICENSES_COL, keyHash), {
+      ...metaPayload,
+      createdBy: mirrorUid,
+      createdAt: mNow,
+      updatedAt: mNow,
+    });
+    mBatch.set(doc(mirrorDb, LICENSES_COL, keyHash), {
+      ...statePayload,
+      createdBy: mirrorUid,
+      createdAt: mNow,
+      updatedAt: mNow,
+    });
+    await mBatch.commit();
+  });
 
   dispatchLicenseChangeEvent();
 
@@ -509,6 +590,7 @@ export async function seedBuiltInLicensesCloud(): Promise<number> {
       isMaster: false,
       masterApps: [],
       enabledCalculations,
+      allowedModules: getAllowedModulesMap(enabledCalculations),
       createdBy: uid,
       createdAt: now,
       updatedAt: now,
@@ -525,6 +607,7 @@ export async function seedBuiltInLicensesCloud(): Promise<number> {
       isMaster: false,
       masterApps: [],
       enabledCalculations,
+      allowedModules: getAllowedModulesMap(enabledCalculations),
       adminRevision: 0,
       createdBy: uid,
       createdAt: now,
@@ -571,6 +654,13 @@ export async function setLicensesActiveCloud(
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, `${LICENSES_COL}/${keyHashes[0]}`);
   }
+
+  void runOnConnectedMirrors(async (mirrorDb) => {
+    for (const h of keyHashes) {
+      await mirrorUpdateRevision(mirrorDb, h, { active }, { active });
+    }
+  });
+
   dispatchLicenseChangeEvent();
 }
 
@@ -612,14 +702,17 @@ export async function updateLicenseCalculationsCloud(
   if (!db) return;
 
   const normalized = normalizeEnabledCalculations(enabledCalculations);
+  const allowedModules = getAllowedModulesMap(normalized);
   const now = serverTimestamp();
   const batch = writeBatch(db);
   batch.update(doc(db, ADMIN_LICENSES_COL, keyHash), {
     enabledCalculations: normalized,
+    allowedModules,
     updatedAt: now,
   });
   batch.update(doc(db, LICENSES_COL, keyHash), {
     enabledCalculations: normalized,
+    allowedModules,
     adminRevision: increment(1),
     updatedAt: now,
   });
@@ -629,6 +722,16 @@ export async function updateLicenseCalculationsCloud(
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, `${LICENSES_COL}/${keyHash}`);
   }
+
+  void runOnConnectedMirrors(async (mirrorDb) => {
+    await mirrorUpdateRevision(
+      mirrorDb,
+      keyHash,
+      { enabledCalculations: normalized, allowedModules },
+      { enabledCalculations: normalized, allowedModules }
+    );
+  });
+
   dispatchLicenseChangeEvent();
 }
 
@@ -659,6 +762,7 @@ export async function updateLicensePermissionsAndContactsCloud(
   }
   const cleanNotes = (params.notes ?? '').trim().slice(0, 300);
   const enabledCalculations = normalizeEnabledCalculations(params.enabledCalculations);
+  const allowedModules = getAllowedModulesMap(enabledCalculations);
   const now = serverTimestamp();
 
   const batch = writeBatch(db);
@@ -668,10 +772,12 @@ export async function updateLicensePermissionsAndContactsCloud(
     phone: contactsCheck.phone,
     notes: cleanNotes,
     enabledCalculations,
+    allowedModules,
     updatedAt: now,
   });
   batch.update(doc(db, LICENSES_COL, keyHash), {
     enabledCalculations,
+    allowedModules,
     adminRevision: increment(1),
     updatedAt: now,
   });
@@ -681,6 +787,23 @@ export async function updateLicensePermissionsAndContactsCloud(
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, `${LICENSES_COL}/${keyHash}`);
   }
+
+  void runOnConnectedMirrors(async (mirrorDb) => {
+    await mirrorUpdateRevision(
+      mirrorDb,
+      keyHash,
+      {
+        ownerName: cleanName,
+        telegram: contactsCheck.telegram,
+        phone: contactsCheck.phone,
+        notes: cleanNotes,
+        enabledCalculations,
+        allowedModules,
+      },
+      { enabledCalculations, allowedModules }
+    );
+  });
+
   dispatchLicenseChangeEvent();
 }
 
@@ -741,6 +864,18 @@ export async function setMasterKeysForAppCloud(
     handleFirestoreError(error, OperationType.UPDATE, `${LICENSES_COL}/${updates[0].record.keyHash}`);
   }
 
+  void runOnConnectedMirrors(async (mirrorDb) => {
+    for (const { record, nextMasterApps } of updates) {
+      const isMasterAny = nextMasterApps.length > 0;
+      await mirrorUpdateRevision(
+        mirrorDb,
+        record.keyHash,
+        { masterApps: nextMasterApps, isMaster: isMasterAny },
+        { masterApps: nextMasterApps, isMaster: isMasterAny }
+      );
+    }
+  });
+
   dispatchLicenseChangeEvent();
 }
 
@@ -795,7 +930,86 @@ export async function deleteLicensesCloud(keyHashes: string[]): Promise<void> {
   } catch (error) {
     handleFirestoreError(error, OperationType.DELETE, `${LICENSES_COL}/${keyHashes[0]}`);
   }
+
+  void runOnConnectedMirrors(async (mirrorDb) => {
+    await mirrorSingleDelete(mirrorDb, keyHashes);
+  });
+
   dispatchLicenseChangeEvent();
+}
+
+/**
+ * Импорт лицензий (например, из зеркальной базы subtle-grove-94cnq) в основную базу Единого Центра
+ */
+export async function importLicensesIntoPrimaryCloud(
+  records: ManagedLicenseRecord[]
+): Promise<{ imported: number }> {
+  const uid = requireCloudAdminUid();
+  if (!db) throw new Error('Firestore не инициализирован.');
+  if (records.length === 0) return { imported: 0 };
+
+  let imported = 0;
+  const chunkSize = 150;
+  for (let i = 0; i < records.length; i += chunkSize) {
+    const slice = records.slice(i, i + chunkSize);
+    const batch = writeBatch(db);
+    const now = serverTimestamp();
+    for (const r of slice) {
+      const enabledCalculations = normalizeEnabledCalculations(r.enabledCalculations);
+      const allowedModules = getAllowedModulesMap(enabledCalculations);
+      const masterApps = normalizeMasterApps(r.masterApps, r.isMaster, r.subject);
+      const isMasterAny = masterApps.length > 0;
+
+      const metaDoc: Record<string, unknown> = {
+        keyHash: r.keyHash,
+        keyCode: r.keyCode,
+        ownerName: r.ownerName || 'Импортированный ключ',
+        scope: r.scope || 'cipher',
+        subject: r.subject || 'teplofiz',
+        pairId: r.pairId,
+        active: r.active !== false,
+        isBuiltIn: Boolean(r.isBuiltIn),
+        archived: Boolean(r.archived),
+        isMaster: isMasterAny,
+        masterApps,
+        enabledCalculations,
+        allowedModules,
+        createdBy: uid,
+        createdAt: now,
+        updatedAt: now,
+      };
+      if (r.telegram) metaDoc.telegram = r.telegram;
+      if (r.phone) metaDoc.phone = r.phone;
+      if (r.notes) metaDoc.notes = r.notes;
+
+      const stateDoc: Record<string, unknown> = {
+        keyHash: r.keyHash,
+        scope: r.scope || 'cipher',
+        subject: r.subject || 'teplofiz',
+        pairId: r.pairId,
+        active: r.active !== false,
+        activated: Boolean(r.activated),
+        locked: Boolean(r.locked),
+        rawCipherPreview: r.rawCipherPreview || '',
+        isMaster: isMasterAny,
+        masterApps,
+        enabledCalculations,
+        allowedModules,
+        adminRevision: r.adminRevision ?? 0,
+        createdBy: uid,
+        createdAt: now,
+        updatedAt: now,
+      };
+
+      batch.set(doc(db, ADMIN_LICENSES_COL, r.keyHash), metaDoc, { merge: true });
+      batch.set(doc(db, LICENSES_COL, r.keyHash), stateDoc, { merge: true });
+      imported++;
+    }
+    await batch.commit();
+  }
+
+  dispatchLicenseChangeEvent();
+  return { imported };
 }
 
 /**
@@ -809,19 +1023,25 @@ export async function activateLicenseWithCloud(
   scope: LicenseScope,
   rawKey: string,
   subject: LicenseSubject = CURRENT_APP_SUBJECT,
-  targetAppId?: AppId
+  targetAppId?: AppId,
+  options?: { allowBuiltInFallback?: boolean }
 ): Promise<ActivationResult> {
   const trimmed = rawKey.trim().toUpperCase();
   if (!trimmed) {
     return { success: false, message: 'Пожалуйста, введите ключ активации.' };
   }
 
+  const allowBuiltInFallback =
+    options?.allowBuiltInFallback !== undefined
+      ? options.allowBuiltInFallback
+      : !strictCentralOnlyMode;
+
   const appId = targetAppId || subjectToAppId(subject);
   const keyHash = await hashLicenseKey(trimmed);
 
-  // Если Firebase не инициализирован, работаем по локальному реестру / кешу
+  // Если Firebase не инициализирован, работаем по локальному кешу (или реестру, если разрешён fallback)
   if (!db) {
-    return activateLicenseLocal(scope, trimmed, subject, appId);
+    return activateLicenseLocal(scope, trimmed, subject, appId, { allowBuiltInFallback });
   }
 
   try {
@@ -829,12 +1049,15 @@ export async function activateLicenseWithCloud(
     const snap = await getDoc(docRef);
 
     if (!snap.exists()) {
-      // Проверяем встроенные демо-ключи или локальный реестр
-      const localRes = await activateLicenseLocal(scope, trimmed, subject, appId);
-      if (localRes.success) return localRes;
+      if (allowBuiltInFallback) {
+        const localRes = await activateLicenseLocal(scope, trimmed, subject, appId, {
+          allowBuiltInFallback: true,
+        });
+        if (localRes.success) return localRes;
+      }
       return {
         success: false,
-        message: 'Ключ не найден в облачном реестре. Проверьте правильность ввода.',
+        message: 'Ключ не найден в Едином Центре Лицензий. Проверьте правильность ввода.',
       };
     }
 
@@ -983,7 +1206,9 @@ export async function activateLicenseWithCloud(
   } catch (err) {
     const { isOffline } = isPermissionOrOfflineError(err);
     if (isOffline) {
-      const offlineRes = await activateLicenseLocal(scope, trimmed, subject, appId);
+      const offlineRes = await activateLicenseLocal(scope, trimmed, subject, appId, {
+        allowBuiltInFallback,
+      });
       if (offlineRes.success) {
         return {
           ...offlineRes,
@@ -992,7 +1217,7 @@ export async function activateLicenseWithCloud(
       }
     }
     console.warn('[LicenseCloud] Ошибка проверки ключа в Firestore, пробуем локальный кеш:', err);
-    return activateLicenseLocal(scope, trimmed, subject, appId);
+    return activateLicenseLocal(scope, trimmed, subject, appId, { allowBuiltInFallback });
   }
 }
 

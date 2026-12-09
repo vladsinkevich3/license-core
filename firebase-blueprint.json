@@ -16,6 +16,7 @@
         "isMaster": { "type": "boolean" },
         "masterApps": { "type": "array" },
         "enabledCalculations": { "type": "object" },
+        "allowedModules": { "type": "object" },
         "adminRevision": { "type": "integer" },
         "createdBy": { "type": "string", "maxLength": 128 }
       },
@@ -41,6 +42,7 @@
         "isMaster": { "type": "boolean" },
         "masterApps": { "type": "array" },
         "enabledCalculations": { "type": "object" },
+        "allowedModules": { "type": "object" },
         "createdBy": { "type": "string", "maxLength": 128 }
       },
       "required": ["keyHash", "keyCode", "ownerName", "scope", "pairId", "active"]

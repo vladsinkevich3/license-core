@@ -217,17 +217,18 @@ export const GitHubAppsView: React.FC<GitHubAppsViewProps> = ({
   "authDomain": "your-firebase-project-id.firebaseapp.com"
 }`;
 
-    return `// Сквозная синхронизация лицензий для ${targetApp?.githubRepo || targetApp?.id || 'GitHub App'}
+    return `// Сквозная проверка лицензий строго через Единый Центр (без локальных ключей внутри ${targetApp?.githubRepo || targetApp?.id})
 import {
-  initLicenseFirebase,
+  initCentralLicenseHub,
   activateLicenseWithCloud,
   subscribeActiveLicenseCloud,
   hasCalculationAccess,
   submitChangeRequest,
 } from '@vladsinkevich3/license-core';
 
-// 1. Подключаем общий проект Firebase (firebase-applet-config.json)
-initLicenseFirebase(${configBlock.replace(/\n/g, '\n')});
+// 1. Подключаем общий проект Firebase Единого Центра (${currentConfig?.projectId || 'firebase-applet-config.json'})
+// strictCentralOnly: true запрещает брать встроенные ключи из локального кода самого приложения!
+initCentralLicenseHub(${configBlock.replace(/\n/g, '\n')}, { strictCentralOnly: true });
 
 // 2. Активация единого ключа пользователем (SHA-256 -> /licenses/{keyHash})
 const result = await activateLicenseWithCloud(
@@ -556,7 +557,38 @@ await submitChangeRequest({
       </div>
 
       {/* Интеграционный сниппет для клиентских приложений */}
-      <div className="bg-slate-900 border border-slate-800 rounded-2xl p-5 shadow-sm space-y-3">
+      <div className="bg-slate-900 border border-slate-800 rounded-2xl p-5 shadow-sm space-y-4">
+        <div className="bg-sky-950/30 border border-sky-500/30 rounded-xl p-4 space-y-2 text-xs">
+          <div className="font-bold text-white flex items-center gap-2">
+            <KeyRound className="w-4 h-4 text-sky-400" />
+            <span>Как сделать, чтобы 3 приложения проверяли ключи строго здесь, а не брали из себя</span>
+          </div>
+          <ol className="list-decimal list-inside space-y-1 text-slate-300 leading-relaxed">
+            <li>
+              Удалите или отключите локальные встроенные списки ключей внутри{' '}
+              <code className="text-sky-300">teplofiz-lock</code>,{' '}
+              <code className="text-sky-300">E-c-o-l-o-g-y-lock</code> и{' '}
+              <code className="text-sky-300">TGU-lock</code> — при вызове{' '}
+              <code className="text-sky-300">initCentralLicenseHub(config, &#123; strictCentralOnly: true &#125;)</code>{' '}
+              fallback на встроенные ключи полностью отключается.
+            </li>
+            <li>
+              Подставьте в конфиг всех 3 приложений один и тот же проект{' '}
+              <code className="text-sky-300">firebase-applet-config.json</code> (кнопка копирования в настройках Firebase в шапке) и добавьте{' '}
+              <code className="text-sky-300">vladsinkevich3.github.io</code> в Authorized Domains этого проекта.
+            </li>
+            <li>
+              В <code className="text-sky-300">teplofiz-lock</code> и{' '}
+              <code className="text-sky-300">E-c-o-l-o-g-y-lock</code> переведите проверку с устаревших полей{' '}
+              <code className="text-slate-200">scope / appDomain</code> на единую функцию{' '}
+              <code className="text-sky-300">activateLicenseWithCloud</code> и подписку{' '}
+              <code className="text-sky-300">subscribeActiveLicenseCloud</code> по полям{' '}
+              <code className="text-emerald-300">enabledCalculations</code> и{' '}
+              <code className="text-amber-300">masterApps</code>.
+            </li>
+          </ol>
+        </div>
+
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2">
             <Code2 className="w-4 h-4 text-indigo-400" />
