@@ -21,8 +21,10 @@ import {
   Check,
   RefreshCw,
   Cloud,
+  FolderGit2,
 } from 'lucide-react';
 import { GithubIcon } from './GithubIcon';
+import { GitHubRepoSyncModal } from './GitHubRepoSyncModal';
 import {
   RegisteredApp,
   ManagedLicenseRecord,
@@ -84,6 +86,7 @@ export const GitHubAppsView: React.FC<GitHubAppsViewProps> = ({
     getLastConnectionDiagnostic()
   );
   const [isCheckingSync, setIsCheckingSync] = useState(false);
+  const [isRepoSyncOpen, setIsRepoSyncOpen] = useState(false);
 
   useEffect(() => {
     setApps(getAllRegisteredApps());
@@ -289,15 +292,27 @@ await submitChangeRequest({
           </p>
         </div>
 
-        <button
-          type="button"
-          onClick={handleOpenAddModal}
-          data-testid="add-github-app-btn"
-          className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-gradient-to-r from-sky-600 to-indigo-600 hover:from-sky-500 hover:to-indigo-500 text-white text-xs font-bold shadow transition cursor-pointer self-start sm:self-center shrink-0"
-        >
-          <Plus className="w-4 h-4" />
-          <span>Подключить приложение с GitHub</span>
-        </button>
+        <div className="flex flex-wrap items-center gap-2 self-start sm:self-center shrink-0">
+          <button
+            type="button"
+            onClick={() => setIsRepoSyncOpen(true)}
+            data-testid="open-github-repo-sync-btn"
+            className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold shadow transition cursor-pointer"
+          >
+            <FolderGit2 className="w-4 h-4" />
+            <span>Изменить / удалить файлы в репозиториях</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={handleOpenAddModal}
+            data-testid="add-github-app-btn"
+            className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-gradient-to-r from-sky-600 to-indigo-600 hover:from-sky-500 hover:to-indigo-500 text-white text-xs font-bold shadow transition cursor-pointer"
+          >
+            <Plus className="w-4 h-4" />
+            <span>Подключить приложение с GitHub</span>
+          </button>
+        </div>
       </div>
 
       {/* Список зарегистрированных приложений */}
@@ -795,6 +810,11 @@ await submitChangeRequest({
           </div>
         </div>
       )}
+
+      <GitHubRepoSyncModal
+        isOpen={isRepoSyncOpen}
+        onClose={() => setIsRepoSyncOpen(false)}
+      />
     </div>
   );
 };
