@@ -37,6 +37,8 @@ import {
   saveCustomFirebaseConfig,
   clearCustomFirebaseConfig,
   verifyFirestoreConnection,
+  isLocalAdminBypassActive,
+  setLocalAdminBypassActive,
 } from '../firebase';
 import {
   BUILT_IN_MIRROR_TARGETS,
@@ -78,6 +80,7 @@ export const FirebaseConfigModal: React.FC<FirebaseConfigModalProps> = ({
     getMirrorStatuses()
   );
   const [busyMirrorId, setBusyMirrorId] = useState<string | null>(null);
+  const [localAdminActive, setLocalAdminActive] = useState(() => isLocalAdminBypassActive());
 
   const runCheck = async () => {
     setIsChecking(true);
@@ -352,6 +355,26 @@ export const FirebaseConfigModal: React.FC<FirebaseConfigModalProps> = ({
               </div>
             )
           )}
+
+          <div className="pt-2 border-t border-slate-900 flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <div className="font-semibold text-white">Локальный режим администратора (обход Google Auth)</div>
+              <div className="text-[10px] text-slate-400">Помогает при ошибках Google Auth (auth/permission-denied-on-the-service)</div>
+            </div>
+            <button
+              type="button"
+              onClick={() => {
+                const next = !localAdminActive;
+                setLocalAdminActive(next);
+                setLocalAdminBypassActive(next);
+                setSuccessMsg(next ? 'Локальный режим администратора включен! Права админа активированы.' : 'Локальный режим администратора выключен.');
+                onConfigSaved();
+              }}
+              className={`px-3 py-1.5 rounded-lg text-xs font-semibold cursor-pointer ${localAdminActive ? 'bg-emerald-600 hover:bg-emerald-500 text-white' : 'bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700'}`}
+            >
+              {localAdminActive ? 'Админ-режим ВКЛ (Выключить)' : 'Включить админ-режим'}
+            </button>
+          </div>
         </div>
 
         {/* Вариант 2: Межпроектная синхронизация в существующие базы 3 приложений */}
