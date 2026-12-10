@@ -5,7 +5,7 @@
  * - 3 встроенных приложения (Теплофизика, Экология, ТГУ)
  * - 5 стандартных расчётов: thermophysics_1, thermophysics_2, ecology_1, ecology_2, tgu_1
  * - Подключение и регистрация новых приложений с GitHub
- * - Пресеты прав и расчёт лимитов (до 3 мастер-лицензий на каждое приложение)
+ * - Пресеты прав и неограниченное назначение мастер-лицензий на каждое приложение
  */
 
 import {
@@ -19,7 +19,7 @@ import {
   StandardCalculationKey,
 } from '../types/licensing';
 
-export const MAX_MASTER_KEYS_PER_APP = 3;
+export const MAX_MASTER_KEYS_PER_APP = Number.POSITIVE_INFINITY;
 
 export const STANDARD_CALCULATION_KEYS: readonly StandardCalculationKey[] = [
   'thermophysics_1',

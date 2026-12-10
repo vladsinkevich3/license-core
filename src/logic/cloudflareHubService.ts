@@ -13,7 +13,6 @@ import {
   RegisteredApp,
 } from '../types/licensing';
 import {
-  MAX_MASTER_KEYS_PER_APP,
   inferEnabledCalculationsFromLegacy,
   isMasterForApp,
   normalizeEnabledCalculations,
@@ -504,11 +503,6 @@ export async function toggleMasterKeyForAppCloudflare(
   let nextHashesForApp: string[];
   if (makeMaster) {
     if (currentForApp.includes(targetKeyHash)) return;
-    if (currentForApp.length >= MAX_MASTER_KEYS_PER_APP) {
-      throw new Error(
-        `Для приложения «${appId}» уже выбрано максимум ${MAX_MASTER_KEYS_PER_APP} мастер-лицензии. Сначала снимите одну из них.`
-      );
-    }
     nextHashesForApp = [...currentForApp, targetKeyHash];
   } else {
     nextHashesForApp = currentForApp.filter((h) => h !== targetKeyHash);

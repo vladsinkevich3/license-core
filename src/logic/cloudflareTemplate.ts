@@ -683,19 +683,24 @@ export default {
         const body = await request.json().catch(() => ({}));
         const now = new Date().toISOString();
 
-        // Запрещаем клиенту снимать уже выставленную фиксацию
+        // Запрещаем клиенту снимать уже выставленную фиксацию и перезаписывать уже зафиксированный снимок.
+        // При этом для единого ключа (UNI-...) допускаем первую запись второго раздела (например, подвала),
+        // если его снимок в D1 ещё пустой (null).
         const nextLocked = existing.locked === 1 ? 1 : body.locked === true ? 1 : 0;
         const nextActivated = existing.activated === 1 || body.activated === true ? 1 : existing.activated;
         const nextActivatedAt = existing.activated_at || (nextActivated === 1 ? now : null);
         const nextLockedAt = existing.locked_at || (nextLocked === 1 ? now : null);
+        const hasSavedCipherSnap = Boolean(existing.cipher_snapshot && String(existing.cipher_snapshot).trim() && String(existing.cipher_snapshot) !== 'null');
+        const hasSavedBasementOv = Boolean(existing.basement_overrides && String(existing.basement_overrides).trim() && String(existing.basement_overrides) !== 'null');
+        const hasSavedPreview = Boolean(existing.raw_cipher_preview && String(existing.raw_cipher_preview).trim());
         const nextPreview =
-          existing.locked === 1
+          existing.locked === 1 && hasSavedPreview
             ? existing.raw_cipher_preview
-            : typeof body.rawCipherPreview === 'string'
+            : typeof body.rawCipherPreview === 'string' && body.rawCipherPreview.trim()
             ? body.rawCipherPreview.trim().slice(0, 200)
             : existing.raw_cipher_preview;
         const nextCipherSnap =
-          existing.locked === 1
+          existing.locked === 1 && hasSavedCipherSnap
             ? existing.cipher_snapshot
             : body.cipherSnapshot !== undefined
             ? body.cipherSnapshot === null
@@ -703,7 +708,7 @@ export default {
               : JSON.stringify(body.cipherSnapshot)
             : existing.cipher_snapshot;
         const nextBasementOv =
-          existing.locked === 1
+          existing.locked === 1 && hasSavedBasementOv
             ? existing.basement_overrides
             : body.basementOverrides !== undefined
             ? body.basementOverrides === null
@@ -1168,6 +1173,20 @@ export default {
             body.auditLog !== undefined
               ? JSON.stringify(Array.isArray(body.auditLog) ? body.auditLog.slice(0, 50) : [])
               : existingMeta?.audit_log || '[]';
+          const nextMasterAppsJson =
+            Array.isArray(body.masterApps)
+              ? JSON.stringify(Array.from(new Set(body.masterApps.filter((a) => typeof a === 'string' && a.trim()))))
+              : existingState?.master_apps || existingMeta?.master_apps || '[]';
+          const nextIsMaster =
+            Array.isArray(body.masterApps)
+              ? body.masterApps.length > 0
+                ? 1
+                : 0
+              : typeof body.isMaster === 'boolean'
+              ? body.isMaster
+                ? 1
+                : 0
+              : existingState?.is_master ?? existingMeta?.is_master ?? 0;
           const nextRevision = (existingState?.admin_revision ?? 0) + 1;
 
           stmts.push(
@@ -1175,6 +1194,7 @@ export default {
               \`UPDATE admin_licenses SET
                 owner_name = ?, telegram = ?, phone = ?, notes = ?,
                 active = ?, archived = ?, enabled_calculations = ?, allowed_modules = ?,
+                master_apps = ?, is_master = ?,
                 auto_approve_change_requests = ?, audit_log = ?, updated_at = ?
               WHERE key_hash = ?\`
             ).bind(
@@ -1186,6 +1206,8 @@ export default {
               nextArchived,
               nextCalcsJson,
               nextModsJson,
+              nextMasterAppsJson,
+              nextIsMaster,
               nextAutoApprove,
               nextAuditJson,
               now,
@@ -1196,6 +1218,7 @@ export default {
                 active = ?, locked = ?, locked_at = ?, raw_cipher_preview = ?,
                 cipher_snapshot = ?, basement_overrides = ?,
                 enabled_calculations = ?, allowed_modules = ?,
+                master_apps = ?, is_master = ?,
                 auto_approve_change_requests = ?, admin_revision = ?, updated_at = ?
               WHERE key_hash = ?\`
             ).bind(
@@ -1207,6 +1230,8 @@ export default {
               nextBasementOv,
               nextCalcsJson,
               nextModsJson,
+              nextMasterAppsJson,
+              nextIsMaster,
               nextAutoApprove,
               nextRevision,
               now,

@@ -114,6 +114,165 @@ function getCurrentTguValueForField(
   }
 }
 
+const CUSTOM_VARIANT_SENTINEL = '__CUSTOM__';
+
+interface VariantOption {
+  value: string;
+  label: string;
+}
+
+function buildNumberedOptions(prefix: string, max: number, labelPrefix?: string): VariantOption[] {
+  const list: VariantOption[] = [];
+  for (let i = 1; i <= max; i++) {
+    const code = `${prefix}${i}`;
+    list.push({
+      value: code,
+      label: labelPrefix ? `${code} (${labelPrefix} №${i})` : code,
+    });
+  }
+  return list;
+}
+
+const STATIC_FIELD_VARIANT_OPTIONS: Record<string, VariantOption[]> = {
+  // Теплофизика
+  buildingTypeId: [
+    { value: 'Жилое', label: 'Жилое (жилое здание, общежитие, гостиница)' },
+    { value: 'Административное', label: 'Административное (бытовое, офисный центр)' },
+    { value: 'Общественное', label: 'Общественное (учебный корпус, торговое)' },
+    { value: 'Школа', label: 'Школа / Поликлиника' },
+    { value: 'Детский сад', label: 'Детский сад / Ясли' },
+    { value: 'Больница', label: 'Больница / Лечебно-профилактическое' },
+    { value: 'Производственное', label: 'Производственное (сухой / нормальный режим)' },
+    { value: 'Бассейн', label: 'Влажное / Бассейн / Баня' },
+    { value: 'Складское', label: 'Складское / С-х отапливаемое' },
+  ],
+  cityCode: [
+    { value: 'Г1 (Минск)', label: 'Г1 — Минск' },
+    { value: 'Г2 (Брест)', label: 'Г2 — Брест' },
+    { value: 'Г3 (Витебск)', label: 'Г3 — Витебск' },
+    { value: 'Г4 (Гомель)', label: 'Г4 — Гомель' },
+    { value: 'Г5 (Гродно)', label: 'Г5 — Гродно' },
+    { value: 'Г6 (Могилёв)', label: 'Г6 — Могилёв' },
+    { value: 'Г7 (Барановичи)', label: 'Г7 — Барановичи' },
+    { value: 'Г8 (Бобруйск)', label: 'Г8 — Бобруйск' },
+    { value: 'Г9 (Борисов)', label: 'Г9 — Борисов' },
+    { value: 'Г10 (Лида)', label: 'Г10 — Лида' },
+    { value: 'Г11 (Мозырь)', label: 'Г11 — Мозырь' },
+    { value: 'Г12 (Новополоцк)', label: 'Г12 — Новополоцк' },
+    { value: 'Г13 (Орша)', label: 'Г13 — Орша' },
+    { value: 'Г14 (Пинск)', label: 'Г14 — Пинск' },
+    { value: 'Г15 (Полоцк)', label: 'Г15 — Полоцк' },
+    { value: 'Г16 (Солигорск)', label: 'Г16 — Солигорск' },
+    ...Array.from({ length: 113 }, (_, idx) => {
+      const code = `Г${idx + 17}`;
+      return { value: code, label: `${code} (город по СП 2.04.04-2026)` };
+    }),
+  ],
+  floorsCount: Array.from({ length: 24 }, (_, idx) => ({
+    value: String(idx + 1),
+    label: `${idx + 1} эт.`,
+  })),
+  wallCode: buildNumberedOptions('С', 30, 'вариант стены'),
+  roofCode: buildNumberedOptions('П', 30, 'вариант покрытия'),
+  basementCode: buildNumberedOptions('ПТП', 20, 'перекрытие над техподпольем'),
+  insulationCode: buildNumberedOptions('У', 50, 'утеплитель'),
+  windowCode: buildNumberedOptions('О', 44, 'оконный блок'),
+
+  // Экология
+  cityId: [
+    { value: 'МНСК (Минск)', label: 'МНСК — Минск' },
+    { value: 'ГМЛ (Гомель)', label: 'ГМЛ — Гомель' },
+    { value: 'БРСТ (Брест)', label: 'БРСТ — Брест' },
+    { value: 'ВТБ (Витебск)', label: 'ВТБ — Витебск' },
+    { value: 'ГРД (Гродно)', label: 'ГРД — Гродно' },
+    { value: 'МГЛ (Могилёв)', label: 'МГЛ — Могилёв' },
+    { value: 'ХАБ (Хабаровск)', label: 'ХАБ — Хабаровск' },
+    { value: 'МСК (Москва)', label: 'МСК — Москва' },
+    { value: 'СПБ (Санкт-Петербург)', label: 'СПБ — Санкт-Петербург' },
+    { value: 'БРН (Барановичи)', label: 'БРН — Барановичи' },
+    { value: 'ББР (Бобруйск)', label: 'ББР — Бобруйск' },
+    { value: 'МЗР (Мозырь)', label: 'МЗР — Мозырь' },
+    { value: 'НВП (Новополоцк)', label: 'НВП — Новополоцк' },
+    { value: 'ПЛЦ (Полоцк)', label: 'ПЛЦ — Полоцк' },
+  ],
+  fuelId: [
+    { value: 'gorlovsky_dm — Уголь каменный ДМ (Горловский)', label: 'Уголь каменный ДМ (Горловский)' },
+    { value: 'gorlovsky_ar — Антрацит АР (Горловский)', label: 'Антрацит АР (Горловский)' },
+    { value: 'donetsk_dr — Уголь длиннопламенный ДР (Донецкий)', label: 'Уголь ДР (Донецкий)' },
+    { value: 'donetsk_ash — Антрацитовый штыб АШ (Донецкий)', label: 'Антрацитовый штыб АШ (Донецкий)' },
+    { value: 'kuznetsk_dr — Уголь каменный ДР (Кузнецкий)', label: 'Уголь каменный ДР (Кузнецкий)' },
+    { value: 'karaganda_kr — Уголь каменный КР (Карагандинский)', label: 'Уголь каменный КР (Карагандинский)' },
+    { value: 'chelyabinsk_bz — Бурый уголь БЗ (Челябинский)', label: 'Бурый уголь БЗ (Челябинский)' },
+    { value: 'peat_brick — Торфобрикет (БТ)', label: 'Торфобрикет (БТ, Беларусь)' },
+    { value: 'wood_dry — Древесное топливо (щепа / дрова)', label: 'Древесное топливо (щепа / дрова)' },
+    { value: 'mazut_low — Мазут малосернистый М100', label: 'Мазут малосернистый М100' },
+    { value: 'mazut_high — Мазут сернистый М100', label: 'Мазут сернистый М100' },
+    { value: 'natural_gas — Природный газ', label: 'Природный газ (магистральный)' },
+  ],
+  furnaceId: [
+    { value: 'ТПР — Пневмомеханическая + неподвижная решётка', label: 'ТПР — Пневмомеханическая + неподвижная решётка' },
+    { value: 'СТР — Слоевая ручная решётка', label: 'СТР — Слоевая ручная решётка' },
+    { value: 'ТЦР — Цепная решётка прямого/обратного хода', label: 'ТЦР — Цепная решётка' },
+    { value: 'КТС — Камерная пылеугольная (сухое шлакоудаление)', label: 'КТС — Камерная пылеугольная (сухая)' },
+    { value: 'КТЖ — Камерная пылеугольная (жидкое шлакоудаление)', label: 'КТЖ — Камерная пылеугольная (жидкая)' },
+    { value: 'ГМГ — Газомазутная горелочная топка', label: 'ГМГ — Газомазутная горелочная' },
+  ],
+  collectorId: [
+    { value: 'БО — Без газоочистки (прямой выброс)', label: 'БО — Без газоочистки' },
+    { value: 'ЦН15 — Сухой циклон ЦН-15 / БЦУ', label: 'ЦН15 — Сухой циклон ЦН-15 (78%)' },
+    { value: 'БЦ — Батарейный циклон БЦ-2 / БЦ-512', label: 'БЦ — Батарейный циклон (85%)' },
+    { value: 'ЦН11 — Групповой циклон ЦН-11', label: 'ЦН11 — Групповой циклон ЦН-11' },
+    { value: 'МВ — Мокрый золоуловитель / Скруббер', label: 'МВ — Мокрый золоуловитель' },
+    { value: 'ЭГА — Электрофильтр (ЭГА / УГ)', label: 'ЭГА — Электрофильтр' },
+  ],
+  zoneId: [
+    { value: 'Селитебная зона (δ = 0.40)', label: 'Селитебная зона / жилая (δ = 0.40)' },
+    { value: 'Промышленная зона (δ = 0.15)', label: 'Промышленная зона (δ = 0.15)' },
+    { value: 'Природоохранная / курортная зона (δ = 1.00)', label: 'Природоохранная / курортная (δ = 1.00)' },
+  ],
+  currencyUnit: [
+    { value: 'BYN (белорусские рубли)', label: 'BYN (белорусские рубли)' },
+    { value: 'у.е. (условные единицы)', label: 'у.е. (условные единицы)' },
+  ],
+
+  // ТГУ
+  loadRatio: [
+    { value: '0.7', label: '0.70 (70% нагрузки)' },
+    { value: '0.75', label: '0.75 (75% нагрузки)' },
+    { value: '0.8', label: '0.80 (80% нагрузки)' },
+    { value: '0.85', label: '0.85 (85% нагрузки)' },
+    { value: '0.9', label: '0.90 (90% нагрузки)' },
+    { value: '0.95', label: '0.95 (95% нагрузки)' },
+    { value: '1.0', label: '1.00 (100% номинал)' },
+  ],
+  economizerPipeLengthMm: [
+    { value: '1500', label: '1500 мм' },
+    { value: '2000', label: '2000 мм' },
+    { value: '2500', label: '2500 мм' },
+    { value: '3000', label: '3000 мм' },
+  ],
+  economizerPipesPerRow: [
+    { value: '4', label: '4 трубы в ряду' },
+    { value: '6', label: '6 труб в ряду' },
+    { value: '8', label: '8 труб в ряду' },
+    { value: '10', label: '10 труб в ряду' },
+    { value: '12', label: '12 труб в ряду' },
+  ],
+
+  // Общие системные действия
+  unlock: [
+    { value: 'Снять фиксацию (разблокировать)', label: 'Снять фиксацию (разблокировать)' },
+    { value: 'Сбросить только основной шифр', label: 'Сбросить только основной шифр' },
+    { value: 'Сбросить только дополнительный расчёт', label: 'Сбросить только дополнительный расчёт' },
+  ],
+  permissions: [
+    { value: 'Открыть все 5 расчётов', label: 'Открыть все 5 расчётов' },
+    { value: 'Открыть Теплофизику (Шифр + Подвал)', label: 'Открыть Теплофизику (Шифр + Подвал)' },
+    { value: 'Открыть Экологию (Выбросы + Рассеивание)', label: 'Открыть Экологию (Выбросы + Рассеивание)' },
+    { value: 'Открыть расчёт ТГУ', label: 'Открыть расчёт ТГУ' },
+  ],
+};
+
 export const ChangeRequestModal: React.FC<ChangeRequestModalProps> = ({
   isOpen,
   appId = CURRENT_APP_ID,
@@ -145,6 +304,7 @@ export const ChangeRequestModal: React.FC<ChangeRequestModalProps> = ({
   const [draftCustomLabel, setDraftCustomLabel] = useState('');
   const [draftCurrentValue, setDraftCurrentValue] = useState('');
   const [draftTargetValue, setDraftTargetValue] = useState('');
+  const [isCustomTargetMode, setIsCustomTargetMode] = useState(false);
 
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -153,6 +313,7 @@ export const ChangeRequestModal: React.FC<ChangeRequestModalProps> = ({
   const initDraftForField = useCallback(
     (key: string) => {
       setDraftFieldKey(key);
+      setIsCustomTargetMode(false);
       if (appId === 'tgu') {
         setDraftCurrentValue(
           getCurrentTguValueForField(key, currentTguInput, fuelOptions, boilerOptions)
@@ -238,6 +399,7 @@ export const ChangeRequestModal: React.FC<ChangeRequestModalProps> = ({
     setChangeRows((prev) => [...prev, nextRow]);
     setDraftTargetValue('');
     setDraftCustomLabel('');
+    setIsCustomTargetMode(false);
   };
 
   const handleRemoveRow = (index: number) => {
@@ -570,62 +732,88 @@ export const ChangeRequestModal: React.FC<ChangeRequestModalProps> = ({
                     />
                   </div>
 
-                  <div className={`${draftFieldKey === 'custom' ? 'sm:col-span-9' : 'sm:col-span-5'} space-y-1`}>
+                  <div className={`${draftFieldKey === 'custom' ? 'sm:col-span-9' : 'sm:col-span-5'} space-y-1.5`}>
                     <label className="text-[11px] text-slate-400 block">
                       На какое значение изменить *
                     </label>
-                    {appId === 'tgu' && draftFieldKey === 'fuelCode' && fuelOptions && fuelOptions.length > 0 ? (
-                      <select
-                        value={draftTargetValue}
-                        onChange={(e) => setDraftTargetValue(e.target.value)}
-                        data-testid="change-request-target-value"
-                        className="w-full rounded-lg bg-slate-900 border border-slate-700 px-2.5 py-2 text-xs text-white outline-none focus:border-sky-500"
-                      >
-                        <option value="">Выберите нужное топливо...</option>
-                        {fuelOptions.map((f) => (
-                          <option key={f.code} value={`${f.code} — ${f.name}`}>
-                            {f.code} — {f.name}
-                          </option>
-                        ))}
-                      </select>
-                    ) : appId === 'tgu' && draftFieldKey === 'boilerId' && boilerOptions && boilerOptions.length > 0 ? (
-                      <select
-                        value={draftTargetValue}
-                        onChange={(e) => setDraftTargetValue(e.target.value)}
-                        data-testid="change-request-target-value"
-                        className="w-full rounded-lg bg-slate-900 border border-slate-700 px-2.5 py-2 text-xs text-white outline-none focus:border-sky-500"
-                      >
-                        <option value="">Выберите котлоагрегат...</option>
-                        {boilerOptions.map((b) => (
-                          <option key={b.id} value={`${b.id} (${b.name})`}>
-                            {b.name} {b.nominalCapacity ? `(${b.nominalCapacity} ${b.capacityUnit || ''})` : ''}
-                          </option>
-                        ))}
-                      </select>
-                    ) : appId === 'tgu' && draftFieldKey === 'economizerPipeLengthMm' ? (
-                      <select
-                        value={draftTargetValue}
-                        onChange={(e) => setDraftTargetValue(e.target.value)}
-                        data-testid="change-request-target-value"
-                        className="w-full rounded-lg bg-slate-900 border border-slate-700 px-2.5 py-2 text-xs text-white outline-none focus:border-sky-500"
-                      >
-                        <option value="">Выберите длину трубы ВТИ...</option>
-                        <option value="1500">1500 мм</option>
-                        <option value="2000">2000 мм</option>
-                        <option value="2500">2500 мм</option>
-                        <option value="3000">3000 мм</option>
-                      </select>
-                    ) : (
-                      <input
-                        type="text"
-                        maxLength={240}
-                        value={draftTargetValue}
-                        onChange={(e) => setDraftTargetValue(e.target.value)}
-                        placeholder={activePreset?.placeholder || 'Желаемое значение'}
-                        data-testid="change-request-target-value"
-                        className="w-full rounded-lg bg-slate-900 border border-slate-700 px-2.5 py-2 text-xs text-white placeholder-slate-600 outline-none focus:border-sky-500"
-                      />
-                    )}
+                    {(() => {
+                      let dropdownOptions: VariantOption[] | null = null;
+                      if (appId === 'tgu' && draftFieldKey === 'fuelCode' && fuelOptions && fuelOptions.length > 0) {
+                        dropdownOptions = fuelOptions.map((f) => ({
+                          value: `${f.code} — ${f.name}`,
+                          label: `${f.code} — ${f.name}`,
+                        }));
+                      } else if (appId === 'tgu' && draftFieldKey === 'boilerId' && boilerOptions && boilerOptions.length > 0) {
+                        dropdownOptions = boilerOptions.map((b) => ({
+                          value: `${b.id} (${b.name})`,
+                          label: `${b.name}${b.nominalCapacity ? ` (${b.nominalCapacity} ${b.capacityUnit || ''})` : ''}`,
+                        }));
+                      } else if (STATIC_FIELD_VARIANT_OPTIONS[draftFieldKey]) {
+                        dropdownOptions = STATIC_FIELD_VARIANT_OPTIONS[draftFieldKey];
+                      }
+
+                      if (dropdownOptions && dropdownOptions.length > 0) {
+                        const selectValue = isCustomTargetMode
+                          ? CUSTOM_VARIANT_SENTINEL
+                          : dropdownOptions.some((o) => o.value === draftTargetValue)
+                          ? draftTargetValue
+                          : '';
+
+                        return (
+                          <div className="space-y-1.5">
+                            <select
+                              value={selectValue}
+                              onChange={(e) => {
+                                const val = e.target.value;
+                                if (val === CUSTOM_VARIANT_SENTINEL) {
+                                  setIsCustomTargetMode(true);
+                                  setDraftTargetValue('');
+                                } else {
+                                  setIsCustomTargetMode(false);
+                                  setDraftTargetValue(val);
+                                }
+                              }}
+                              data-testid="change-request-target-value"
+                              className="w-full rounded-lg bg-slate-900 border border-slate-700 px-2.5 py-2 text-xs text-white outline-none focus:border-sky-500"
+                            >
+                              <option value="">Выберите вариант из списка...</option>
+                              {dropdownOptions.map((opt) => (
+                                <option key={opt.value} value={opt.value}>
+                                  {opt.label}
+                                </option>
+                              ))}
+                              <option value={CUSTOM_VARIANT_SENTINEL}>
+                                Предложить своё изменение...
+                              </option>
+                            </select>
+
+                            {isCustomTargetMode && (
+                              <input
+                                type="text"
+                                maxLength={240}
+                                value={draftTargetValue}
+                                onChange={(e) => setDraftTargetValue(e.target.value)}
+                                placeholder="Введите свой вариант изменения..."
+                                data-testid="change-request-target-custom-input"
+                                className="w-full rounded-lg bg-slate-950 border border-sky-500/60 px-2.5 py-2 text-xs text-white placeholder-slate-500 outline-none focus:border-sky-400"
+                              />
+                            )}
+                          </div>
+                        );
+                      }
+
+                      return (
+                        <input
+                          type="text"
+                          maxLength={240}
+                          value={draftTargetValue}
+                          onChange={(e) => setDraftTargetValue(e.target.value)}
+                          placeholder={activePreset?.placeholder || 'Желаемое значение или своё предложение'}
+                          data-testid="change-request-target-value"
+                          className="w-full rounded-lg bg-slate-900 border border-slate-700 px-2.5 py-2 text-xs text-white placeholder-slate-600 outline-none focus:border-sky-500"
+                        />
+                      );
+                    })()}
                   </div>
 
                   {draftFieldKey === 'custom' && <div className="hidden sm:block sm:col-span-3" />}

@@ -276,7 +276,7 @@ export const CreateLicenseModal: React.FC<CreateLicenseModalProps> = ({
           <div className="bg-slate-950/70 border border-slate-800 rounded-xl p-3 space-y-1.5">
             <div className="font-semibold text-slate-300 text-[11px] flex items-center gap-1.5">
               <Crown className="w-3.5 h-3.5 text-amber-400" />
-              <span>Назначить мастер-лицензией (не более 3 на приложение):</span>
+              <span>Назначить мастер-лицензией (без ограничений по количеству):</span>
             </div>
             <div className="flex flex-wrap gap-2 pt-1">
               {registeredApps.map((app) => {

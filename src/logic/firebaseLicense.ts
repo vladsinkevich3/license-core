@@ -59,7 +59,6 @@ import {
   ALL_CALCULATION_KEYS,
   APP_LIST,
   CURRENT_APP_SUBJECT,
-  MAX_MASTER_KEYS_PER_APP,
   formatCalculationsSummary,
   getAllAppIds,
   getAllRegisteredApps,
@@ -1020,7 +1019,7 @@ export async function updateLicenseCalculationParamsCloud(
 }
 
 /**
- * Назначение до 3 мастер-лицензий для конкретного приложения в облаке
+ * Назначение неограниченного числа мастер-лицензий для конкретного приложения в облаке
  */
 export async function setMasterKeysForAppCloud(
   allRecords: ManagedLicenseRecord[],
@@ -1033,7 +1032,7 @@ export async function setMasterKeysForAppCloud(
   const allHashSet = new Set(allRecords.map((r) => r.keyHash));
   const nextHashes = Array.from(
     new Set(targetKeyHashes.filter((h) => allHashSet.has(h)))
-  ).slice(0, MAX_MASTER_KEYS_PER_APP);
+  );
   const nextSet = new Set(nextHashes);
 
   const updates: Array<{ record: ManagedLicenseRecord; nextMasterApps: string[] }> = [];
@@ -1109,11 +1108,6 @@ export async function toggleMasterKeyForAppCloud(
 
   if (makeMaster) {
     if (currentForApp.includes(targetKeyHash)) return;
-    if (currentForApp.length >= MAX_MASTER_KEYS_PER_APP) {
-      throw new Error(
-        `Для приложения «${appId}» уже выбрано максимум ${MAX_MASTER_KEYS_PER_APP} мастер-лицензии. Сначала снимите одну из них.`
-      );
-    }
     await setMasterKeysForAppCloud(allRecords, appId, [...currentForApp, targetKeyHash]);
     return;
   }

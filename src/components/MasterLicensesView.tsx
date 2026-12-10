@@ -2,29 +2,21 @@
  * @license
  * SPDX-License-Identifier: Apache-2.0
  * Раздел «Мастер-лицензии»:
- * - Выбор до 3 независимых мастер-лицензий отдельно для каждого приложения
+ * - Выбор неограниченного числа независимых мастер-лицензий для каждого приложения
  * - Поддержка встроенных (Теплофизика, Экология, ТГУ) и добавленных с GitHub приложений
- * - Явное отображение назначенных ключей и строгий контроль лимита (≤ 3 на приложение)
  */
 
 import React, { useMemo, useState } from 'react';
 import {
   Crown,
-  CheckCircle2,
-  AlertCircle,
   Plus,
   Trash2,
-  KeyRound,
-  ExternalLink,
-  ShieldAlert,
   Copy,
   Check,
-  Sparkles,
 } from 'lucide-react';
 import { GithubIcon } from './GithubIcon';
-import { ManagedLicenseRecord, RegisteredApp } from '../types/licensing';
+import { ManagedLicenseRecord } from '../types/licensing';
 import {
-  MAX_MASTER_KEYS_PER_APP,
   getAllRegisteredApps,
   isMasterForApp,
 } from '../logic/appRegistry';
@@ -65,12 +57,12 @@ export const MasterLicensesView: React.FC<MasterLicensesViewProps> = ({
           </div>
           <div className="space-y-1">
             <h2 className="text-sm sm:text-base font-bold text-white">
-              Независимые мастер-лицензии (до 3 на каждое приложение)
+              Независимые мастер-лицензии (без ограничений по количеству)
             </h2>
             <p className="text-xs text-slate-300 leading-relaxed max-w-3xl">
               Мастер-лицензия открывает в выбранном приложении полный доступ ко всем вариантам и
               расчётам <b>без привязки к одному шифру или ограничений</b>. Для каждого приложения
-              (включая новые подключённые с GitHub) можно назначить до 3 отдельных мастер-ключей.
+              (включая новые подключённые с GitHub) можно назначить любое количество мастер-ключей.
             </p>
           </div>
         </div>
@@ -84,8 +76,6 @@ export const MasterLicensesView: React.FC<MasterLicensesViewProps> = ({
             isMasterForApp(r.masterApps, app.id, r.isMaster, r.subject)
           );
           const slotsUsed = appMasterLicenses.length;
-          const slotsRemaining = MAX_MASTER_KEYS_PER_APP - slotsUsed;
-          const isFull = slotsRemaining <= 0;
 
           // Доступные для добавления ключи (активные, не в архиве и ещё не мастера для этого приложения)
           const availableKeys = licenses.filter(
@@ -138,7 +128,7 @@ export const MasterLicensesView: React.FC<MasterLicensesViewProps> = ({
                     >
                       <Crown className="w-3.5 h-3.5" />
                       <span>
-                        {slotsUsed} / {MAX_MASTER_KEYS_PER_APP}
+                        {slotsUsed} (безлимит)
                       </span>
                     </div>
                   </div>
@@ -163,7 +153,7 @@ export const MasterLicensesView: React.FC<MasterLicensesViewProps> = ({
               {/* Список текущих мастер-ключей приложения */}
               <div className="space-y-2 flex-1">
                 <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">
-                  Назначенные мастер-ключи ({slotsUsed} из {MAX_MASTER_KEYS_PER_APP}):
+                  Назначенные мастер-ключи ({slotsUsed}):
                 </div>
 
                 {appMasterLicenses.length === 0 ? (
@@ -220,19 +210,14 @@ export const MasterLicensesView: React.FC<MasterLicensesViewProps> = ({
 
               {/* Назначение нового мастер-ключа */}
               <div className="pt-2 border-t border-slate-800/80 space-y-2">
-                {isFull ? (
-                  <div className="bg-amber-950/30 border border-amber-500/30 rounded-xl p-2.5 text-[11px] text-amber-200 flex items-center gap-2">
-                    <AlertCircle className="w-4 h-4 text-amber-400 shrink-0" />
-                    <span>Лимит исчерпан: 3 из 3 мастер-лицензий уже назначены.</span>
-                  </div>
-                ) : availableKeys.length === 0 ? (
+                {availableKeys.length === 0 ? (
                   <div className="text-[11px] text-slate-500 italic">
                     Нет доступных свободных ключей для назначения.
                   </div>
                 ) : (
                   <div className="space-y-1.5">
                     <label className="text-[11px] text-slate-400 block font-medium">
-                      Назначить ещё один ключ мастером (осталось слотов: {slotsRemaining}):
+                      Назначить ключ мастером (без ограничений):
                     </label>
                     <div className="flex flex-col sm:flex-row gap-2">
                       <select

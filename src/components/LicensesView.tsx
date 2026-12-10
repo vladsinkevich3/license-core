@@ -65,6 +65,56 @@ function buildAppLaunchUrl(
   return `${cleanBase}${sep}autoKey=${encodeURIComponent(keyCode)}&adminMode=true${scopePart}`;
 }
 
+function formatCipherSummaryFromSnapshot(rec: ManagedLicenseRecord): string {
+  if (rec.rawCipherPreview && rec.rawCipherPreview.trim()) {
+    return rec.rawCipherPreview.trim();
+  }
+  const snap = rec.cipherSnapshot;
+  if (!snap || typeof snap !== 'object') return '';
+  if (typeof snap.rawCipher === 'string' && snap.rawCipher.trim()) {
+    return snap.rawCipher.trim();
+  }
+  if (typeof snap.fuelCode === 'string' || typeof snap.boilerId === 'string') {
+    const parts = [
+      snap.fuelCode ? `Топливо: ${String(snap.fuelCode)}` : '',
+      snap.boilerId ? `Котёл: ${String(snap.boilerId)}` : '',
+      snap.loadRatio !== undefined ? `β=${String(snap.loadRatio)}` : '',
+    ].filter(Boolean);
+    if (parts.length > 0) return parts.join(' · ');
+  }
+  if (typeof snap.cityCode === 'string') {
+    const parts = [
+      snap.buildingType ? String(snap.buildingType) : '',
+      String(snap.cityCode),
+      snap.floorsCount !== undefined ? String(snap.floorsCount) : '',
+      snap.wallCode ? String(snap.wallCode) : '',
+      snap.roofCode ? String(snap.roofCode) : '',
+      snap.basementCode ? String(snap.basementCode) : '',
+      snap.insulationCode ? String(snap.insulationCode) : '',
+      snap.windowCode ? String(snap.windowCode) : '',
+    ].filter(Boolean);
+    if (parts.length > 0) return parts.join(' – ');
+  }
+  return 'Параметры расчёта сохранены';
+}
+
+function formatBasementSummaryFromOverrides(ov?: Record<string, unknown> | null): string {
+  if (!ov || typeof ov !== 'object') return '';
+  const bp = (ov.basementPlan && typeof ov.basementPlan === 'object'
+    ? ov.basementPlan
+    : ov) as Record<string, unknown>;
+  const parts: string[] = [];
+  if (bp.floorArea !== undefined) parts.push(`Fпол=${bp.floorArea} м²`);
+  if (bp.longSide !== undefined) parts.push(`L=${bp.longSide} м`);
+  if (bp.shortSide !== undefined) parts.push(`B=${bp.shortSide} м`);
+  if (bp.basementHeight !== undefined) parts.push(`Hпод=${bp.basementHeight} м`);
+  if (bp.zoneId !== undefined) parts.push(`Зона=${bp.zoneId}`);
+  if (bp.currencyUnit !== undefined) parts.push(`Валюта=${bp.currencyUnit}`);
+  if (parts.length > 0) return parts.join(', ');
+  const keys = Object.keys(ov);
+  return keys.length > 0 ? `Доп. параметры (${keys.slice(0, 4).join(', ')})` : '';
+}
+
 interface LicensesViewProps {
   licenses: ManagedLicenseRecord[];
   isCloudAdmin: boolean;
@@ -604,46 +654,183 @@ export const LicensesView: React.FC<LicensesViewProps> = ({
                   </div>
                 </div>
 
-                {/* Кнопка раскрытия панели пользователя и индикатор фиксации */}
-                <div className="pt-2.5 pb-2 flex flex-wrap items-center justify-between gap-2 border-t border-slate-800/80">
-                  <button
-                    type="button"
-                    data-testid={`toggle-user-panel-${rec.keyHash}`}
-                    onClick={() => {
-                      const nextExpanded = expandedCipherHash === rec.keyHash ? null : rec.keyHash;
-                      setExpandedCipherHash(nextExpanded);
-                      if (!nextExpanded && editingParamsHash === rec.keyHash) {
-                        setEditingParamsHash(null);
-                      }
-                    }}
-                    className="inline-flex items-center gap-1.5 text-xs text-sky-400 hover:text-sky-300 font-semibold cursor-pointer"
-                  >
-                    <ChevronDown
-                      className={`w-4 h-4 transition-transform ${
-                        expandedCipherHash === rec.keyHash ? 'rotate-180' : ''
-                      }`}
-                    />
-                    <span>
-                      {expandedCipherHash === rec.keyHash
-                        ? 'Скрыть панель расчётов и параметров'
-                        : 'Открыть расчёты, переходы в приложения и параметры'}
-                    </span>
-                  </button>
+                {/* Постоянно видимый блок: Фиксация лицензии, введённый шифр/значения и кнопка «Загрузить себе» */}
+                {(() => {
+                  const cipherSummary = formatCipherSummaryFromSnapshot(rec);
+                  const basementSummary = formatBasementSummaryFromOverrides(rec.basementOverrides);
+                  const hasEnteredValues = Boolean(cipherSummary || basementSummary);
+                  const isExpanded = expandedCipherHash === rec.keyHash;
+                  const enabledAppsForCard = registeredApps.filter((app) =>
+                    hasAnyAccessForApp(rec.enabledCalculations, rec.masterApps, app.id)
+                  );
+                  const launchApps = enabledAppsForCard.length > 0 ? enabledAppsForCard : registeredApps;
+                  const primaryApp =
+                    (selectedAppFilter !== 'all'
+                      ? launchApps.find((a) => a.id === selectedAppFilter)
+                      : undefined) ||
+                    launchApps[0] ||
+                    registeredApps[0];
+                  const primaryScope: 'cipher' | 'basement' =
+                    primaryApp?.id === 'thermophysics' &&
+                    !rec.enabledCalculations?.thermophysics_1 &&
+                    Boolean(rec.enabledCalculations?.thermophysics_2)
+                      ? 'basement'
+                      : primaryApp?.id === 'ecology' &&
+                        !rec.enabledCalculations?.ecology_1 &&
+                        Boolean(rec.enabledCalculations?.ecology_2)
+                      ? 'basement'
+                      : 'cipher';
 
-                  <div className="flex flex-wrap items-center gap-2 text-[10px]">
-                    {rec.locked ? (
-                      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-amber-500/15 text-amber-300 border border-amber-500/30 font-semibold">
-                        <Lock className="w-3 h-3" />
-                        <span>Зафиксирован{rec.rawCipherPreview ? `: ${rec.rawCipherPreview}` : ''}</span>
-                      </span>
-                    ) : rec.rawCipherPreview ? (
-                      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-slate-800 text-slate-300 border border-slate-700">
-                        <Unlock className="w-3 h-3 text-emerald-400" />
-                        <span>{rec.rawCipherPreview}</span>
-                      </span>
-                    ) : null}
-                  </div>
-                </div>
+                  return (
+                    <div className="pt-2.5 pb-2 space-y-2.5 border-t border-slate-800/80">
+                      <div
+                        data-testid={`license-fixation-box-${rec.keyHash}`}
+                        className={`rounded-xl p-3 border space-y-2 ${
+                          rec.locked
+                            ? 'bg-amber-950/20 border-amber-500/35'
+                            : 'bg-slate-950/80 border-slate-800'
+                        }`}
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex flex-wrap items-center gap-2 text-xs font-bold">
+                            {rec.locked ? (
+                              <span className="inline-flex items-center gap-1.5 text-amber-300">
+                                <Lock className="w-3.5 h-3.5 text-amber-400" />
+                                <span>Шифр / расчёт зафиксирован</span>
+                              </span>
+                            ) : (
+                              <span className="inline-flex items-center gap-1.5 text-emerald-300">
+                                <Unlock className="w-3.5 h-3.5 text-emerald-400" />
+                                <span>Не зафиксирован (можно менять)</span>
+                              </span>
+                            )}
+                            <span
+                              className={`text-[10px] px-2 py-0.5 rounded border font-semibold ${
+                                rec.activated
+                                  ? 'bg-emerald-500/10 text-emerald-300 border-emerald-500/30'
+                                  : 'bg-slate-800 text-slate-400 border-slate-700'
+                              }`}
+                            >
+                              {rec.activated ? 'Активирован' : 'Не вводился'}
+                            </span>
+                          </div>
+
+                          <span className="text-[10px] text-slate-400 font-mono">
+                            {rec.lockedAt
+                              ? `Зафиксирован: ${new Date(rec.lockedAt).toLocaleString('ru-RU')}`
+                              : rec.updatedAt
+                              ? `Обновлено: ${new Date(rec.updatedAt).toLocaleString('ru-RU')}`
+                              : ''}
+                          </span>
+                        </div>
+
+                        <div className="space-y-1 text-xs">
+                          <div className="font-mono text-white break-all">
+                            {cipherSummary ? (
+                              cipherSummary
+                            ) : (
+                              <span className="text-slate-500 font-sans italic">
+                                Шифр / значения ещё не введены пользователем
+                              </span>
+                            )}
+                          </div>
+                          {basementSummary && (
+                            <div className="font-mono text-[11px] text-emerald-300 break-all">
+                              Доп. расчёт: {basementSummary}
+                            </div>
+                          )}
+                        </div>
+
+                        <div className="flex flex-wrap items-center gap-2 pt-1">
+                          {primaryApp && (
+                            <a
+                              href={buildAppLaunchUrl(primaryApp.githubUrl, rec.keyCode, primaryScope)}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              data-testid={`quick-load-self-${rec.keyHash}`}
+                              title={`Открыть «${primaryApp.shortTitle}» с расчётом пользователя (${rec.ownerName}) в режиме редактирования`}
+                              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-sky-600/25 hover:bg-sky-600/40 text-sky-200 border border-sky-500/45 text-xs font-bold transition"
+                            >
+                              <ExternalLink className="w-3.5 h-3.5" />
+                              <span>
+                                Загрузить себе ({primaryApp.shortTitle})
+                              </span>
+                            </a>
+                          )}
+
+                          {launchApps.length > 1 &&
+                            launchApps
+                              .filter((app) => app.id !== primaryApp?.id)
+                              .map((app) => (
+                                <a
+                                  key={app.id}
+                                  href={buildAppLaunchUrl(app.githubUrl, rec.keyCode, 'cipher')}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  title={`Открыть расчёт пользователя в «${app.shortTitle}»`}
+                                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-sky-300 border border-slate-700 text-[11px] font-semibold transition"
+                                >
+                                  <ExternalLink className="w-3 h-3" />
+                                  <span>{app.shortTitle}</span>
+                                </a>
+                              ))}
+
+                          <button
+                            type="button"
+                            data-testid={`toggle-user-panel-${rec.keyHash}`}
+                            onClick={() => {
+                              const nextExpanded = isExpanded ? null : rec.keyHash;
+                              setExpandedCipherHash(nextExpanded);
+                              if (!nextExpanded && editingParamsHash === rec.keyHash) {
+                                setEditingParamsHash(null);
+                              }
+                            }}
+                            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-indigo-600/20 hover:bg-indigo-600/35 text-indigo-200 border border-indigo-500/35 text-[11px] font-semibold cursor-pointer transition"
+                          >
+                            <SlidersHorizontal className="w-3.5 h-3.5" />
+                            <span>{isExpanded ? 'Скрыть параметры' : 'Параметры и аудит'}</span>
+                            <ChevronDown
+                              className={`w-3.5 h-3.5 transition-transform ${
+                                isExpanded ? 'rotate-180' : ''
+                              }`}
+                            />
+                          </button>
+
+                          {rec.locked && (
+                            <button
+                              type="button"
+                              disabled={unlockingHash === rec.keyHash}
+                              data-testid={`quick-unlock-btn-${rec.keyHash}`}
+                              onClick={async () => {
+                                setUnlockingHash(rec.keyHash);
+                                try {
+                                  await onSaveCalculationParams(rec, {
+                                    rawCipherPreview: rec.rawCipherPreview || '',
+                                    locked: false,
+                                    actionLabel: 'Снятие фиксации',
+                                    details: `Снята фиксация варианта (${rec.rawCipherPreview || 'без превью'})`,
+                                  });
+                                } finally {
+                                  setUnlockingHash(null);
+                                }
+                              }}
+                              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-amber-600/20 hover:bg-amber-600/35 text-amber-300 border border-amber-500/40 text-[11px] font-bold transition cursor-pointer disabled:opacity-50"
+                            >
+                              <RotateCcw className="w-3 h-3" />
+                              <span>{unlockingHash === rec.keyHash ? 'Снятие...' : 'Снять фиксацию'}</span>
+                            </button>
+                          )}
+
+                          {hasEnteredValues && !isExpanded && (
+                            <span className="ml-auto text-[10px] text-slate-500 hidden sm:inline">
+                              Нажмите «Загрузить себе» для правки прямо в приложении
+                            </span>
+                          )}
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })()}
 
                 {/* Раскрывающаяся панель с переходом к расчёту, правкой любых параметров и аудитом */}
                 {expandedCipherHash === rec.keyHash && (

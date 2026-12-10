@@ -186,9 +186,9 @@ test('unified key enforces per-calculation permissions across all 3 GitHub apps'
   assert.equal(disabledAttempt.disabled, true);
 });
 
-test('master licenses enforce limit of 3 per app independently', async () => {
+test('master licenses allow unlimited assignments per app independently', async () => {
   const keys = [];
-  for (let i = 0; i < 4; i++) {
+  for (let i = 0; i < 5; i++) {
     keys.push(
       await createUnifiedLicenseLocal({
         ownerName: `Master ${i + 1}`,
@@ -197,14 +197,11 @@ test('master licenses enforce limit of 3 per app independently', async () => {
     );
   }
 
-  for (let i = 0; i < MAX_MASTER_KEYS_PER_APP; i++) {
+  // All 5 master keys can be toggled without limit
+  for (let i = 0; i < 5; i++) {
     const res = toggleLocalMasterKeyForApp(keys[i].keyHash, 'tgu', true);
     assert.equal(res.ok, true);
   }
-
-  // 4th master for same app fails
-  const overflow = toggleLocalMasterKeyForApp(keys[3].keyHash, 'tgu', true);
-  assert.equal(overflow.ok, false);
 
   // Same key can still be master for another app independently
   const otherApp = toggleLocalMasterKeyForApp(keys[3].keyHash, 'ecology', true);

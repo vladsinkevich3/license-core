@@ -4,7 +4,7 @@
  * Ядро клиентского и локального лицензирования:
  * - Генерация единых ключей (UNI-XXXX-XXXX-XXXX) и хеширование SHA-256
  * - Локальный реестр лицензий с поддержкой offline-режима
- * - Контроль мастер-лицензий (до 3 на каждое приложение)
+ * - Неограниченные мастер-лицензии на каждое приложение
  * - Синхронизация сессий и событий
  */
 
@@ -234,7 +234,7 @@ export function getLocalMasterKeyMapByApp(): Record<string, string[]> {
           if (Array.isArray(hashes)) {
             base[appId] = Array.from(
               new Set(hashes.filter((x): x is string => typeof x === 'string' && x.length > 0))
-            ).slice(0, MAX_MASTER_KEYS_PER_APP);
+            );
           }
         }
       }
@@ -250,7 +250,7 @@ export function writeLocalMasterKeyMapByApp(map: Record<string, string[]>): void
   if (!storage) return;
   const normalized: Record<string, string[]> = {};
   for (const [appId, hashes] of Object.entries(map)) {
-    normalized[appId] = Array.from(new Set(hashes)).slice(0, MAX_MASTER_KEYS_PER_APP);
+    normalized[appId] = Array.from(new Set(hashes));
   }
   storage.setItem(MASTER_KEYS_BY_APP_STORAGE_KEY, JSON.stringify(normalized));
   dispatchLicenseChangeEvent();
@@ -439,7 +439,7 @@ export async function createUnifiedLicenseLocal(
     const masterMap = getLocalMasterKeyMapByApp();
     for (const appId of masterApps) {
       if (!masterMap[appId]) masterMap[appId] = [];
-      if (!masterMap[appId].includes(keyHash) && masterMap[appId].length < MAX_MASTER_KEYS_PER_APP) {
+      if (!masterMap[appId].includes(keyHash)) {
         masterMap[appId].push(keyHash);
       }
     }
@@ -450,7 +450,7 @@ export async function createUnifiedLicenseLocal(
 }
 
 /**
- * Назначение мастер-ключей для конкретного приложения в локальном реестре (до 3)
+ * Назначение мастер-ключей для конкретного приложения в локальном реестре (без ограничений)
  */
 export function setLocalMasterKeysForApp(appId: string, targetKeyHashes: string[]): string[] {
   const map = readLocalAdminLicenses();
@@ -458,7 +458,7 @@ export function setLocalMasterKeysForApp(appId: string, targetKeyHashes: string[
   const allHashSet = new Set(all.map((r) => r.keyHash));
   const nextHashes = Array.from(
     new Set(targetKeyHashes.filter((h) => allHashSet.has(h)))
-  ).slice(0, MAX_MASTER_KEYS_PER_APP);
+  );
   const nextSet = new Set(nextHashes);
 
   const now = new Date().toISOString();
@@ -512,12 +512,6 @@ export function toggleLocalMasterKeyForApp(
   if (makeMaster) {
     if (currentForApp.includes(keyHash)) {
       return { ok: true };
-    }
-    if (currentForApp.length >= MAX_MASTER_KEYS_PER_APP) {
-      return {
-        ok: false,
-        message: `Для приложения «${appId}» уже выбрано максимум ${MAX_MASTER_KEYS_PER_APP} мастер-лицензии. Сначала снимите одну из них.`,
-      };
     }
     setLocalMasterKeysForApp(appId, [...currentForApp, keyHash]);
     return { ok: true };
