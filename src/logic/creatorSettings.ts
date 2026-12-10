@@ -14,6 +14,12 @@ import {
   handleFirestoreError,
   isPermissionOrOfflineError,
 } from '../firebase';
+import {
+  cfAdminFetch,
+  cfPublicFetch,
+  getConfiguredWorkerUrl,
+  isCloudflareAdminAuthenticated,
+} from './cloudflareApi';
 
 export interface CreatorContactInfo {
   fullName: string;
@@ -290,10 +296,25 @@ export function subscribeCreatorContactChanges(cb: (info: CreatorContactInfo) =>
 }
 
 /**
- * Однократная загрузка контактов автора из Firebase Firestore (/app_settings/creator_contact).
- * При успешном чтении кэширует результат в localStorage и уведомляет интерфейс.
+ * Однократная загрузка контактов автора из Cloudflare Worker (/api/settings/public)
+ * или Firebase Firestore (/app_settings/creator_contact).
  */
 export async function fetchCreatorContactFromCloud(): Promise<CreatorContactInfo | null> {
+  const workerUrl = getConfiguredWorkerUrl();
+  if (workerUrl) {
+    try {
+      const res = await cfPublicFetch<{ creatorContact?: Partial<CreatorContactInfo> | null }>(
+        '/api/settings/public',
+        { method: 'GET' }
+      );
+      if (res.creatorContact) {
+        return saveLocalCreatorContact(res.creatorContact);
+      }
+    } catch {
+      // fallback to Firestore if available
+    }
+  }
+
   if (!db) return null;
   const path = `${FIRESTORE_SETTINGS_COL}/${FIRESTORE_CREATOR_DOC_ID}`;
   try {
@@ -323,12 +344,28 @@ export interface SaveCreatorContactResult {
 }
 
 /**
- * Сохраняет контакты автора локально и (если выполнен вход администратора Google) в Firestore.
+ * Сохраняет контакты автора локально и синхронизирует с Cloudflare D1 (или Firestore).
  */
 export async function saveCreatorContactWithSync(
   input: Partial<CreatorContactInfo>
 ): Promise<SaveCreatorContactResult> {
   const contact = saveLocalCreatorContact(input);
+
+  if (getConfiguredWorkerUrl() && isCloudflareAdminAuthenticated()) {
+    try {
+      await cfAdminFetch('/api/admin/settings/creator_contact', {
+        method: 'PUT',
+        body: JSON.stringify(contact),
+      });
+      return { contact, cloudSynced: true };
+    } catch (err) {
+      const msg =
+        err instanceof Error
+          ? err.message
+          : 'Сохранено локально, но не удалось синхронизировать с Cloudflare D1.';
+      return { contact, cloudSynced: false, cloudError: msg };
+    }
+  }
 
   const currentUser = auth?.currentUser ?? null;
   if (!db || !currentUser || !isSignedInAdmin(currentUser)) {
@@ -348,7 +385,7 @@ export async function saveCreatorContactWithSync(
     });
     return { contact, cloudSynced: true };
   } catch (err) {
-    let message = 'Сохранено локально, но не удалось синхронизировать с Firebase.';
+    let message = 'Сохранено локально, но не удалось синхронизировать с облаком.';
     try {
       handleFirestoreError(err, OperationType.WRITE, path);
     } catch (wrapped) {
@@ -357,7 +394,7 @@ export async function saveCreatorContactWithSync(
       }
       if (isPermissionOrOfflineError(err)) {
         message =
-          'Сохранено локально. Для облачной синхронизации убедитесь, что правила Firestore развёрнуты и есть сеть.';
+          'Сохранено локально. Проверьте подключение к облачной базе и права доступа.';
       }
     }
     return { contact, cloudSynced: false, cloudError: message };

@@ -397,8 +397,7 @@ export function subscribeAdminCloudLicenses(
   onError: (err: Error) => void
 ): () => void {
   if (!db || !auth || !isSignedInAdmin(auth.currentUser)) {
-    // В локальном режиме отдаём локальные лицензии
-    onData(getAllLocalManagedLicenses());
+    onError(new Error('Требуется вход администратора через Google для загрузки облачного реестра лицензий.'));
     return () => {};
   }
 
@@ -1195,6 +1194,9 @@ export async function importLicensesIntoPrimaryCloud(
       if (r.telegram) metaDoc.telegram = r.telegram;
       if (r.phone) metaDoc.phone = r.phone;
       if (r.notes) metaDoc.notes = r.notes;
+      if (Array.isArray(r.auditLog) && r.auditLog.length > 0) {
+        metaDoc.auditLog = r.auditLog.slice(0, 50);
+      }
 
       const stateDoc: Record<string, unknown> = {
         keyHash: r.keyHash,
@@ -1204,7 +1206,7 @@ export async function importLicensesIntoPrimaryCloud(
         active: r.active !== false,
         activated: Boolean(r.activated),
         locked: Boolean(r.locked),
-        rawCipherPreview: r.rawCipherPreview || '',
+        rawCipherPreview: (r.rawCipherPreview || '').slice(0, 200),
         isMaster: isMasterAny,
         masterApps,
         enabledCalculations,
@@ -1215,12 +1217,22 @@ export async function importLicensesIntoPrimaryCloud(
         createdAt: now,
         updatedAt: now,
       };
+      if (r.cipherSnapshot !== undefined && r.cipherSnapshot !== null) {
+        stateDoc.cipherSnapshot = stripUndefinedDeep(r.cipherSnapshot);
+      }
+      if (r.basementOverrides !== undefined && r.basementOverrides !== null) {
+        stateDoc.basementOverrides = stripUndefinedDeep(r.basementOverrides);
+      }
 
       batch.set(doc(db, ADMIN_LICENSES_COL, r.keyHash), metaDoc, { merge: true });
       batch.set(doc(db, LICENSES_COL, r.keyHash), stateDoc, { merge: true });
       imported++;
     }
-    await batch.commit();
+    try {
+      await batch.commit();
+    } catch (error) {
+      handleFirestoreError(error, OperationType.WRITE, ADMIN_LICENSES_COL);
+    }
   }
 
   dispatchLicenseChangeEvent();

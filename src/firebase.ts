@@ -9,8 +9,6 @@ import {
   getAuth,
   GoogleAuthProvider,
   signInWithPopup,
-  signInWithRedirect,
-  getRedirectResult,
   signOut,
   Auth,
   User,
@@ -46,6 +44,7 @@ let activeProjectId = '';
 let activeDatabaseId = '';
 let activeApiKey = '';
 let connectionTested = false;
+let configRevision = 0;
 
 export let isFirebaseConfigured = false;
 export let FIREBASE_PROJECT_ID = '';
@@ -86,6 +85,29 @@ export function getFirebaseAuth(): Auth | null {
 
 export function getCurrentFirebaseConfig(): FirebaseAppletConfig | null {
   return activeConfig;
+}
+
+export function getFirebaseConfigRevision(): number {
+  return configRevision;
+}
+
+export function getBundledFirebaseConfig(): FirebaseAppletConfig | null {
+  try {
+    const configModules = import.meta.glob<{ default?: FirebaseAppletConfig } & FirebaseAppletConfig>(
+      ['../firebase-applet-config.json', '/firebase-applet-config.json'],
+      { eager: true }
+    );
+    const mod = Object.values(configModules)[0];
+    const fileConfig = (mod && 'default' in mod && mod.default ? mod.default : mod) as
+      | FirebaseAppletConfig
+      | undefined;
+    if (fileConfig?.projectId && fileConfig?.apiKey && fileConfig.projectId !== 'remixed-project-id') {
+      return { ...fileConfig };
+    }
+  } catch {
+    // ignore in non-Vite runtimes
+  }
+  return null;
 }
 
 export function initLicenseFirebase(config: FirebaseAppletConfig): void {
@@ -133,6 +155,7 @@ export function initLicenseFirebase(config: FirebaseAppletConfig): void {
         : getFirestore(appInstance);
       authInstance = getAuth(appInstance);
       connectionTested = false;
+      configRevision += 1;
     }
 
     firebaseApp = appInstance;
@@ -157,10 +180,19 @@ export function hasCustomFirebaseOverride(): boolean {
 }
 
 export function tryAutoInitFirebase(): boolean {
+  if (typeof window !== 'undefined') {
+    try {
+      // Полностью очищаем устаревший локальный обход авторизации
+      window.localStorage.removeItem('unified_local_admin_mode');
+    } catch {
+      // ignore
+    }
+  }
+
   if (isFirebaseConfigured) return true;
   if (typeof window === 'undefined') return false;
 
-  // 1. Пользовательское переключение базы (например, subtle-grove-94cnq из localStorage)
+  // 1. Пользовательская конфигурация Firebase (например, подключённый новый проект)
   try {
     const raw = window.localStorage.getItem(CUSTOM_CONFIG_STORAGE_KEY);
     if (raw) {
@@ -174,22 +206,11 @@ export function tryAutoInitFirebase(): boolean {
     // ignore
   }
 
-  // 2. Проверка firebase-applet-config.json в корне проекта (Vite static glob)
-  try {
-    const configModules = import.meta.glob<{ default?: FirebaseAppletConfig } & FirebaseAppletConfig>(
-      ['../firebase-applet-config.json', '/firebase-applet-config.json'],
-      { eager: true }
-    );
-    const mod = Object.values(configModules)[0];
-    const fileConfig = (mod && 'default' in mod && mod.default ? mod.default : mod) as
-      | FirebaseAppletConfig
-      | undefined;
-    if (fileConfig?.projectId && fileConfig?.apiKey && fileConfig.projectId !== 'remixed-project-id') {
-      initLicenseFirebase(fileConfig);
-      return true;
-    }
-  } catch {
-    // ignore in non-Vite runtimes (e.g. Node tests)
+  // 2. Встроенный firebase-applet-config.json в корне проекта
+  const fileConfig = getBundledFirebaseConfig();
+  if (fileConfig) {
+    initLicenseFirebase(fileConfig);
+    return true;
   }
 
   // 3. Переменные окружения Vite (VITE_FIREBASE_*)
@@ -222,9 +243,10 @@ export function saveCustomFirebaseConfig(config: FirebaseAppletConfig): void {
   initLicenseFirebase(config);
 }
 
-export function clearCustomFirebaseConfig(): void {
-  if (typeof window === 'undefined') return;
-  window.localStorage.removeItem('unified_license_firebase_config_v1');
+export function resetToDefaultFirebaseConfig(): boolean {
+  if (typeof window !== 'undefined') {
+    window.localStorage.removeItem(CUSTOM_CONFIG_STORAGE_KEY);
+  }
   isFirebaseConfigured = false;
   activeConfig = null;
   activeProjectId = '';
@@ -239,14 +261,12 @@ export function clearCustomFirebaseConfig(): void {
   FIREBASE_PROJECT_ID = '';
   lastConnectionStatus = 'unconfigured';
   lastConnectionError = '';
-}
-
-export function resetToDefaultFirebaseConfig(): boolean {
-  clearCustomFirebaseConfig();
+  configRevision += 1;
   return tryAutoInitFirebase();
 }
 
 export type GoogleAuthErrorKind =
+  | 'permission-denied-on-the-service'
   | 'unauthorized-domain'
   | 'popup-blocked'
   | 'popup-closed'
@@ -258,6 +278,7 @@ export interface GoogleAuthErrorDetails {
   code: string;
   message: string;
   hostname: string;
+  projectId: string;
 }
 
 export function getGoogleAuthErrorDetails(error: unknown): GoogleAuthErrorDetails {
@@ -265,6 +286,7 @@ export function getGoogleAuthErrorDetails(error: unknown): GoogleAuthErrorDetail
     typeof window !== 'undefined' && window.location?.hostname
       ? window.location.hostname
       : '';
+  const projectId = activeProjectId || FIREBASE_PROJECT_ID || '';
   const code =
     typeof error === 'object' &&
     error !== null &&
@@ -275,12 +297,22 @@ export function getGoogleAuthErrorDetails(error: unknown): GoogleAuthErrorDetail
   const rawMessage = error instanceof Error ? error.message : String(error ?? '');
   const haystack = `${code} ${rawMessage}`.toLowerCase();
 
+  if (haystack.includes('auth/permission-denied-on-the-service')) {
+    return {
+      kind: 'permission-denied-on-the-service',
+      code: code || 'auth/permission-denied-on-the-service',
+      hostname,
+      projectId,
+      message: `Сервис Google Auth отключён или заблокирован для проекта ${projectId || 'Firebase'} (auth/permission-denied-on-the-service): отключён OAuth Brand / Identity Toolkit API или ограничен API-ключ. Подключите новый чистый проект Firebase в настройках и перенесите лицензии.`,
+    };
+  }
   if (haystack.includes('auth/unauthorized-domain')) {
     return {
       kind: 'unauthorized-domain',
       code: code || 'auth/unauthorized-domain',
       hostname,
-      message: `Домен ${hostname || 'этого сайта'} не разрешён в Firebase Authentication (auth/unauthorized-domain).`,
+      projectId,
+      message: `Домен ${hostname || 'этого сайта'} не разрешён в Firebase Authentication проекта ${projectId || 'Firebase'} (auth/unauthorized-domain).`,
     };
   }
   if (haystack.includes('auth/popup-blocked')) {
@@ -288,6 +320,7 @@ export function getGoogleAuthErrorDetails(error: unknown): GoogleAuthErrorDetail
       kind: 'popup-blocked',
       code: code || 'auth/popup-blocked',
       hostname,
+      projectId,
       message:
         'Браузер заблокировал всплывающее окно входа Google. Разрешите всплывающие окна для этого сайта и повторите попытку.',
     };
@@ -300,6 +333,7 @@ export function getGoogleAuthErrorDetails(error: unknown): GoogleAuthErrorDetail
       kind: 'popup-closed',
       code: code || 'auth/popup-closed-by-user',
       hostname,
+      projectId,
       message: 'Окно входа Google было закрыто до завершения авторизации.',
     };
   }
@@ -308,6 +342,7 @@ export function getGoogleAuthErrorDetails(error: unknown): GoogleAuthErrorDetail
       kind: 'network',
       code: code || 'auth/network-request-failed',
       hostname,
+      projectId,
       message: 'Ошибка сети при обращении к Google/Firebase. Проверьте подключение к интернету.',
     };
   }
@@ -315,6 +350,7 @@ export function getGoogleAuthErrorDetails(error: unknown): GoogleAuthErrorDetail
     kind: 'other',
     code,
     hostname,
+    projectId,
     message: rawMessage
       ? `Не удалось войти через Google: ${rawMessage}`
       : 'Не удалось войти через Google.',
@@ -347,32 +383,7 @@ export interface FirestoreErrorInfo {
   };
 }
 
-export function isLocalAdminBypassActive(): boolean {
-  if (typeof window === 'undefined') return false;
-  try {
-    return window.localStorage.getItem('unified_local_admin_mode') === '1';
-  } catch {
-    return false;
-  }
-}
-
-export function setLocalAdminBypassActive(active: boolean): void {
-  if (typeof window === 'undefined') return;
-  try {
-    if (active) {
-      window.localStorage.setItem('unified_local_admin_mode', '1');
-    } else {
-      window.localStorage.removeItem('unified_local_admin_mode');
-    }
-  } catch {
-    // ignore
-  }
-}
-
 export function isSignedInAdmin(user: User | null | undefined): boolean {
-  if (isLocalAdminBypassActive()) {
-    return true;
-  }
   const email = user?.email?.toLowerCase();
   return Boolean(
     user &&
@@ -394,19 +405,6 @@ export async function signInAdminWithGoogle(): Promise<User> {
   provider.setCustomParameters({ prompt: 'select_account' });
   const result = await signInWithPopup(currentAuth, provider);
   return result.user;
-}
-
-export async function signInAdminWithGoogleRedirect(): Promise<void> {
-  if (!getFirebaseAuth()) {
-    tryAutoInitFirebase();
-  }
-  const currentAuth = getFirebaseAuth();
-  if (!currentAuth) {
-    throw new Error('Firebase Auth не инициализирован.');
-  }
-  const provider = new GoogleAuthProvider();
-  provider.setCustomParameters({ prompt: 'select_account' });
-  await signInWithRedirect(currentAuth, provider);
 }
 
 export async function signOutAdmin(): Promise<void> {
@@ -459,7 +457,7 @@ export async function verifyFirestoreConnection(): Promise<FirebaseConnectionDia
 
   if (!isFirebaseConfigured || !dbInstance) {
     lastConnectionStatus = 'unconfigured';
-    lastConnectionError = 'Firebase не настроен — работает локальный режим (localStorage).';
+    lastConnectionError = 'Firebase не настроен — подключите проект Firebase в настройках.';
     return {
       configured: false,
       status: 'unconfigured',
@@ -485,7 +483,7 @@ export async function verifyFirestoreConnection(): Promise<FirebaseConnectionDia
     } else if (isOffline) {
       lastConnectionStatus = 'offline';
       lastConnectionError =
-        'Firestore недоступен (client is offline). Приложение работает по локальному кешу.';
+        'Firestore недоступен (client is offline). Проверьте сеть и конфигурацию проекта.';
     } else {
       lastConnectionStatus = 'error';
       lastConnectionError =
@@ -517,7 +515,7 @@ export function getLastConnectionDiagnostic(): FirebaseConnectionDiagnostic {
       lastConnectionError ||
       (isFirebaseConfigured
         ? 'Ожидание проверки Firestore...'
-        : 'Firebase не настроен — используется локальное хранилище.'),
+        : 'Firebase не настроен — требуется подключение проекта.'),
   };
 }
 

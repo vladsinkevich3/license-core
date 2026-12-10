@@ -34,9 +34,21 @@ import {
   updateDoc,
   writeBatch,
 } from 'firebase/firestore';
-import { FirebaseAppletConfig, getCurrentFirebaseConfig, isSignedInAdmin } from '../firebase';
-import { EnabledCalculationsMap, LicenseScope, LicenseSubject, ManagedLicenseRecord } from '../types/licensing';
+import {
+  FirebaseAppletConfig,
+  getBundledFirebaseConfig,
+  getCurrentFirebaseConfig,
+  isSignedInAdmin,
+} from '../firebase';
+import {
+  ChangeRequestRecord,
+  EnabledCalculationsMap,
+  LicenseScope,
+  LicenseSubject,
+  ManagedLicenseRecord,
+} from '../types/licensing';
 import { normalizeEnabledCalculations, normalizeMasterApps } from './appRegistry';
+import { normalizeIncomingChangeRequestDoc } from './changeRequestsService';
 
 export interface FirebaseMirrorTarget {
   id: string;
@@ -121,6 +133,17 @@ function dispatchMirrorsChanged(): void {
 
 export function getMirrorTargets(): FirebaseMirrorTarget[] {
   const map = new Map<string, FirebaseMirrorTarget>();
+  const bundled = getBundledFirebaseConfig();
+  if (bundled?.projectId && bundled.projectId !== 'subtle-grove-94cnq' && bundled.projectId !== 'gen-lang-client-0330413855') {
+    map.set('legacy_license_core', {
+      id: 'legacy_license_core',
+      label: `Предыдущая база Центра (${bundled.projectId})`,
+      appsLabel: 'License Core (исходная)',
+      enabled: false,
+      isBuiltIn: true,
+      config: { ...bundled },
+    });
+  }
   for (const b of BUILT_IN_MIRROR_TARGETS) {
     map.set(b.id, { ...b, config: { ...b.config } });
   }
@@ -454,8 +477,14 @@ export async function pullLicensesFromMirror(mirrorId: string): Promise<ManagedL
       locked: Boolean(state?.locked),
       lockedAt: null,
       rawCipherPreview: typeof state?.rawCipherPreview === 'string' ? state.rawCipherPreview : '',
-      cipherSnapshot: null,
-      basementOverrides: null,
+      cipherSnapshot:
+        state?.cipherSnapshot && typeof state.cipherSnapshot === 'object'
+          ? (state.cipherSnapshot as Record<string, unknown>)
+          : null,
+      basementOverrides:
+        state?.basementOverrides && typeof state.basementOverrides === 'object'
+          ? (state.basementOverrides as Record<string, unknown>)
+          : null,
       notes: typeof meta?.notes === 'string' ? meta.notes : '',
       isBuiltIn: Boolean(meta?.isBuiltIn),
       archived: Boolean(meta?.archived),
@@ -466,11 +495,51 @@ export async function pullLicensesFromMirror(mirrorId: string): Promise<ManagedL
       autoApproveChangeRequests: Boolean(
         state?.autoApproveChangeRequests ?? meta?.autoApproveChangeRequests
       ),
+      auditLog: Array.isArray(meta?.auditLog)
+        ? (meta.auditLog as ManagedLicenseRecord['auditLog'])
+        : [],
       source: 'cloud',
     });
   }
 
   return list;
+}
+
+/**
+ * Чтение всех заявок (change_requests) из зеркальной/предыдущей базы для переноса
+ */
+export async function pullChangeRequestsFromMirror(
+  mirrorId: string
+): Promise<ChangeRequestRecord[]> {
+  const target = getMirrorTargets().find((t) => t.id === mirrorId);
+  if (!target) throw new Error('Зеркало не найдено.');
+  const inst = getOrCreateMirrorInstance(target);
+  if (!inst) throw new Error('Эта база уже является основной.');
+  const user = inst.auth.currentUser;
+  if (!user || !isSignedInAdmin(user)) {
+    throw new Error(`Сначала войдите через Google для базы «${target.label}».`);
+  }
+
+  const out: ChangeRequestRecord[] = [];
+  let afterId: string | undefined;
+  for (let page = 0; page < 25; page++) {
+    const q = afterId
+      ? query(
+          collection(inst.db, 'change_requests'),
+          orderBy(documentId()),
+          startAfter(afterId),
+          limit(200)
+        )
+      : query(collection(inst.db, 'change_requests'), orderBy(documentId()), limit(200));
+    const snap = await getDocs(q);
+    snap.docs.forEach((d) => {
+      out.push(normalizeIncomingChangeRequestDoc(d.id, d.data() as Record<string, unknown>));
+    });
+    if (snap.docs.length < 200) break;
+    afterId = snap.docs[snap.docs.length - 1].id;
+  }
+
+  return out;
 }
 
 export async function mirrorSingleDelete(db: Firestore, keyHashes: string[]): Promise<void> {

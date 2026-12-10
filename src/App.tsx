@@ -2,14 +2,11 @@
  * @license
  * SPDX-License-Identifier: Apache-2.0
  * Единый Центр Управления Лицензиями и Доступами к Расчётам для Приложений на GitHub
+ * (Основное облачное хранилище и авторизация: Cloudflare Workers + D1)
  */
 
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { onAuthStateChanged, User } from 'firebase/auth';
-import {
-  Navbar,
-  NavTabId,
-} from './components/Navbar';
+import { Navbar, NavTabId } from './components/Navbar';
 import { LicensesView } from './components/LicensesView';
 import { MasterLicensesView } from './components/MasterLicensesView';
 import { ChangeRequestsView } from './components/ChangeRequestsView';
@@ -18,21 +15,36 @@ import { AdminCreatorContactCard } from './components/AdminCreatorContactCard';
 import { CreateLicenseModal } from './components/CreateLicenseModal';
 import { EditLicenseModal } from './components/EditLicenseModal';
 import { FirebaseConfigModal } from './components/FirebaseConfigModal';
-
 import {
-  ADMIN_EMAILS,
-  auth,
-  db,
-  getFirebaseAuth,
-  isFirebaseConfigured as checkFirebaseConfigured,
-  FIREBASE_PROJECT_ID,
-  isSignedInAdmin,
-  signInAdminWithGoogle,
-  signOutAdmin,
-  tryAutoInitFirebase,
-  getGoogleAuthErrorDetails,
-  setLocalAdminBypassActive,
-} from './firebase';
+  CloudflareHealthStatus,
+  checkCloudflareHealth,
+  getConfiguredWorkerUrl,
+  getLastCloudflareHealth,
+  isCloudflareAdminAuthenticated,
+  loginCloudflareAdmin,
+  logoutCloudflareAdmin,
+  saveWorkerUrl,
+  setupCloudflareAdminPassword,
+  subscribeCloudflareAuthChanges,
+  subscribeCloudflareConfigChanges,
+} from './logic/cloudflareApi';
+import {
+  createUnifiedLicenseCloudflare,
+  deleteChangeRequestCloudflare,
+  deleteLicensesCloudflare,
+  fetchPublicSettingsCloudflare,
+  seedBuiltInLicensesCloudflare,
+  setLicenseAutoApproveCloudflare,
+  setLicensesActiveCloudflare,
+  setLicensesArchivedCloudflare,
+  subscribeAdminCloudflareChangeRequests,
+  subscribeAdminCloudflareLicenses,
+  toggleMasterKeyForAppCloudflare,
+  updateChangeRequestStatusCloudflare,
+  updateLicenseCalculationParamsCloudflare,
+  updateLicenseCalculationsCloudflare,
+  updateLicensePermissionsAndContactsCloudflare,
+} from './logic/cloudflareHubService';
 import {
   ChangeRequestRecord,
   ChangeRequestStatus,
@@ -40,66 +52,46 @@ import {
   EnabledCalculationsMap,
   ManagedLicenseRecord,
 } from './types/licensing';
-import {
-  createUnifiedLicenseLocal,
-  deleteLocalLicense,
-  getAllLocalManagedLicenses,
-  setLocalLicenseAutoApprove,
-  setLocalLicensesActive,
-  setLocalLicensesArchived,
-  subscribeLicenseChanges,
-  toggleLocalMasterKeyForApp,
-  updateLocalLicenseCalculationParams,
-  updateLocalLicenseCalculations,
-  updateLocalLicenseOwnerAndContacts,
-} from './logic/licenseCore';
-import {
-  createUnifiedLicenseCloud,
-  deleteLicensesCloud,
-  seedBuiltInLicensesCloud,
-  setLicenseAutoApproveCloud,
-  setLicensesActiveCloud,
-  setLicensesArchivedCloud,
-  setMasterKeysForAppCloud,
-  subscribeAdminCloudLicenses,
-  subscribeConnectedAppsCloud,
-  toggleMasterKeyForAppCloud,
-  updateLicenseCalculationParamsCloud,
-  updateLicenseCalculationsCloud,
-  updateLicensePermissionsAndContactsCloud,
-} from './logic/firebaseLicense';
-import {
-  deleteChangeRequest,
-  getLocalChangeRequests,
-  subscribeAdminChangeRequestsCloud,
-  updateChangeRequestStatus,
-} from './logic/changeRequestsService';
-import {
-  getAllRegisteredApps,
-  subscribeConnectedApps,
-} from './logic/appRegistry';
+import { getAllRegisteredApps, subscribeConnectedApps } from './logic/appRegistry';
 import { initEnabledMirrorClients } from './logic/firebaseMirrors';
-import { Shield, Sparkles, CheckCircle2, AlertTriangle, X } from 'lucide-react';
+import {
+  Shield,
+  Sparkles,
+  CheckCircle2,
+  AlertTriangle,
+  X,
+  LogIn,
+  SlidersHorizontal,
+  Cloud,
+  Lock,
+  KeyRound,
+  RefreshCw,
+} from 'lucide-react';
 
 export default function App() {
   const [activeTab, setActiveTab] = useState<NavTabId>('licenses');
-  const [currentUser, setCurrentUser] = useState<User | null>(null);
-  const [isFirebaseReady, setIsFirebaseReady] = useState<boolean>(() => {
-    return tryAutoInitFirebase();
-  });
+  const [health, setHealth] = useState<CloudflareHealthStatus>(() => getLastCloudflareHealth());
+  const [healthReady, setHealthReady] = useState<boolean>(() => !getConfiguredWorkerUrl());
+  const [isCloudAdmin, setIsCloudAdmin] = useState<boolean>(() =>
+    isCloudflareAdminAuthenticated()
+  );
 
-  const [licenses, setLicenses] = useState<ManagedLicenseRecord[]>(() =>
-    getAllLocalManagedLicenses()
-  );
-  const [requests, setRequests] = useState<ChangeRequestRecord[]>(() =>
-    getLocalChangeRequests()
-  );
+  // Формы входа / первичной настройки пароля / быстрого подключения Worker URL
+  const [loginPassword, setLoginPassword] = useState('');
+  const [setupPassword, setSetupPassword] = useState('');
+  const [setupPasswordConfirm, setSetupPasswordConfirm] = useState('');
+  const [quickWorkerUrl, setQuickWorkerUrl] = useState(() => getConfiguredWorkerUrl());
+  const [authError, setAuthError] = useState<string | null>(null);
+  const [isAuthBusy, setIsAuthBusy] = useState(false);
+
+  const [licenses, setLicenses] = useState<ManagedLicenseRecord[]>([]);
+  const [requests, setRequests] = useState<ChangeRequestRecord[]>([]);
   const [registeredApps, setRegisteredApps] = useState(() => getAllRegisteredApps());
 
   // Модальные окна
   const [isCreateModalOpen, setIsCreateModalOpen] = useState(false);
   const [editingLicense, setEditingLicense] = useState<ManagedLicenseRecord | null>(null);
-  const [isFirebaseModalOpen, setIsFirebaseModalOpen] = useState(false);
+  const [isConfigModalOpen, setIsConfigModalOpen] = useState(false);
   const [cloudErrorBanner, setCloudErrorBanner] = useState<string | null>(null);
   const [pendingConfirm, setPendingConfirm] = useState<{
     title: string;
@@ -108,103 +100,106 @@ export default function App() {
     onConfirm: () => Promise<void>;
   } | null>(null);
 
-  // Всплывающее уведомление (Toast)
-  const [toast, setToast] = useState<{ message: string; type: 'success' | 'error' | 'info' } | null>(
-    null
-  );
+  const [toast, setToast] = useState<{
+    message: string;
+    type: 'success' | 'error' | 'info';
+  } | null>(null);
   const autoProcessedRequestIdsRef = useRef<Set<string>>(new Set());
+  const loginInputRef = useRef<HTMLInputElement | null>(null);
 
   const showToast = (message: string, type: 'success' | 'error' | 'info' = 'success') => {
     setToast({ message, type });
     window.setTimeout(() => {
       setToast((prev) => (prev?.message === message ? null : prev));
-    }, 4000);
+    }, 5000);
   };
 
-  const isCloudAdmin = useMemo(() => {
-    return isSignedInAdmin(currentUser);
-  }, [currentUser]);
+  const refreshHealth = async () => {
+    const res = await checkCloudflareHealth();
+    setHealth(res);
+    setHealthReady(true);
+    return res;
+  };
 
-  // Слушатель состояния авторизации Google Auth
+  // Отслеживание изменений конфигурации Worker URL и состояния авторизации в памяти
   useEffect(() => {
-    const activeAuth = getFirebaseAuth();
-    if (!activeAuth) {
-      setCurrentUser(null);
-      return;
-    }
-    const unsub = onAuthStateChanged(activeAuth, (user) => {
-      setCurrentUser(user);
-      if (user && isSignedInAdmin(user)) {
-        showToast(`Выполнен вход администратора: ${user.email}`, 'success');
-      }
+    void refreshHealth();
+    const unsubConfig = subscribeCloudflareConfigChanges(() => {
+      setQuickWorkerUrl(getConfiguredWorkerUrl());
+      setIsCloudAdmin(isCloudflareAdminAuthenticated());
+      void refreshHealth();
     });
-    return unsub;
-  }, [isFirebaseReady]);
-
-  // Инициализация зеркальных клиентов (Вариант 2: subtle-grove-94cnq и TGU-lock)
-  useEffect(() => {
-    initEnabledMirrorClients();
-  }, [isFirebaseReady]);
-
-  // Слушатель реестра подключённых приложений (локальный + Firestore /app_settings/github_apps)
-  useEffect(() => {
-    const unsubLocal = subscribeConnectedApps((apps) => {
-      setRegisteredApps(apps);
-    });
-    const unsubCloud = subscribeConnectedAppsCloud((err) => {
-      console.warn('Ошибка синхронизации списка GitHub-приложений:', err);
+    const unsubAuth = subscribeCloudflareAuthChanges(() => {
+      setIsCloudAdmin(isCloudflareAdminAuthenticated());
     });
     return () => {
-      unsubLocal();
-      unsubCloud();
+      unsubConfig();
+      unsubAuth();
     };
-  }, [isFirebaseReady]);
+  }, []);
 
-  // Синхронизация лицензий (Cloud или Local)
+  // Инициализация зеркальных Firebase-клиентов только для опционального переноса старых записей
+  useEffect(() => {
+    initEnabledMirrorClients();
+  }, []);
+
+  // Слушатель локального реестра подключённых приложений
+  useEffect(() => {
+    return subscribeConnectedApps((apps) => {
+      setRegisteredApps(apps);
+    });
+  }, []);
+
+  // Загрузка публичных настроек (приложения и контакты автора) из Cloudflare D1 при наличии Worker URL
+  useEffect(() => {
+    if (!health.configured || !health.ok) return;
+    void fetchPublicSettingsCloudflare().catch(() => {
+      // ignore if settings table empty
+    });
+  }, [health.configured, health.ok, isCloudAdmin]);
+
+  // Строгая облачная подписка на лицензии в Cloudflare D1 (без локального обхода)
   useEffect(() => {
     setCloudErrorBanner(null);
-    if (isCloudAdmin && db) {
-      const unsub = subscribeAdminCloudLicenses(
-        (cloudRecords) => {
-          setCloudErrorBanner(null);
-          setLicenses(cloudRecords);
-        },
-        (err) => {
-          console.warn('Ошибка загрузки лицензий из Firestore:', err);
-          setCloudErrorBanner(
-            'Не удалось загрузить облачный реестр из Firestore (проверьте правила доступа firestore.rules или сеть). Показаны локальные данные.'
-          );
-          setLicenses(getAllLocalManagedLicenses());
-        }
-      );
-      return unsub;
-    } else {
-      setLicenses(getAllLocalManagedLicenses());
-      const unsub = subscribeLicenseChanges(() => {
-        setLicenses(getAllLocalManagedLicenses());
-      });
-      return unsub;
+    if (!isCloudAdmin) {
+      setLicenses([]);
+      return;
     }
-  }, [isCloudAdmin, isFirebaseReady]);
+    const unsub = subscribeAdminCloudflareLicenses(
+      (cloudRecords) => {
+        setCloudErrorBanner(null);
+        setLicenses(cloudRecords);
+      },
+      (err) => {
+        console.error('Ошибка загрузки лицензий из Cloudflare D1:', err);
+        setCloudErrorBanner(
+          err.message || 'Не удалось загрузить реестр лицензий из Cloudflare D1.'
+        );
+      }
+    );
+    return unsub;
+  }, [isCloudAdmin, health.workerUrl]);
 
-  // Синхронизация заявок (Cloud или Local)
+  // Строгая облачная подписка на заявки в Cloudflare D1
   useEffect(() => {
-    const unsub = subscribeAdminChangeRequestsCloud(
+    if (!isCloudAdmin) {
+      setRequests([]);
+      return;
+    }
+    const unsub = subscribeAdminCloudflareChangeRequests(
       (nextRequests) => {
         setRequests(nextRequests);
       },
       (err) => {
-        console.warn('Ошибка загрузки заявок:', err);
+        console.error('Ошибка загрузки заявок из Cloudflare D1:', err);
         setCloudErrorBanner(
-          'Ошибка синхронизации заявок с Firestore. Используется локальный кеш.'
+          err.message || 'Ошибка чтения заявок из Cloudflare D1.'
         );
-        setRequests(getLocalChangeRequests());
       }
     );
     return unsub;
-  }, [isCloudAdmin, isFirebaseReady]);
+  }, [isCloudAdmin, health.workerUrl]);
 
-  // Статистика для навигации
   const totalMasterCount = useMemo(() => {
     return licenses.filter((r) => r.masterApps && r.masterApps.length > 0).length;
   }, [licenses]);
@@ -213,16 +208,18 @@ export default function App() {
     return requests.filter((r) => r.status === 'pending').length;
   }, [requests]);
 
-  // --- Действия над лицензиями ---
+  const requireCloudSessionOrToast = (): boolean => {
+    if (isCloudAdmin) return true;
+    showToast('Выполните вход администратора по паролю Cloudflare D1.', 'error');
+    return false;
+  };
+
+  // --- Действия над лицензиями (Cloudflare Workers + D1) ---
 
   const handleCreateLicense = async (params: CreateUnifiedLicenseParams) => {
-    if (isCloudAdmin && db) {
-      const created = await createUnifiedLicenseCloud(params);
-      showToast(`Единый ключ ${created.keyCode} успешно выдан и сохранён в Firebase!`, 'success');
-    } else {
-      const created = await createUnifiedLicenseLocal(params);
-      showToast(`Единый ключ ${created.keyCode} создан в локальном реестре.`, 'info');
-    }
+    if (!requireCloudSessionOrToast()) return;
+    const created = await createUnifiedLicenseCloudflare(params);
+    showToast(`Единый ключ ${created.keyCode} создан и сохранён в Cloudflare D1!`, 'success');
   };
 
   const handleSaveEdit = async (
@@ -236,79 +233,50 @@ export default function App() {
       autoApproveChangeRequests?: boolean;
     }
   ) => {
-    if (isCloudAdmin && db) {
-      await updateLicensePermissionsAndContactsCloud(keyHash, params);
-      showToast('Лицензия обновлена в Firebase с инкрементом adminRevision.', 'success');
-    } else {
-      updateLocalLicenseOwnerAndContacts(keyHash, params);
-      showToast('Лицензия сохранена локально.', 'info');
-    }
+    if (!requireCloudSessionOrToast()) return;
+    await updateLicensePermissionsAndContactsCloudflare(keyHash, params);
+    showToast('Лицензия обновлена в Cloudflare D1 с ростом adminRevision.', 'success');
   };
 
   const handleToggleAutoApprove = async (license: ManagedLicenseRecord) => {
+    if (!requireCloudSessionOrToast()) return;
     const nextEnabled = !license.autoApproveChangeRequests;
-    if (isCloudAdmin && db) {
-      await setLicenseAutoApproveCloud(license.keyHash, nextEnabled, license.auditLog);
-      showToast(
-        `Авто-одобрение заявок для «${license.ownerName}» ${nextEnabled ? 'включено' : 'отключено'}.`,
-        'success'
-      );
-    } else {
-      setLocalLicenseAutoApprove(license.keyHash, nextEnabled);
-      showToast(
-        `Авто-одобрение заявок для «${license.ownerName}» ${nextEnabled ? 'включено' : 'отключено'} (локально).`,
-        'info'
-      );
-    }
+    await setLicenseAutoApproveCloudflare(license.keyHash, nextEnabled, license.auditLog);
+    showToast(
+      `Авто-одобрение заявок для «${license.ownerName}» ${nextEnabled ? 'включено' : 'отключено'}.`,
+      'success'
+    );
   };
 
   const handleToggleActive = async (license: ManagedLicenseRecord) => {
+    if (!requireCloudSessionOrToast()) return;
     const nextActive = !license.active;
-    if (isCloudAdmin && db) {
-      await setLicensesActiveCloud([license.keyHash], nextActive);
-      showToast(
-        `Лицензия ${license.keyCode} ${nextActive ? 'активирована' : 'деактивирована'} в Firebase.`,
-        'success'
-      );
-    } else {
-      setLocalLicensesActive([license.keyHash], nextActive);
-      showToast(
-        `Лицензия ${license.keyCode} ${nextActive ? 'активирована' : 'деактивирована'} локально.`,
-        'info'
-      );
-    }
+    await setLicensesActiveCloudflare([license.keyHash], nextActive);
+    showToast(
+      `Лицензия ${license.keyCode} ${nextActive ? 'активирована' : 'деактивирована'} в D1.`,
+      'success'
+    );
   };
 
   const handleToggleArchive = async (license: ManagedLicenseRecord) => {
+    if (!requireCloudSessionOrToast()) return;
     const nextArchived = !license.archived;
-    if (isCloudAdmin && db) {
-      await setLicensesArchivedCloud([license.keyHash], nextArchived);
-      showToast(
-        `Лицензия ${license.keyCode} ${nextArchived ? 'перенесена в архив' : 'восстановлена'}.`,
-        'success'
-      );
-    } else {
-      setLocalLicensesArchived([license.keyHash], nextArchived);
-      showToast(
-        `Лицензия ${license.keyCode} ${nextArchived ? 'перенесена в архив' : 'восстановлена'} локально.`,
-        'info'
-      );
-    }
+    await setLicensesArchivedCloudflare([license.keyHash], nextArchived);
+    showToast(
+      `Лицензия ${license.keyCode} ${nextArchived ? 'перенесена в архив' : 'восстановлена'}.`,
+      'success'
+    );
   };
 
   const handleDeleteLicense = async (license: ManagedLicenseRecord) => {
+    if (!requireCloudSessionOrToast()) return;
     setPendingConfirm({
       title: 'Удаление лицензии',
-      message: `Вы уверены, что хотите безвозвратно удалить лицензию ${license.keyCode} (${license.ownerName})?`,
+      message: `Вы уверены, что хотите безвозвратно удалить лицензию ${license.keyCode} (${license.ownerName}) из Cloudflare D1?`,
       confirmLabel: 'Удалить лицензию',
       onConfirm: async () => {
-        if (isCloudAdmin && db) {
-          await deleteLicensesCloud([license.keyHash]);
-          showToast(`Лицензия ${license.keyCode} удалена из Firebase.`, 'success');
-        } else {
-          deleteLocalLicense(license.keyHash);
-          showToast(`Лицензия ${license.keyCode} удалена локально.`, 'info');
-        }
+        await deleteLicensesCloudflare([license.keyHash]);
+        showToast(`Лицензия ${license.keyCode} удалена из D1.`, 'success');
       },
     });
   };
@@ -317,13 +285,9 @@ export default function App() {
     keyHash: string,
     nextCalculations: Record<string, boolean>
   ) => {
-    if (isCloudAdmin && db) {
-      await updateLicenseCalculationsCloud(keyHash, nextCalculations);
-      showToast('Права доступа к расчётам мгновенно сохранены в Firebase.', 'success');
-    } else {
-      updateLocalLicenseCalculations(keyHash, nextCalculations);
-      showToast('Права доступа к расчётам сохранены локально.', 'info');
-    }
+    if (!requireCloudSessionOrToast()) return;
+    await updateLicenseCalculationsCloudflare(keyHash, nextCalculations);
+    showToast('Права доступа к расчётам мгновенно сохранены в D1.', 'success');
   };
 
   const handleSaveCalculationParams = async (
@@ -337,21 +301,17 @@ export default function App() {
       details?: string;
     }
   ) => {
-    if (isCloudAdmin && db) {
-      await updateLicenseCalculationParamsCloud(license.keyHash, {
-        ...params,
-        existingAuditLog: license.auditLog,
-      });
-      showToast(
-        params.locked
-          ? `Параметры расчёта «${license.ownerName}» сохранены в Firebase!`
-          : `Фиксация варианта «${license.ownerName}» снята, параметры обновлены в Firebase!`,
-        'success'
-      );
-    } else {
-      updateLocalLicenseCalculationParams(license.keyHash, params);
-      showToast('Параметры расчёта сохранены локально.', 'info');
-    }
+    if (!requireCloudSessionOrToast()) return;
+    await updateLicenseCalculationParamsCloudflare(license.keyHash, {
+      ...params,
+      existingAuditLog: license.auditLog,
+    });
+    showToast(
+      params.locked
+        ? `Параметры расчёта «${license.ownerName}» сохранены в D1!`
+        : `Фиксация варианта «${license.ownerName}» снята, параметры обновлены в D1!`,
+      'success'
+    );
   };
 
   const handleToggleMasterForApp = async (
@@ -359,35 +319,23 @@ export default function App() {
     appId: string,
     makeMaster: boolean
   ) => {
+    if (!requireCloudSessionOrToast()) return;
     try {
-      if (isCloudAdmin && db) {
-        await toggleMasterKeyForAppCloud(licenses, keyHash, appId, makeMaster);
-        showToast(
-          makeMaster
-            ? `Ключ назначен мастером для «${appId}»!`
-            : `Ключ снят с мастера «${appId}».`,
-          'success'
-        );
-      } else {
-        const res = toggleLocalMasterKeyForApp(keyHash, appId, makeMaster);
-        if (!res.ok) {
-          showToast(res.message || 'Ошибка назначения мастер-ключа', 'error');
-          return;
-        }
-        showToast(
-          makeMaster
-            ? `Ключ назначен мастером для «${appId}» (локально)!`
-            : `Ключ снят с мастера «${appId}».`,
-          'info'
-        );
-      }
+      await toggleMasterKeyForAppCloudflare(licenses, keyHash, appId, makeMaster);
+      showToast(
+        makeMaster
+          ? `Ключ назначен мастером для «${appId}»!`
+          : `Ключ снят с мастера «${appId}».`,
+        'success'
+      );
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Ошибка назначения мастера', 'error');
     }
   };
 
-  // Автоматическое одобрение входящих заявок (pending) для пользователей с включённым autoApproveChangeRequests
+  // Автоматическое одобрение входящих pending-заявок при включённом autoApproveChangeRequests
   useEffect(() => {
+    if (!isCloudAdmin) return;
     if (requests.length === 0 || licenses.length === 0) return;
 
     const autoCandidates = requests.filter((req) => {
@@ -411,7 +359,7 @@ export default function App() {
 
       void (async () => {
         try {
-          await updateChangeRequestStatus(
+          await updateChangeRequestStatusCloudflare(
             req.id,
             'approved',
             'Автоматический ответ: заявка одобрена автоматически.',
@@ -419,22 +367,13 @@ export default function App() {
           );
 
           if (lic.locked && wantsUnlock) {
-            if (isCloudAdmin && db) {
-              await updateLicenseCalculationParamsCloud(lic.keyHash, {
-                rawCipherPreview: lic.rawCipherPreview || '',
-                locked: false,
-                actionLabel: 'Авто-одобрение заявки',
-                details: `Заявка ${req.id} (${req.requesterName}) одобрена автоматически, фиксация снята`,
-                existingAuditLog: lic.auditLog,
-              });
-            } else {
-              updateLocalLicenseCalculationParams(lic.keyHash, {
-                rawCipherPreview: lic.rawCipherPreview || '',
-                locked: false,
-                actionLabel: 'Авто-одобрение заявки',
-                details: `Заявка ${req.id} (${req.requesterName}) одобрена автоматически, фиксация снята`,
-              });
-            }
+            await updateLicenseCalculationParamsCloudflare(lic.keyHash, {
+              rawCipherPreview: lic.rawCipherPreview || '',
+              locked: false,
+              actionLabel: 'Авто-одобрение заявки',
+              details: `Заявка ${req.id} (${req.requesterName}) одобрена автоматически, фиксация снята`,
+              existingAuditLog: lic.auditLog,
+            });
           }
 
           showToast(
@@ -456,8 +395,9 @@ export default function App() {
     status: ChangeRequestStatus,
     adminNote: string
   ) => {
+    if (!requireCloudSessionOrToast()) return;
     try {
-      await updateChangeRequestStatus(requestId, status, adminNote);
+      await updateChangeRequestStatusCloudflare(requestId, status, adminNote);
       showToast(
         status === 'approved'
           ? 'Заявка пользователя одобрена!'
@@ -470,60 +410,105 @@ export default function App() {
   };
 
   const handleDeleteChangeRequest = async (requestId: string) => {
+    if (!requireCloudSessionOrToast()) return;
     setPendingConfirm({
       title: 'Удаление заявки',
-      message: 'Удалить эту заявку пользователя из реестра?',
+      message: 'Удалить эту заявку пользователя из Cloudflare D1?',
       confirmLabel: 'Удалить заявку',
       onConfirm: async () => {
-        await deleteChangeRequest(requestId);
-        showToast('Заявка удалена.', 'info');
+        await deleteChangeRequestCloudflare(requestId);
+        showToast('Заявка удалена из D1.', 'info');
       },
     });
   };
 
-  // Вход / Выход через Google
-  const handleGoogleSignIn = async () => {
+  // --- Авторизация администратора Cloudflare Worker + D1 ---
+
+  const handleQuickConnectWorker = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setAuthError(null);
+    setIsAuthBusy(true);
     try {
-      if (!getFirebaseAuth()) {
-        const initialized = tryAutoInitFirebase();
-        setIsFirebaseReady(initialized || checkFirebaseConfigured);
+      const normalized = saveWorkerUrl(quickWorkerUrl);
+      setQuickWorkerUrl(normalized);
+      const nextHealth = await refreshHealth();
+      if (!nextHealth.ok) {
+        setAuthError(nextHealth.message);
+      } else {
+        showToast(`Worker подключён (${normalized}).`, 'success');
       }
-      await signInAdminWithGoogle();
     } catch (err) {
-      const details = getGoogleAuthErrorDetails(err);
-      if (
-        details.code.includes('permission-denied-on-the-service') ||
-        details.kind === 'unauthorized-domain' ||
-        details.kind === 'network' ||
-        details.kind === 'other'
-      ) {
-        setLocalAdminBypassActive(true);
-        setCurrentUser({ email: 'vladsinkevich3@gmail.com', emailVerified: true } as User);
-        showToast(
-          'Google Auth недоступен на сервере проекта (permission-denied). Активирован автономный режим супер-админа!',
-          'success'
-        );
-        return;
-      }
-      showToast(details.message, 'error');
+      setAuthError(err instanceof Error ? err.message : 'Некорректный URL Worker.');
+    } finally {
+      setIsAuthBusy(false);
     }
   };
 
-  const handleGoogleSignOut = async () => {
-    await signOutAdmin();
-    showToast('Выход выполнен.', 'info');
+  const handleSetupPasswordSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setAuthError(null);
+    if (setupPassword.trim().length < 6) {
+      setAuthError('Пароль администратора должен содержать не менее 6 символов.');
+      return;
+    }
+    if (setupPassword !== setupPasswordConfirm) {
+      setAuthError('Пароли не совпадают.');
+      return;
+    }
+    setIsAuthBusy(true);
+    try {
+      await setupCloudflareAdminPassword(setupPassword.trim());
+      setSetupPassword('');
+      setSetupPasswordConfirm('');
+      setIsCloudAdmin(true);
+      await refreshHealth();
+      showToast('Пароль администратора сохранён в D1, вход выполнен!', 'success');
+    } catch (err) {
+      setAuthError(err instanceof Error ? err.message : 'Ошибка настройки пароля.');
+    } finally {
+      setIsAuthBusy(false);
+    }
+  };
+
+  const handleLoginSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setAuthError(null);
+    if (!loginPassword) {
+      setAuthError('Введите пароль администратора.');
+      return;
+    }
+    setIsAuthBusy(true);
+    try {
+      await loginCloudflareAdmin(loginPassword);
+      setLoginPassword('');
+      setIsCloudAdmin(true);
+      showToast('Выполнен вход администратора в Cloudflare D1.', 'success');
+    } catch (err) {
+      setAuthError(err instanceof Error ? err.message : 'Неверный пароль или ошибка сети.');
+    } finally {
+      setIsAuthBusy(false);
+    }
+  };
+
+  const handleSignOut = () => {
+    logoutCloudflareAdmin();
+    setIsCloudAdmin(false);
+    setAuthError(null);
+    showToast('Вы вышли из панели администратора.', 'info');
   };
 
   const handleSeedDemoKeys = async () => {
-    if (isCloudAdmin && db) {
-      try {
-        const added = await seedBuiltInLicensesCloud();
-        showToast(`Импортировано встроенных демо-ключей: ${added}`, 'success');
-      } catch (err) {
-        showToast(err instanceof Error ? err.message : 'Ошибка импорта', 'error');
-      }
-    } else {
-      showToast('В локальном режиме 8 встроенных ключей уже доступны в реестре.', 'info');
+    if (!requireCloudSessionOrToast()) return;
+    try {
+      const added = await seedBuiltInLicensesCloudflare(licenses);
+      showToast(
+        added > 0
+          ? `Перенесено встроенных/старых ключей в D1: ${added}`
+          : 'Все встроенные ключи уже есть в D1.',
+        'success'
+      );
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Ошибка импорта ключей в D1', 'error');
     }
   };
 
@@ -533,17 +518,18 @@ export default function App() {
       <Navbar
         activeTab={activeTab}
         onTabChange={setActiveTab}
-        currentUser={currentUser}
         isCloudAdmin={isCloudAdmin}
-        isFirebaseConfigured={isFirebaseReady}
-        projectId={FIREBASE_PROJECT_ID}
+        health={health}
         totalLicensesCount={licenses.length}
         totalMasterCount={totalMasterCount}
         pendingRequestsCount={pendingRequestsCount}
         appsCount={registeredApps.length}
-        onGoogleSignIn={handleGoogleSignIn}
-        onGoogleSignOut={handleGoogleSignOut}
-        onOpenFirebaseConfig={() => setIsFirebaseModalOpen(true)}
+        onFocusLogin={() => {
+          loginInputRef.current?.focus();
+          if (!health.configured) setIsConfigModalOpen(true);
+        }}
+        onSignOut={handleSignOut}
+        onOpenCloudConfig={() => setIsConfigModalOpen(true)}
       />
 
       {/* Основной контент */}
@@ -560,10 +546,10 @@ export default function App() {
             <div className="flex items-center gap-2 shrink-0">
               <button
                 type="button"
-                onClick={() => setIsFirebaseModalOpen(true)}
+                onClick={() => setIsConfigModalOpen(true)}
                 className="px-2.5 py-1 rounded-lg bg-rose-800/60 hover:bg-rose-700 text-white font-semibold cursor-pointer"
               >
-                Диагностика Firebase
+                Настройки Cloudflare
               </button>
               <button
                 type="button"
@@ -576,74 +562,290 @@ export default function App() {
             </div>
           </div>
         )}
-        {activeTab === 'licenses' && (
-          <LicensesView
-            licenses={licenses}
-            isCloudAdmin={isCloudAdmin}
-            registeredApps={registeredApps}
-            onOpenCreateModal={() => setIsCreateModalOpen(true)}
-            onOpenEditModal={(rec) => setEditingLicense(rec)}
-            onToggleActive={handleToggleActive}
-            onToggleArchive={handleToggleArchive}
-            onToggleAutoApprove={handleToggleAutoApprove}
-            onDeleteLicense={handleDeleteLicense}
-            onUpdateCalculations={handleUpdateCalculations}
-            onSaveCalculationParams={handleSaveCalculationParams}
-            onSeedDemoKeys={handleSeedDemoKeys}
-          />
-        )}
 
-        {activeTab === 'masters' && (
-          <MasterLicensesView
-            licenses={licenses}
-            onToggleMasterForApp={handleToggleMasterForApp}
-          />
-        )}
-
-        {activeTab === 'requests' && (
-          <ChangeRequestsView
-            requests={requests}
-            onUpdateStatus={handleUpdateChangeRequestStatus}
-            onDeleteRequest={handleDeleteChangeRequest}
-          />
-        )}
-
-        {activeTab === 'apps' && (
-          <GitHubAppsView
-            licenses={licenses}
-            onAppsChanged={() => setRegisteredApps(getAllRegisteredApps())}
-          />
-        )}
-
-        {activeTab === 'settings' && (
-          <div className="space-y-6">
-            {/* Карточка контактов создателя / автора */}
-            <AdminCreatorContactCard
-              isCloudAdmin={isCloudAdmin}
-              onNotify={(msg) => showToast(msg, 'info')}
-            />
-
-            {/* Карточка безопасности и правил Firestore */}
-            <div className="bg-slate-900 border border-slate-800 rounded-2xl p-5 shadow-sm space-y-3">
-              <div className="flex items-center gap-2">
-                <Shield className="w-5 h-5 text-emerald-400" />
-                <h3 className="text-sm font-bold text-white">
-                  Безопасность и контроль доступа (Firebase Security Rules)
-                </h3>
-              </div>
-              <p className="text-xs text-slate-300 leading-relaxed max-w-3xl">
-                Реестр лицензий защищён правилом <code className="text-sky-300 font-mono">isAdmin()</code> (вход через Google с разрешённых адресов:{' '}
-                {ADMIN_EMAILS.map((email, idx) => (
-                  <React.Fragment key={email}>
-                    {idx > 0 ? ', ' : ''}
-                    <span className="font-mono text-emerald-300">{email}</span>
-                  </React.Fragment>
-                ))}
-                ). Личные контакты пользователей (телефон, Telegram) хранятся исключительно в изолированной коллекции{' '}
-                <code className="text-sky-300 font-mono">/admin_licenses</code> и недоступны обычным клиентам калькуляторов.
-              </p>
+        {!healthReady ? (
+          <div className="max-w-xl mx-auto mt-10 bg-slate-900 border border-slate-800 rounded-2xl p-8 text-center space-y-3">
+            <div className="w-10 h-10 mx-auto rounded-full border-2 border-sky-500 border-t-transparent animate-spin" />
+            <div className="text-sm font-semibold text-white">
+              Подключение к Cloudflare Worker и базе D1...
             </div>
+            <p className="text-xs text-slate-400 font-mono truncate">
+              {health.workerUrl || 'Проверка конфигурации...'}
+            </p>
           </div>
+        ) : !isCloudAdmin ? (
+          <div
+            data-testid="cloud-auth-gate"
+            className="max-w-xl mx-auto mt-6 bg-slate-900 border border-slate-800 rounded-2xl p-6 sm:p-7 space-y-5 shadow-xl"
+          >
+            <div className="flex items-start gap-3.5">
+              <div className="w-11 h-11 rounded-xl bg-sky-600/20 border border-sky-500/40 flex items-center justify-center text-sky-400 shrink-0">
+                <Lock className="w-5 h-5" />
+              </div>
+              <div className="space-y-1">
+                <h2 className="text-base font-bold text-white">
+                  {!health.configured
+                    ? 'Подключите бесплатную базу Cloudflare Workers + D1'
+                    : health.needsSetup
+                    ? 'Первый запуск: задайте пароль администратора'
+                    : 'Вход администратора в Единый Центр (Cloudflare D1)'}
+                </h2>
+                <p className="text-xs text-slate-300 leading-relaxed">
+                  {!health.configured
+                    ? 'Автоматический локальный режим отключён. Разверните бесплатный Cloudflare Worker с базой D1 (без Google Auth и без привязки карты) и вставьте его URL ниже.'
+                    : health.needsSetup
+                    ? 'Ваш Cloudflare Worker и база D1 подключены! Придумайте пароль администратора (минимум 6 символов) для защиты реестра лицензий.'
+                    : 'Введите пароль администратора. Сессионный токен удерживается только в памяти вкладки и сбрасывается после её закрытия.'}
+                </p>
+              </div>
+            </div>
+
+            {!health.configured ? (
+              <form onSubmit={handleQuickConnectWorker} className="space-y-3">
+                <div className="space-y-1.5">
+                  <label className="text-xs font-medium text-slate-300 block">
+                    URL вашего Cloudflare Worker:
+                  </label>
+                  <input
+                    type="url"
+                    required
+                    value={quickWorkerUrl}
+                    onChange={(e) => setQuickWorkerUrl(e.target.value)}
+                    placeholder="https://license-core-api.your-name.workers.dev"
+                    className="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2.5 text-xs text-white font-mono placeholder-slate-600 focus:outline-none focus:border-sky-500"
+                  />
+                </div>
+                <div className="flex flex-wrap items-center gap-2.5">
+                  <button
+                    type="submit"
+                    disabled={isAuthBusy || !quickWorkerUrl.trim()}
+                    className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-sky-600 hover:bg-sky-500 text-white text-xs font-bold shadow cursor-pointer disabled:opacity-50"
+                  >
+                    <Cloud className="w-4 h-4" />
+                    <span>{isAuthBusy ? 'Подключение...' : 'Подключить Worker'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setIsConfigModalOpen(true)}
+                    data-testid="auth-gate-open-cloud-btn"
+                    className="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-sky-300 text-xs font-semibold cursor-pointer"
+                  >
+                    <SlidersHorizontal className="w-3.5 h-3.5" />
+                    <span>Инструкция, worker.js и перенос ключей</span>
+                  </button>
+                </div>
+              </form>
+            ) : (
+              <>
+                <div className="bg-slate-950 border border-slate-800 rounded-xl p-3.5 space-y-2 text-xs">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-slate-400">Cloudflare Worker:</span>
+                    <span className="inline-flex items-center gap-1.5 font-mono text-sky-300 font-semibold break-all">
+                      <Cloud className="w-3.5 h-3.5 shrink-0" />
+                      <span>{health.workerUrl}</span>
+                    </span>
+                  </div>
+                  <div className="flex flex-wrap items-center justify-between gap-2 pt-1.5 border-t border-slate-900 text-[11px]">
+                    <span className="text-slate-400">Статус соединения:</span>
+                    <span
+                      className={
+                        health.ok ? 'text-emerald-400 font-semibold' : 'text-rose-400 font-semibold'
+                      }
+                    >
+                      {health.ok ? 'Готово к работе (D1 SQLite)' : health.message}
+                    </span>
+                  </div>
+                </div>
+
+                {health.ok && health.needsSetup ? (
+                  <form onSubmit={handleSetupPasswordSubmit} className="space-y-3">
+                    <div className="space-y-1.5">
+                      <label className="text-xs font-medium text-slate-300 block">
+                        Придумайте пароль администратора (от 6 символов):
+                      </label>
+                      <input
+                        ref={loginInputRef}
+                        type="password"
+                        required
+                        minLength={6}
+                        value={setupPassword}
+                        onChange={(e) => setSetupPassword(e.target.value)}
+                        placeholder="Минимум 6 символов"
+                        data-testid="setup-admin-password-input"
+                        className="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2.5 text-xs text-white placeholder-slate-600 focus:outline-none focus:border-sky-500"
+                      />
+                    </div>
+                    <div className="space-y-1.5">
+                      <label className="text-xs font-medium text-slate-300 block">
+                        Повторите пароль:
+                      </label>
+                      <input
+                        type="password"
+                        required
+                        minLength={6}
+                        value={setupPasswordConfirm}
+                        onChange={(e) => setSetupPasswordConfirm(e.target.value)}
+                        placeholder="Повторите пароль"
+                        data-testid="setup-admin-password-confirm-input"
+                        className="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2.5 text-xs text-white placeholder-slate-600 focus:outline-none focus:border-sky-500"
+                      />
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2.5 pt-1">
+                      <button
+                        type="submit"
+                        disabled={isAuthBusy}
+                        data-testid="setup-admin-password-btn"
+                        className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold shadow cursor-pointer disabled:opacity-50"
+                      >
+                        <KeyRound className="w-4 h-4" />
+                        <span>{isAuthBusy ? 'Сохранение...' : 'Задать пароль и войти'}</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setIsConfigModalOpen(true)}
+                        className="inline-flex items-center gap-1.5 px-3.5 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-sky-300 text-xs font-semibold cursor-pointer"
+                      >
+                        <SlidersHorizontal className="w-3.5 h-3.5" />
+                        <span>Настройки и миграция</span>
+                      </button>
+                    </div>
+                  </form>
+                ) : (
+                  <form onSubmit={handleLoginSubmit} className="space-y-3">
+                    <div className="space-y-1.5">
+                      <label className="text-xs font-medium text-slate-300 block">
+                        Пароль администратора:
+                      </label>
+                      <input
+                        ref={loginInputRef}
+                        type="password"
+                        required
+                        value={loginPassword}
+                        onChange={(e) => setLoginPassword(e.target.value)}
+                        placeholder="Введите пароль администратора Cloudflare D1"
+                        data-testid="admin-password-input"
+                        className="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2.5 text-xs text-white placeholder-slate-600 focus:outline-none focus:border-sky-500"
+                      />
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2.5 pt-1">
+                      <button
+                        type="submit"
+                        disabled={isAuthBusy || !health.ok}
+                        data-testid="auth-gate-login-btn"
+                        className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-sky-600 hover:bg-sky-500 text-white text-xs font-bold shadow cursor-pointer disabled:opacity-50"
+                      >
+                        <LogIn className="w-4 h-4" />
+                        <span>{isAuthBusy ? 'Проверка...' : 'Войти в Центр'}</span>
+                      </button>
+                      {!health.ok && (
+                        <button
+                          type="button"
+                          onClick={() => void refreshHealth()}
+                          className="inline-flex items-center gap-1.5 px-3.5 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-semibold cursor-pointer"
+                        >
+                          <RefreshCw className="w-3.5 h-3.5" />
+                          <span>Повторить проверку</span>
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => setIsConfigModalOpen(true)}
+                        data-testid="auth-gate-open-cloud-btn"
+                        className="inline-flex items-center gap-1.5 px-3.5 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-sky-300 text-xs font-semibold cursor-pointer"
+                      >
+                        <SlidersHorizontal className="w-3.5 h-3.5" />
+                        <span>Настройки Worker / Перенос ключей</span>
+                      </button>
+                    </div>
+                  </form>
+                )}
+              </>
+            )}
+
+            {authError && (
+              <div
+                role="alert"
+                className="bg-rose-950/60 border border-rose-700/70 rounded-xl p-3.5 flex items-start gap-2 text-xs text-rose-100"
+              >
+                <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
+                <span>{authError}</span>
+              </div>
+            )}
+          </div>
+        ) : (
+          <>
+            {activeTab === 'licenses' && (
+              <LicensesView
+                licenses={licenses}
+                isCloudAdmin={isCloudAdmin}
+                registeredApps={registeredApps}
+                onOpenCreateModal={() => setIsCreateModalOpen(true)}
+                onOpenEditModal={(rec) => setEditingLicense(rec)}
+                onToggleActive={handleToggleActive}
+                onToggleArchive={handleToggleArchive}
+                onToggleAutoApprove={handleToggleAutoApprove}
+                onDeleteLicense={handleDeleteLicense}
+                onUpdateCalculations={handleUpdateCalculations}
+                onSaveCalculationParams={handleSaveCalculationParams}
+                onSeedDemoKeys={handleSeedDemoKeys}
+              />
+            )}
+
+            {activeTab === 'masters' && (
+              <MasterLicensesView
+                licenses={licenses}
+                onToggleMasterForApp={handleToggleMasterForApp}
+              />
+            )}
+
+            {activeTab === 'requests' && (
+              <ChangeRequestsView
+                requests={requests}
+                onUpdateStatus={handleUpdateChangeRequestStatus}
+                onDeleteRequest={handleDeleteChangeRequest}
+              />
+            )}
+
+            {activeTab === 'apps' && (
+              <GitHubAppsView
+                licenses={licenses}
+                onAppsChanged={() => setRegisteredApps(getAllRegisteredApps())}
+              />
+            )}
+
+            {activeTab === 'settings' && (
+              <div className="space-y-6">
+                <AdminCreatorContactCard
+                  isCloudAdmin={isCloudAdmin}
+                  onNotify={(msg) => showToast(msg, 'info')}
+                />
+
+                <div className="bg-slate-900 border border-slate-800 rounded-2xl p-5 shadow-sm space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <Shield className="w-5 h-5 text-emerald-400" />
+                      <h3 className="text-sm font-bold text-white">
+                        Безопасность Cloudflare Workers + D1 и контроль доступа
+                      </h3>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setIsConfigModalOpen(true)}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-sky-300 text-xs font-semibold cursor-pointer"
+                    >
+                      <SlidersHorizontal className="w-3.5 h-3.5" />
+                      <span>Настройки Worker / Сменить пароль / Импорт</span>
+                    </button>
+                  </div>
+                  <p className="text-xs text-slate-300 leading-relaxed max-w-3xl">
+                    Управление лицензиями защищено PBKDF2-хешем пароля и HMAC-SHA256 сессионным токеном администратора в Cloudflare Worker. Личные контакты пользователей (Telegram, телефон) изолированы в таблице{' '}
+                    <code className="text-sky-300 font-mono">admin_licenses</code>, а клиентские приложения получают доступ только к хэшу и правам ключа через публичный маршрут{' '}
+                    <code className="text-sky-300 font-mono">/api/licenses/:keyHash</code>.
+                  </p>
+                </div>
+              </div>
+            )}
+          </>
         )}
       </main>
 
@@ -675,18 +877,15 @@ export default function App() {
       />
 
       <FirebaseConfigModal
-        isOpen={isFirebaseModalOpen}
-        onClose={() => setIsFirebaseModalOpen(false)}
+        isOpen={isConfigModalOpen}
+        onClose={() => setIsConfigModalOpen(false)}
         licenses={licenses}
+        requests={requests}
+        isCloudAdmin={isCloudAdmin}
         onConfigSaved={() => {
-          const ready = checkFirebaseConfigured;
-          setIsFirebaseReady(ready);
-          if (!ready) {
-            setCurrentUser(null);
-            showToast('Переключено в локальный режим.', 'info');
-          } else {
-            showToast('Конфигурация Firebase обновлена.', 'success');
-          }
+          setQuickWorkerUrl(getConfiguredWorkerUrl());
+          setIsCloudAdmin(isCloudflareAdminAuthenticated());
+          void refreshHealth();
         }}
       />
 
@@ -726,7 +925,7 @@ export default function App() {
         </div>
       )}
 
-      {/* Всплывающий тост (Toast) */}
+      {/* Всплывающий тост */}
       {toast && (
         <div className="fixed bottom-5 right-5 z-50 flex items-center gap-2.5 px-4 py-3 rounded-2xl shadow-2xl border backdrop-blur-md transition-all animate-in fade-in slide-in-from-bottom-3 duration-200 bg-slate-900/95 border-slate-700 text-white text-xs max-w-md">
           {toast.type === 'success' ? (

@@ -103,14 +103,14 @@ export const AdminCreatorContactCard: React.FC<AdminCreatorContactCardProps> = (
       setForm(res.contact);
 
       if (res.cloudSynced) {
-        const msg = `${toastPrefix ?? 'Контакты обновлены'} и синхронизированы в Firebase (${res.contact.shortName}, ${res.contact.telegram}).`;
+        const msg = `${toastPrefix ?? 'Контакты обновлены'} и синхронизированы в Cloudflare D1 (${res.contact.shortName}, ${res.contact.telegram}).`;
         setStatusMsg(msg);
         onNotify?.(msg);
       } else if (res.cloudError) {
         setErrorMsg(res.cloudError);
         onNotify?.(res.cloudError);
       } else {
-        const msg = `${toastPrefix ?? 'Контакты сохранены'} локально (${res.contact.shortName}, ${res.contact.telegram}). Для всех пользователей войдите через Google.`;
+        const msg = `${toastPrefix ?? 'Контакты сохранены'} локально (${res.contact.shortName}, ${res.contact.telegram}). Для общей синхронизации войдите в Центр.`;
         setStatusMsg(msg);
         onNotify?.(msg);
       }
@@ -182,12 +182,12 @@ export const AdminCreatorContactCard: React.FC<AdminCreatorContactCardProps> = (
                 {isCloudAdmin ? (
                   <>
                     <Cloud className="w-3 h-3" />
-                    <span>Синхронизация Firebase</span>
+                    <span>Синхронизация Cloudflare D1</span>
                   </>
                 ) : (
                   <>
                     <HardDrive className="w-3 h-3" />
-                    <span>Локально (войдите в Google для всех)</span>
+                    <span>Локально (войдите в Центр)</span>
                   </>
                 )}
               </span>

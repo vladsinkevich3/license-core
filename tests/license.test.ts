@@ -101,6 +101,17 @@ import {
   patchLocalLicenseTsStrictCentral,
   patchTguChangeRequestsTs,
 } from '../src/logic/githubRepoSync';
+import {
+  getGoogleAuthErrorDetails,
+  isSignedInAdmin,
+  tryAutoInitFirebase,
+} from '../src/firebase';
+import { normalizeWorkerUrl } from '../src/logic/cloudflareApi';
+import {
+  CLOUDFLARE_D1_SCHEMA_SQL,
+  buildCloudflareWorkerScript,
+  buildWranglerToml,
+} from '../src/logic/cloudflareTemplate';
 
 beforeEach(() => {
   storage.clear();
@@ -406,11 +417,33 @@ export function validateLocal(localRec: any) {
   return true;
 }
 `;
-  const healedLocal1 = patchLocalLicenseTsStrictCentral(brokenLocal, 'ecology');
-  const healedLocal2 = patchLocalLicenseTsStrictCentral(healedLocal1, 'ecology');
+  const healedLocal1 = patchLocalLicenseTsStrictCentral(brokenLocal, 'ecology', {
+    hybridLegacySupport: false,
+  });
+  const healedLocal2 = patchLocalLicenseTsStrictCentral(healedLocal1, 'ecology', {
+    hybridLegacySupport: false,
+  });
   assert.equal(healedLocal1, healedLocal2);
   assert.ok(!healedLocal1.includes("DEMO-1"));
   assert.ok(!healedLocal1.includes('Экологии */;\n    }'));
+
+  // Hybrid mode restores previously cleared BUILT_IN_KEYS cleanly and stays idempotent
+  const restoredEco1 = patchLocalLicenseTsStrictCentral(healedLocal1, 'ecology', {
+    hybridLegacySupport: true,
+  });
+  const restoredEco2 = patchLocalLicenseTsStrictCentral(restoredEco1, 'ecology', {
+    hybridLegacySupport: true,
+  });
+  assert.equal(restoredEco1, restoredEco2);
+  assert.ok(restoredEco1.includes('ECO-EMISSION-PRO-1'));
+
+  const wipedTf = `export interface BuiltInKeyDef { scope: 'cipher' | 'basement'; code: string; hash: string; pairId: string; ownerName: string; }\nexport const BUILT_IN_KEYS: BuiltInKeyDef[] = [] /* очищено: строгая проверка через Единый Центр (thermophysics) */;`;
+  const restoredTf = patchLocalLicenseTsStrictCentral(wipedTf, 'thermophysics', {
+    hybridLegacySupport: true,
+  });
+  assert.ok(restoredTf.includes('CIPHER-DEMO-2026-X1'));
+  assert.ok(restoredTf.includes('BNTU-BASEMENT-PASS-8Z'));
+  assert.ok(!restoredTf.includes('subject:'));
 
   const brokenFb = `
 const LICENSES_COL = 'licenses';
@@ -707,4 +740,117 @@ test('per-user auto-approve and Ecology export fix behave properly', async () =>
   assert.ok(ecoModal.includes('Заявка одобрена автоматически!'));
 });
 
+test('local admin bypass is removed and auth/permission-denied-on-the-service is diagnosed clearly', () => {
+  storage.setItem('unified_local_admin_mode', '1');
+  assert.equal(isSignedInAdmin(null), false);
+  assert.equal(
+    isSignedInAdmin({ email: 'vladsinkevich3@gmail.com', emailVerified: false } as never),
+    false
+  );
+  assert.equal(
+    isSignedInAdmin({ email: 'random@example.com', emailVerified: true } as never),
+    false
+  );
+  assert.equal(
+    isSignedInAdmin({ email: 'vladsinkevich3@gmail.com', emailVerified: true } as never),
+    true
+  );
+
+  tryAutoInitFirebase();
+  assert.equal(storage.getItem('unified_local_admin_mode'), null);
+
+  const diag = getGoogleAuthErrorDetails({
+    code: 'auth/permission-denied-on-the-service',
+    message: 'Firebase: Error (auth/permission-denied-on-the-service.).',
+  });
+  assert.equal(diag.kind, 'permission-denied-on-the-service');
+  assert.equal(diag.code, 'auth/permission-denied-on-the-service');
+  assert.ok(diag.message.includes('auth/permission-denied-on-the-service'));
+});
+
+test('Cloudflare Worker template, D1 schema, and normalizeWorkerUrl are valid', () => {
+  assert.equal(
+    normalizeWorkerUrl('https://license-hub.test.workers.dev/'),
+    'https://license-hub.test.workers.dev'
+  );
+  assert.equal(normalizeWorkerUrl('http://localhost:8787/'), 'http://localhost:8787');
+  assert.throws(() => normalizeWorkerUrl('http://example.com'));
+  assert.throws(() => normalizeWorkerUrl('not-a-url'));
+
+  const workerJs = buildCloudflareWorkerScript();
+  assert.ok(workerJs.includes('/api/auth/setup'));
+  assert.ok(workerJs.includes('/api/auth/login'));
+  assert.ok(workerJs.includes('/api/licenses') || workerJs.includes('\\/api\\/licenses\\/'));
+  assert.ok(workerJs.includes('/api/change-requests'));
+  // Validate JS syntax by stripping ES module export default
+  const runnableBody = workerJs.replace('export default {', 'const _worker = {');
+  assert.doesNotThrow(() => new Function(runnableBody));
+
+  assert.ok(CLOUDFLARE_D1_SCHEMA_SQL.includes('CREATE TABLE IF NOT EXISTS licenses'));
+  assert.ok(CLOUDFLARE_D1_SCHEMA_SQL.includes('CREATE TABLE IF NOT EXISTS change_requests'));
+  assert.ok(buildWranglerToml('my-db').includes('database_name = "my-db"'));
+});
+
+test('GitHub sync injects Cloudflare D1 client + hybrid legacy fallback into firebaseLicense and changeRequests', () => {
+  const legacyFbSample = `
+import { doc, getDoc, updateDoc } from 'firebase/firestore';
+import { db } from '../firebase';
+const LICENSES_COL = 'licenses';
+interface CloudLicenseStateDoc {
+  scope: string;
+  active: boolean;
+  isMaster?: boolean;
+}
+export async function activateLicenseWithCloud(scope: any, rawKey: string) {
+  const trimmed = rawKey.trim().toUpperCase();
+  const keyHash = await hashLicenseKey(trimmed);
+  if (!db) {
+    return activateLicenseLocal(scope, trimmed);
+  }
+  const snap = await getDoc(doc(db, LICENSES_COL, keyHash));
+  if (snap.exists()) {
+    const data = snap.data() as CloudLicenseStateDoc;
+    const isKeyMaster = Boolean(data.isMaster);
+    if (data.scope !== scope && !isKeyMaster) return { success: false };
+    return { success: true };
+  }
+  return activateLicenseLocal(scope, trimmed);
+}
+export async function syncLockToCloud(keyHash: string, locked: boolean) {
+  if (!db) return;
+}
+export function subscribeToActiveLicenseCloud(scope: any, keyHash: string, callbacks: any) {
+  if (!db || !keyHash) return () => {};
+  return () => {};
+}
+`;
+  const patched1 = patchFirebaseLicenseTsStrictCentral(legacyFbSample, 'ecology', {
+    workerUrl: 'https://hub.example.workers.dev',
+    hybridLegacySupport: true,
+  });
+  const patched2 = patchFirebaseLicenseTsStrictCentral(patched1, 'ecology', {
+    workerUrl: 'https://hub.example.workers.dev',
+    hybridLegacySupport: true,
+  });
+  assert.equal(patched1, patched2);
+  assert.ok(patched1.includes('CENTRAL_CLOUDFLARE_CLIENT_V1'));
+  assert.ok(patched1.includes('CENTRAL_CF_ACTIVATE_PROBE_V1'));
+  assert.ok(patched1.includes('CENTRAL_CF_SUB_POLL_V1'));
+  assert.ok(patched1.includes('CENTRAL_CF_CLIENT_UPDATE_V1'));
+  assert.ok(patched1.includes('KNOWN_LEGACY_KEY_HASHES'));
+  assert.ok(patched1.includes('https://hub.example.workers.dev'));
+
+  const ecoCr = buildEcologyChangeRequestsLogicTs({
+    workerUrl: 'https://hub.example.workers.dev',
+  });
+  assert.ok(ecoCr.includes('/api/change-requests'));
+  assert.ok(ecoCr.includes('https://hub.example.workers.dev'));
+
+  const tguCr = patchTguChangeRequestsTs(
+    `import { setDoc } from 'firebase/firestore';\nconst payload: Record<string, unknown> = { status: 'new' };\ntry {\n  await setDoc(doc(db, CHANGE_REQUESTS_COL, id), payload);\n} catch {}`,
+    { workerUrl: 'https://hub.example.workers.dev' }
+  );
+  assert.ok(tguCr.includes('CENTRAL_CF_TGU_CR_V1'));
+  assert.ok(tguCr.includes('/api/change-requests'));
+});
 

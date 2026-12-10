@@ -1,0 +1,5 @@
+{
+  "provider": "cloudflare-d1",
+  "workerUrl": "",
+  "hybridLegacySupport": true
+}

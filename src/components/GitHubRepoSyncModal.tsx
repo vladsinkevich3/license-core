@@ -22,6 +22,7 @@ import {
 } from 'lucide-react';
 import { GithubIcon } from './GithubIcon';
 import { getCurrentFirebaseConfig } from '../firebase';
+import { getConfiguredWorkerUrl } from '../logic/cloudflareApi';
 import {
   RepoActionExecutionResult,
   RepoAnalysisResult,
@@ -62,12 +63,15 @@ export const GitHubRepoSyncModal: React.FC<GitHubRepoSyncModalProps> = ({
   const [execResults, setExecResults] = useState<RepoActionExecutionResult[]>([]);
   const [globalError, setGlobalError] = useState<string | null>(null);
   const [customDeleteByRepo, setCustomDeleteByRepo] = useState<Record<string, string>>({});
+  const [workerUrlInput, setWorkerUrlInput] = useState(() => getConfiguredWorkerUrl());
+  const [hybridLegacySupport, setHybridLegacySupport] = useState(true);
 
   useEffect(() => {
     if (!isOpen) return;
     const nextTargets = getRepoTargetsForSync();
     setTargets(nextTargets);
     setSelectedRepos((prev) => (prev.length > 0 ? prev : nextTargets.map((t) => t.repo)));
+    setWorkerUrlInput(getConfiguredWorkerUrl());
     setGlobalError(null);
     setExecResults([]);
   }, [isOpen]);
@@ -116,7 +120,17 @@ export const GitHubRepoSyncModal: React.FC<GitHubRepoSyncModalProps> = ({
     setIsAnalyzing(true);
     try {
       const results = await Promise.all(
-        picked.map((t) => analyzeGitHubRepository(t, hubConfig, githubToken || undefined))
+        picked.map((t) =>
+          analyzeGitHubRepository(
+            t,
+            {
+              workerUrl: workerUrlInput.trim(),
+              firebaseConfig: hubConfig,
+              hybridLegacySupport,
+            },
+            githubToken || undefined
+          )
+        )
       );
       setAnalyses(results);
     } catch (err) {
@@ -220,11 +234,11 @@ export const GitHubRepoSyncModal: React.FC<GitHubRepoSyncModalProps> = ({
             </div>
             <div>
               <h3 id="github-repo-sync-title" className="text-sm font-bold text-white">
-                Автоматическое изменение и удаление файлов в репозиториях GitHub
+                Обновление и синхронизация репозиториев GitHub
               </h3>
               <p className="text-[11px] text-slate-400 mt-0.5">
-                Обновляет <code className="text-sky-300">firebase-applet-config.json</code>,{' '}
-                переводит 3 приложения на строгую проверку через этот Центр, чинит сборку GitHub Pages, заявки на изменения и прямые переходы <code className="text-emerald-300">?autoKey</code>.
+                Записывает <code className="text-sky-300">central-hub-config.json</code>,{' '}
+                подключает все 3 приложения к <strong className="text-slate-200">Cloudflare Workers + D1</strong>, настраивает реакцию на новые и старые ключи, заявки на изменения и переходы <code className="text-emerald-300">?autoKey</code>.
               </p>
             </div>
           </div>
@@ -292,17 +306,57 @@ export const GitHubRepoSyncModal: React.FC<GitHubRepoSyncModalProps> = ({
               );
             })}
           </div>
+          <div className="mt-2 pt-2.5 border-t border-slate-800/80 space-y-2.5">
+            <div className="space-y-1">
+              <label
+                htmlFor="github-sync-worker-url"
+                className="text-[11px] font-semibold text-slate-300 block"
+              >
+                URL вашего Cloudflare Worker (будет записан в <code className="text-sky-300">central-hub-config.json</code>):
+              </label>
+              <input
+                id="github-sync-worker-url"
+                type="url"
+                value={workerUrlInput}
+                onChange={(e) => setWorkerUrlInput(e.target.value)}
+                placeholder="https://license-hub.your-subdomain.workers.dev"
+                className="w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-1.5 text-white font-mono text-[11px] placeholder-slate-500 focus:outline-none focus:border-sky-500"
+              />
+              {!workerUrlInput.trim() && (
+                <p className="text-[10px] text-amber-300">
+                  Укажите адрес Cloudflare Worker перед синхронизацией, чтобы приложения сразу начали проверять лицензии онлайн.
+                </p>
+              )}
+            </div>
+
+            <label className="flex items-start gap-2.5 p-2.5 rounded-xl bg-slate-900/70 border border-slate-800 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={hybridLegacySupport}
+                onChange={(e) => setHybridLegacySupport(e.target.checked)}
+                className="mt-0.5 rounded border-slate-700 bg-slate-950 text-emerald-500"
+              />
+              <div className="text-[11px] leading-snug">
+                <div className="font-semibold text-emerald-300">
+                  Поддерживать старые встроенные ключи (CIPHER / BASEMENT / BNTU / TGU / ECO) + новые (UNI-...)
+                </div>
+                <div className="text-[10px] text-slate-400 mt-0.5">
+                  Приложения сначала проверяют любой ключ в Cloudflare D1 (можно управлять и отключать даже старые ключи), а если старого ключа ещё нет в базе D1 — принимают встроенный ключ как резервный.
+                </div>
+              </div>
+            </label>
+          </div>
         </div>
 
         {/* Шаг 2: Результаты анализа и чекбоксы изменяемых/удаляемых файлов */}
         {analyses.length > 0 && (
           <div className="space-y-3">
-            <div className="flex items-center justify-between text-[11px]">
+            <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
               <span className="font-bold text-white">
                 2. План изменения и удаления файлов ({selectedActionsCount} выбрано):
               </span>
-              <span className="text-slate-400">
-                Проект Firebase: <code className="text-emerald-300">{hubConfig?.projectId || 'локальный'}</code>
+              <span className="text-slate-400 font-mono text-[10px]">
+                Worker: <code className="text-emerald-300">{workerUrlInput.trim() || 'не задан'}</code>
               </span>
             </div>
 

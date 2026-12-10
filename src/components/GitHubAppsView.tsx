@@ -5,7 +5,7 @@
  * - Реестр встроенных и добавленных приложений с GitHub
  * - Форма добавления нового GitHub-приложения с привязкой расчётов
  * - Интерактивный тестер любого ключа
- * - Готовый сниппет для клиентских приложений
+ * - Диагностика Cloudflare Workers + D1 и сниппет интеграции для новых и старых ключей
  */
 
 import React, { useEffect, useMemo, useState } from 'react';
@@ -43,13 +43,13 @@ import {
   saveConnectedGitHubApp,
 } from '../logic/appRegistry';
 import { hashLicenseKey } from '../logic/licenseCore';
-import { saveConnectedAppsCloud } from '../logic/firebaseLicense';
+import { saveConnectedAppsCloudflare } from '../logic/cloudflareHubService';
 import {
-  FirebaseConnectionDiagnostic,
-  getCurrentFirebaseConfig,
-  getLastConnectionDiagnostic,
-  verifyFirestoreConnection,
-} from '../firebase';
+  CloudflareHealthStatus,
+  checkCloudflareHealth,
+  getConfiguredWorkerUrl,
+  getLastCloudflareHealth,
+} from '../logic/cloudflareApi';
 
 interface GitHubAppsViewProps {
   licenses: ManagedLicenseRecord[];
@@ -91,6 +91,10 @@ export const GitHubAppsView: React.FC<GitHubAppsViewProps> = ({
     timestamp: string;
   } | null>(null);
 
+  const [health, setHealth] = useState<CloudflareHealthStatus>(() => getLastCloudflareHealth());
+  const [isCheckingSync, setIsCheckingSync] = useState(false);
+  const [isRepoSyncOpen, setIsRepoSyncOpen] = useState(false);
+
   const handleSimulateCalculation = (app: RegisteredApp, hasAccess: boolean, isMaster: boolean) => {
     if (!hasAccess && !isMaster) {
       setCalcSimulationResult({
@@ -108,33 +112,26 @@ export const GitHubAppsView: React.FC<GitHubAppsViewProps> = ({
       timestamp: new Date().toLocaleTimeString(),
     });
   };
-  const [diagnostic, setDiagnostic] = useState<FirebaseConnectionDiagnostic>(() =>
-    getLastConnectionDiagnostic()
-  );
-  const [isCheckingSync, setIsCheckingSync] = useState(false);
-  const [isRepoSyncOpen, setIsRepoSyncOpen] = useState(false);
 
   useEffect(() => {
     setApps(getAllRegisteredApps());
   }, [licenses]);
 
-  const handleCheckFirestore = async () => {
+  const handleCheckCloudflare = async () => {
     setIsCheckingSync(true);
     try {
-      const result = await verifyFirestoreConnection();
-      setDiagnostic(result);
+      const result = await checkCloudflareHealth();
+      setHealth(result);
     } finally {
       setIsCheckingSync(false);
     }
   };
 
   useEffect(() => {
-    if (diagnostic.configured && diagnostic.status === 'unconfigured') {
-      void handleCheckFirestore();
-    } else if (diagnostic.configured && diagnostic.message.includes('Ожидание')) {
-      void handleCheckFirestore();
+    if (getConfiguredWorkerUrl()) {
+      void handleCheckCloudflare();
     }
-  }, [diagnostic.configured, diagnostic.message, diagnostic.status]);
+  }, []);
 
   const handleOpenAddModal = () => {
     setFormId('');
@@ -167,7 +164,7 @@ export const GitHubAppsView: React.FC<GitHubAppsViewProps> = ({
 
       const updated = getAllRegisteredApps();
       setApps(updated);
-      void saveConnectedAppsCloud(updated);
+      void saveConnectedAppsCloudflare(updated);
       onAppsChanged();
       setIsAddModalOpen(false);
     } catch (err) {
@@ -180,7 +177,7 @@ export const GitHubAppsView: React.FC<GitHubAppsViewProps> = ({
     const updated = getAllRegisteredApps();
     setApps(updated);
     setConfirmDeleteId(null);
-    void saveConnectedAppsCloud(updated);
+    void saveConnectedAppsCloudflare(updated);
     onAppsChanged();
   };
 
@@ -221,74 +218,38 @@ export const GitHubAppsView: React.FC<GitHubAppsViewProps> = ({
   };
 
   const snippetCode = useMemo(() => {
-    const currentConfig = getCurrentFirebaseConfig();
+    const workerUrl = getConfiguredWorkerUrl() || 'https://license-core-api.your-name.workers.dev';
     const targetApp = apps.find((a) => a.id === selectedSnippetAppId) || apps[0];
     const targetSubject = appIdToLegacySubject(targetApp?.id || 'thermophysics');
-    const targetCalc = targetApp?.calculationKeys?.[0] || 'thermophysics_1';
-    const configBlock = currentConfig
-      ? JSON.stringify(
-          {
-            projectId: currentConfig.projectId,
-            apiKey: currentConfig.apiKey,
-            appId: currentConfig.appId,
-            authDomain: currentConfig.authDomain,
-            ...(currentConfig.firestoreDatabaseId
-              ? { firestoreDatabaseId: currentConfig.firestoreDatabaseId }
-              : {}),
-          },
-          null,
-          2
-        )
-      : `{
-  "projectId": "your-firebase-project-id",
-  "apiKey": "AIzaSy...",
-  "appId": "1:...",
-  "authDomain": "your-firebase-project-id.firebaseapp.com"
-}`;
 
-    return `// Сквозная проверка лицензий строго через Единый Центр (без локальных ключей внутри ${targetApp?.githubRepo || targetApp?.id})
-import {
-  initCentralLicenseHub,
-  activateLicenseWithCloud,
-  subscribeActiveLicenseCloud,
-  hasCalculationAccess,
-  submitChangeRequest,
-} from '@vladsinkevich3/license-core';
-
-// 1. Подключаем общий проект Firebase Единого Центра (${currentConfig?.projectId || 'firebase-applet-config.json'})
-// strictCentralOnly: true запрещает брать встроенные ключи из локального кода самого приложения!
-initCentralLicenseHub(${configBlock.replace(/\n/g, '\n')}, { strictCentralOnly: true });
-
-// 2. Активация единого ключа пользователем (SHA-256 -> /licenses/{keyHash})
-const result = await activateLicenseWithCloud(
-  'cipher',
-  userEnteredKey,
-  '${targetSubject}',
-  '${targetApp?.id || 'thermophysics'}'
-);
-
-if (result.success) {
-  // Проверка доступа к конкретному расчёту и мастер-лицензиям
-  const canRun = hasCalculationAccess('${targetCalc}', '${targetSubject}');
-  console.log('Доступ к расчёту ${targetCalc}:', canRun, 'Мастер:', result.isMaster);
+    return `// Сквозная проверка новых и старых лицензий через Cloudflare Workers + D1 (${targetApp?.githubRepo || targetApp?.id})
+// Конфиг central-hub-config.json автоматически синхронизируется мастером репозиториев:
+{
+  "provider": "cloudflare-d1",
+  "workerUrl": "${workerUrl}",
+  "hybridLegacySupport": true
 }
 
-// 3. Живая подписка onSnapshot (мгновенный отзыв ключа, смена расчётов, adminRevision)
-const unsubscribe = subscribeActiveLicenseCloud(
-  '${targetSubject}',
-  (updatedSession) => {
-    console.log('Обновлена ревизия прав:', updatedSession.adminRevision, updatedSession.enabledCalculations);
-  },
-  (reason) => {
-    console.warn('Лицензия отозвана:', reason);
-  }
-);
+// 1. Клиентское приложение при активации ключа сначала обращается к Cloudflare D1:
+const res = await fetch(\`${workerUrl}/api/licenses/\${keyHash}\`);
+// - Если ключ (новый UNI-... или старый CIPHER-/TGU-/ECO-/BNTU-...) найден в D1:
+//   применяются серверные active, enabledCalculations, masterApps, locked и снимки расчётов!
+// - Если ключ не найден в D1 (HTTP 404) и hybridLegacySupport = true:
+//   работает резервная проверка встроенных/старых ключей из локального реестра.
 
-// 4. Отправка заявки на изменение с идентификатором приложения-источника (appId)
-await submitChangeRequest({
-  appId: '${targetApp?.id || 'thermophysics'}',
-  requesterName: 'Иванов И. И.',
-  message: 'Прошу открыть дополнительный расчёт',
+// 2. Во время активной сессии приложение опрашивает ${workerUrl}/api/licenses/:keyHash
+//    и мгновенно применяет отзыв доступа, обновление расчётов и снятие фиксации (${targetSubject}).
+
+// 3. Заявки на изменение отправляются в Единый Центр (D1 change_requests) с поддержкой авто-одобрения:
+await fetch(\`${workerUrl}/api/change-requests\`, {
+  method: 'POST',
+  headers: { 'Content-Type': 'application/json' },
+  body: JSON.stringify({
+    appId: '${targetApp?.id || 'thermophysics'}',
+    keyHash,
+    requesterName: 'Иванов И. И.',
+    message: 'Прошу открыть дополнительный расчёт',
+  }),
 });`;
   }, [apps, selectedSnippetAppId]);
 
@@ -303,7 +264,7 @@ await submitChangeRequest({
 
   return (
     <div className="space-y-6">
-      {/* Заголовок раздела с кнопкой добавления */}
+      {/* Заголовок раздела */}
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 bg-slate-900 border border-slate-800 rounded-2xl p-4 sm:p-5 shadow-sm">
         <div className="space-y-1">
           <div className="flex items-center gap-2">
@@ -313,8 +274,7 @@ await submitChangeRequest({
             </h2>
           </div>
           <p className="text-xs text-slate-400">
-            Здесь регистрируются приложения на GitHub (Теплофизика, Экология, ТГУ и новые проекты), в
-            которых работает единый ключ.
+            Здесь регистрируются приложения на GitHub (Теплофизика, Экология, ТГУ и новые проекты) и синхронизируются с базой Cloudflare D1.
           </p>
         </div>
 
@@ -323,7 +283,7 @@ await submitChangeRequest({
             type="button"
             onClick={() => setIsRepoSyncOpen(true)}
             data-testid="open-github-repo-sync-btn"
-            className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold shadow transition cursor-pointer"
+            className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold shadow transition cursor-pointer whitespace-nowrap shrink-0"
           >
             <FolderGit2 className="w-4 h-4" />
             <span>Изменить / удалить файлы в репозиториях</span>
@@ -333,7 +293,7 @@ await submitChangeRequest({
             type="button"
             onClick={handleOpenAddModal}
             data-testid="add-github-app-btn"
-            className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-gradient-to-r from-sky-600 to-indigo-600 hover:from-sky-500 hover:to-indigo-500 text-white text-xs font-bold shadow transition cursor-pointer"
+            className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-gradient-to-r from-sky-600 to-indigo-600 hover:from-sky-500 hover:to-indigo-500 text-white text-xs font-bold shadow transition cursor-pointer whitespace-nowrap shrink-0"
           >
             <Plus className="w-4 h-4" />
             <span>Подключить приложение с GitHub</span>
@@ -407,7 +367,6 @@ await submitChangeRequest({
                   <p className="text-xs text-slate-300 leading-relaxed">{app.description}</p>
                 )}
 
-                {/* Репозиторий GitHub */}
                 {app.githubRepo && (
                   <div className="text-xs flex items-center gap-1.5 text-slate-400">
                     <GithubIcon className="w-3.5 h-3.5 text-slate-500" />
@@ -423,7 +382,6 @@ await submitChangeRequest({
                   </div>
                 )}
 
-                {/* Связанные расчёты */}
                 <div className="space-y-1 pt-1">
                   <div className="text-[11px] font-semibold text-slate-400 uppercase tracking-wider">
                     Связанные расчёты:
@@ -450,10 +408,9 @@ await submitChangeRequest({
                 </div>
               </div>
 
-              {/* Статус мастер-лицензий для приложения */}
               <div className="pt-3 border-t border-slate-800 text-xs flex items-center justify-between text-slate-400">
                 <span>Мастер-лицензий:</span>
-                <span className="font-bold text-amber-300 font-mono">{masterCount} / 3</span>
+                <span className="font-bold text-amber-300 font-mono tabular-nums">{masterCount} / 3</span>
               </div>
             </div>
           );
@@ -474,13 +431,13 @@ await submitChangeRequest({
             type="text"
             value={testKeyInput}
             onChange={(e) => setTestKeyInput(e.target.value)}
-            placeholder="Введите ключ (UNI-..., TF-..., TGU-...) или хеш..."
+            placeholder="Введите ключ (UNI-..., CIPHER-..., TGU-...) или хеш..."
             className="flex-1 bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-xs text-white font-mono placeholder-slate-500 focus:outline-none focus:border-sky-500"
           />
           <button
             type="button"
             onClick={handleTestKey}
-            className="px-4 py-2 rounded-xl bg-sky-600 hover:bg-sky-500 text-white text-xs font-bold transition cursor-pointer"
+            className="px-4 py-2 rounded-xl bg-sky-600 hover:bg-sky-500 text-white text-xs font-bold transition cursor-pointer whitespace-nowrap shrink-0"
           >
             Проверить доступ
           </button>
@@ -492,7 +449,7 @@ await submitChangeRequest({
               <div className="space-y-1 pb-2 border-b border-slate-800">
                 <div className="flex items-center gap-2">
                   <CheckCircle2 className="w-4 h-4 text-emerald-400" />
-                  <span className="font-bold text-white">Ключ найден в реестре:</span>
+                  <span className="font-bold text-white">Ключ найден в реестре D1:</span>
                   <span className="font-mono text-sky-300 font-bold">
                     {testResult.license.keyCode}
                   </span>
@@ -507,7 +464,7 @@ await submitChangeRequest({
               <div className="flex items-center gap-2 text-amber-300 pb-2 border-b border-slate-800">
                 <AlertTriangle className="w-4 h-4 text-amber-400" />
                 <span>
-                  Ключ не найден в реестре (будет проверен по встроенным и префиксным правилам).
+                  Ключ не найден в базе D1 (в гибридном режиме будет проверен по встроенным и старым правилам).
                 </span>
               </div>
             )}
@@ -567,10 +524,10 @@ await submitChangeRequest({
                         <div className="font-bold text-white">{app.shortTitle}</div>
                         <div className="text-[10px] text-slate-400">
                           {isMaster
-                            ? '👑 Мастер-доступ'
+                            ? 'Мастер-доступ'
                             : hasAccess
-                            ? '✓ Доступ открыт'
-                            : '✗ Нет прав'}
+                            ? 'Доступ открыт'
+                            : 'Нет прав'}
                         </div>
                       </div>
                       <span
@@ -602,81 +559,68 @@ await submitChangeRequest({
         )}
       </div>
 
-      {/* Диагностика сквозной синхронизации Firestore */}
+      {/* Диагностика подключения к Cloudflare Workers + D1 */}
       <div className="bg-slate-900 border border-slate-800 rounded-2xl p-4 sm:p-5 shadow-sm flex flex-col sm:flex-row sm:items-center justify-between gap-3">
         <div className="space-y-1 text-xs">
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             <Cloud className="w-4 h-4 text-sky-400" />
             <span className="font-bold text-white">
-              Статус сквозной синхронизации с Firestore:
+              Статус сквозной синхронизации Cloudflare Workers + D1:
             </span>
             <span
               className={`px-2 py-0.5 rounded font-semibold ${
-                diagnostic.status === 'connected'
+                health.status === 'connected'
                   ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/30'
-                  : diagnostic.status === 'permission-denied'
-                  ? 'bg-rose-500/15 text-rose-300 border border-rose-500/30'
-                  : 'bg-amber-500/15 text-amber-300 border border-amber-500/30'
+                  : health.status === 'needs_setup'
+                  ? 'bg-amber-500/15 text-amber-300 border border-amber-500/30'
+                  : 'bg-rose-500/15 text-rose-300 border border-rose-500/30'
               }`}
             >
-              {diagnostic.status === 'connected'
-                ? `Активна (${diagnostic.projectId})`
-                : diagnostic.status === 'permission-denied'
-                ? 'Ошибка прав доступа'
-                : diagnostic.configured
-                ? 'Автономный кеш / проверка'
-                : 'Локальный режим (Firebase не подключён)'}
+              {health.status === 'connected'
+                ? 'Активно'
+                : health.status === 'needs_setup'
+                ? 'Требуется пароль администратора'
+                : health.configured
+                ? 'Не отвечает / ошибка'
+                : 'Worker не подключён'}
             </span>
           </div>
           <p className="text-[11px] text-slate-400">
-            {diagnostic.message}{' '}
-            {diagnostic.hostname && (
+            {health.message}{' '}
+            {health.workerUrl && (
               <>
-                Текущий домен: <code className="text-sky-300 font-mono">{diagnostic.hostname}</code>
+                Endpoint: <code className="text-sky-300 font-mono">{health.workerUrl}</code>
               </>
             )}
           </p>
         </div>
         <button
           type="button"
-          onClick={handleCheckFirestore}
-          disabled={isCheckingSync}
+          onClick={handleCheckCloudflare}
+          disabled={isCheckingSync || !health.configured}
           className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-medium cursor-pointer shrink-0 disabled:opacity-50"
         >
           <RefreshCw className={`w-3.5 h-3.5 ${isCheckingSync ? 'animate-spin' : ''}`} />
-          <span>{isCheckingSync ? 'Проверка...' : 'Проверить Firestore'}</span>
+          <span>{isCheckingSync ? 'Проверка...' : 'Проверить Worker'}</span>
         </button>
       </div>
 
-      {/* Интеграционный сниппет для клиентских приложений */}
+      {/* Интеграция новых и старых лицензий */}
       <div className="bg-slate-900 border border-slate-800 rounded-2xl p-5 shadow-sm space-y-4">
         <div className="bg-sky-950/30 border border-sky-500/30 rounded-xl p-4 space-y-2 text-xs">
           <div className="font-bold text-white flex items-center gap-2">
             <KeyRound className="w-4 h-4 text-sky-400" />
-            <span>Как сделать, чтобы 3 приложения проверяли ключи строго здесь, а не брали из себя</span>
+            <span>Как работают новые и старые лицензии во всех 3 приложениях через Cloudflare D1</span>
           </div>
           <ol className="list-decimal list-inside space-y-1 text-slate-300 leading-relaxed">
             <li>
-              Удалите или отключите локальные встроенные списки ключей внутри{' '}
-              <code className="text-sky-300">teplofiz-lock</code>,{' '}
-              <code className="text-sky-300">E-c-o-l-o-g-y-lock</code> и{' '}
-              <code className="text-sky-300">TGU-lock</code> — при вызове{' '}
-              <code className="text-sky-300">initCentralLicenseHub(config, &#123; strictCentralOnly: true &#125;)</code>{' '}
-              fallback на встроенные ключи полностью отключается.
+              Нажмите <b className="text-emerald-300">«Изменить / удалить файлы в репозиториях»</b>, чтобы автоматически записать <code className="text-sky-300">central-hub-config.json</code> и обновить код проверки ключей в <code className="text-sky-300">teplofiz-lock</code>, <code className="text-sky-300">E-c-o-l-o-g-y-lock</code> и <code className="text-sky-300">TGU-lock</code>.
             </li>
             <li>
-              Подставьте в конфиг всех 3 приложений один и тот же проект{' '}
-              <code className="text-sky-300">firebase-applet-config.json</code> (кнопка копирования в настройках Firebase в шапке) и добавьте{' '}
-              <code className="text-sky-300">vladsinkevich3.github.io</code> в Authorized Domains этого проекта.
+              Сначала приложение запрашивает статус ключа в Cloudflare D1 (<code className="text-emerald-300">/api/licenses/:keyHash</code>). Если ключ (новый или старый) найден в D1 — действуют облачные права, мастер-режимы, блокировки и параметры.
             </li>
             <li>
-              В <code className="text-sky-300">teplofiz-lock</code> и{' '}
-              <code className="text-sky-300">E-c-o-l-o-g-y-lock</code> переведите проверку с устаревших полей{' '}
-              <code className="text-slate-200">scope / appDomain</code> на единую функцию{' '}
-              <code className="text-sky-300">activateLicenseWithCloud</code> и подписку{' '}
-              <code className="text-sky-300">subscribeActiveLicenseCloud</code> по полям{' '}
-              <code className="text-emerald-300">enabledCalculations</code> и{' '}
-              <code className="text-amber-300">masterApps</code>.
+              При включённом гибридном режиме (<code className="text-sky-300">hybridLegacySupport: true</code>), если старый встроенный ключ ещё не загружен в D1 (HTTP 404), срабатывает резервная локальная проверка.
             </li>
           </ol>
         </div>
@@ -685,7 +629,7 @@ await submitChangeRequest({
           <div className="flex items-center gap-2">
             <Code2 className="w-4 h-4 text-indigo-400" />
             <h3 className="text-sm font-bold text-white">
-              Интеграция в подключаемые GitHub-приложения (onSnapshot + offline кеш)
+              Схема подключения клиентского приложения к Cloudflare Workers + D1
             </h3>
           </div>
           <div className="flex items-center gap-2">
@@ -832,7 +776,6 @@ await submitChangeRequest({
                 />
               </div>
 
-              {/* Привязка расчётов */}
               <div className="space-y-1.5 pt-1">
                 <label className="text-slate-300 font-medium block">
                   Привязанные расчёты для лицензирования:

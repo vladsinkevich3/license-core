@@ -13,10 +13,12 @@ export * from './logic/creatorSettings';
 export * from './logic/changeRequestsService';
 export * from './logic/firebaseLicense';
 export * from './logic/firebaseMirrors';
+export * from './logic/cloudflareApi';
+export * from './logic/cloudflareHubService';
+export * from './logic/cloudflareTemplate';
 export * from './export/excelExport';
 export { AdminCreatorContactCard } from './components/AdminCreatorContactCard';
 export { LicenseModal } from './components/LicenseModal';
 export { ChangeRequestModal } from './components/ChangeRequestModal';
-export { FirebaseConfigModal } from './components/FirebaseConfigModal';
+export { FirebaseConfigModal, CloudflareConfigModal } from './components/FirebaseConfigModal';
 export { GitHubAppsView } from './components/GitHubAppsView';
-

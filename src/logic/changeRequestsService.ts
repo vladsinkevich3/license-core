@@ -21,6 +21,7 @@ import {
   updateDoc,
   deleteDoc,
   setDoc,
+  writeBatch,
   Timestamp,
 } from 'firebase/firestore';
 import { db, auth, isSignedInAdmin, OperationType, handleFirestoreError } from '../firebase';
@@ -327,9 +328,8 @@ export function subscribeAdminChangeRequestsCloud(
   onError: (err: Error) => void
 ): () => void {
   if (!db || !auth || !isSignedInAdmin(auth.currentUser)) {
-    // В локальном режиме читаем локальные заявки
-    onData(getLocalChangeRequests());
-    return subscribeLocalChangeRequests(onData);
+    onError(new Error('Требуется вход администратора через Google для загрузки заявок из Firestore.'));
+    return () => {};
   }
 
   const database = db;
@@ -444,62 +444,97 @@ export async function updateChangeRequestStatus(
   adminNote = '',
   options?: { reviewedBy?: string; autoApproved?: boolean }
 ): Promise<void> {
-  const now = new Date().toISOString();
-  const reviewer =
-    options?.reviewedBy || auth?.currentUser?.email || auth?.currentUser?.uid || 'admin';
-  const isAuto = Boolean(options?.autoApproved);
-
-  // Локальное обновление
-  const list = getLocalChangeRequests();
-  const idx = list.findIndex((r) => r.id === requestId);
-  if (idx >= 0) {
-    list[idx] = {
-      ...list[idx],
-      status,
-      adminNote: adminNote.trim().slice(0, 500),
-      reviewedAt: now,
-      reviewedBy: reviewer,
-      autoApproved: isAuto,
-      updatedAt: now,
-    };
-    writeLocalChangeRequests(list);
+  if (!db || !auth || !isSignedInAdmin(auth.currentUser)) {
+    throw new Error('Для управления заявками выполните вход администратора через Google.');
   }
 
-  // Облачное обновление
-  if (db && auth && isSignedInAdmin(auth.currentUser)) {
-    const cleanAdminNote = adminNote.trim().slice(0, 500);
-    try {
-      await updateDoc(doc(db, CHANGE_REQUESTS_COL, requestId), {
-        status,
-        adminNote: cleanAdminNote,
-        adminComment: cleanAdminNote,
-        reviewedAt: serverTimestamp(),
-        resolvedAt: serverTimestamp(),
-        reviewedBy: reviewer,
-        resolvedBy: reviewer,
-        autoApproved: isAuto,
-        updatedAt: serverTimestamp(),
-      });
-    } catch (err) {
-      handleFirestoreError(err, OperationType.UPDATE, `${CHANGE_REQUESTS_COL}/${requestId}`);
-    }
+  const reviewer =
+    options?.reviewedBy || auth.currentUser?.email || auth.currentUser?.uid || 'admin';
+  const isAuto = Boolean(options?.autoApproved);
+  const cleanAdminNote = adminNote.trim().slice(0, 500);
+
+  try {
+    await updateDoc(doc(db, CHANGE_REQUESTS_COL, requestId), {
+      status,
+      adminNote: cleanAdminNote,
+      adminComment: cleanAdminNote,
+      reviewedAt: serverTimestamp(),
+      resolvedAt: serverTimestamp(),
+      reviewedBy: reviewer,
+      resolvedBy: reviewer,
+      autoApproved: isAuto,
+      updatedAt: serverTimestamp(),
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, `${CHANGE_REQUESTS_COL}/${requestId}`);
   }
 }
 
 /**
- * Удаление заявки
+ * Удаление заявки администратором
  */
 export async function deleteChangeRequest(requestId: string): Promise<void> {
-  // Локальное удаление
-  const list = getLocalChangeRequests().filter((r) => r.id !== requestId);
-  writeLocalChangeRequests(list);
+  if (!db || !auth || !isSignedInAdmin(auth.currentUser)) {
+    throw new Error('Для удаления заявок выполните вход администратора через Google.');
+  }
+  try {
+    await deleteDoc(doc(db, CHANGE_REQUESTS_COL, requestId));
+  } catch (err) {
+    handleFirestoreError(err, OperationType.DELETE, `${CHANGE_REQUESTS_COL}/${requestId}`);
+  }
+}
 
-  // Облачное удаление
-  if (db && auth && isSignedInAdmin(auth.currentUser)) {
+/**
+ * Миграция массива заявок в активную облачную базу Firestore
+ */
+export async function importChangeRequestsIntoPrimaryCloud(
+  records: ChangeRequestRecord[]
+): Promise<{ imported: number }> {
+  if (!db || !auth || !isSignedInAdmin(auth.currentUser)) {
+    throw new Error('Для импорта заявок выполните вход администратора через Google.');
+  }
+  if (records.length === 0) return { imported: 0 };
+
+  let imported = 0;
+  const chunkSize = 150;
+  for (let i = 0; i < records.length; i += chunkSize) {
+    const slice = records.slice(i, i + chunkSize);
+    const batch = writeBatch(db);
+    const now = serverTimestamp();
+
+    for (const r of slice) {
+      const safeId = (r.id || '').replace(/[^a-zA-Z0-9_\-]/g, '_').slice(0, 128);
+      if (!safeId) continue;
+      batch.set(
+        doc(db, CHANGE_REQUESTS_COL, safeId),
+        {
+          id: safeId,
+          appId: (r.appId || 'thermophysics').slice(0, 80),
+          requesterName: (r.requesterName || 'Пользователь').slice(0, 120),
+          telegram: (r.telegram || '').slice(0, 80),
+          phone: (r.phone || '').slice(0, 40),
+          keyHash: r.keyHash || null,
+          keyPreview: r.keyPreview ? r.keyPreview.slice(0, 64) : null,
+          message: (r.message || '').slice(0, 1000),
+          requestedCalculations: Array.isArray(r.requestedCalculations) ? r.requestedCalculations : [],
+          requestedChanges: Array.isArray(r.requestedChanges) ? r.requestedChanges : [],
+          status: normalizeChangeRequestStatus(r.status),
+          adminNote: (r.adminNote || '').slice(0, 500),
+          reviewedBy: r.reviewedBy || null,
+          autoApproved: Boolean(r.autoApproved),
+          updatedAt: now,
+        },
+        { merge: true }
+      );
+      imported++;
+    }
+
     try {
-      await deleteDoc(doc(db, CHANGE_REQUESTS_COL, requestId));
+      await batch.commit();
     } catch (err) {
-      handleFirestoreError(err, OperationType.DELETE, `${CHANGE_REQUESTS_COL}/${requestId}`);
+      handleFirestoreError(err, OperationType.WRITE, CHANGE_REQUESTS_COL);
     }
   }
+
+  return { imported };
 }
