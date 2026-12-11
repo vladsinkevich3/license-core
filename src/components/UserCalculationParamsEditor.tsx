@@ -18,6 +18,11 @@ import {
   Sparkles,
 } from 'lucide-react';
 import { ManagedLicenseRecord } from '../types/licensing';
+import {
+  FIELD_VALUE_OPTIONS,
+  KNOWN_BASEMENT_FIELDS,
+  KNOWN_SNAPSHOT_FIELDS,
+} from '../logic/fieldOptions';
 
 interface UserCalculationParamsEditorProps {
   license: ManagedLicenseRecord;
@@ -138,12 +143,14 @@ export const UserCalculationParamsEditor: React.FC<UserCalculationParamsEditorPr
   );
 
   // Поля добавления нового произвольного параметра
-  const [newSnapKey, setNewSnapKey] = useState('');
+  const [newSnapPresetKey, setNewSnapPresetKey] = useState('fuelCode');
+  const [newSnapKey, setNewSnapKey] = useState('fuelCode');
   const [newSnapType, setNewSnapType] = useState<NewFieldType>('string');
   const [newSnapValue, setNewSnapValue] = useState('');
 
-  const [newBaseKey, setNewBaseKey] = useState('');
-  const [newBaseType, setNewBaseType] = useState<NewFieldType>('string');
+  const [newBasePresetKey, setNewBasePresetKey] = useState('floorAreaM2');
+  const [newBaseKey, setNewBaseKey] = useState('floorAreaM2');
+  const [newBaseType, setNewBaseType] = useState<NewFieldType>('number');
   const [newBaseValue, setNewBaseValue] = useState('');
 
   const [newNestedKey, setNewNestedKey] = useState<Record<string, string>>({});
@@ -214,7 +221,9 @@ export const UserCalculationParamsEditor: React.FC<UserCalculationParamsEditorPr
       ...prev,
       [k]: parseTypedValue(newSnapValue, newSnapType),
     }));
-    setNewSnapKey('');
+    if (newSnapPresetKey === '__custom__') {
+      setNewSnapKey('');
+    }
     setNewSnapValue('');
   };
 
@@ -225,7 +234,9 @@ export const UserCalculationParamsEditor: React.FC<UserCalculationParamsEditorPr
       ...prev,
       [k]: parseTypedValue(newBaseValue, newBaseType),
     }));
-    setNewBaseKey('');
+    if (newBasePresetKey === '__custom__') {
+      setNewBaseKey('');
+    }
     setNewBaseValue('');
   };
 
@@ -427,49 +438,106 @@ export const UserCalculationParamsEditor: React.FC<UserCalculationParamsEditorPr
           </button>
         </div>
 
-        {typeof val === 'boolean' ? (
-          <label className="inline-flex items-center gap-2 text-[11px] text-slate-300 cursor-pointer">
-            <input
-              type="checkbox"
-              checked={val}
-              onChange={(e) => onChangeVal(e.target.checked)}
-              className="rounded border-slate-700 bg-slate-950 text-sky-500"
-            />
-            <span>{val ? 'Включено (true)' : 'Выключено (false)'}</span>
-          </label>
-        ) : typeof val === 'number' ? (
-          <input
-            type="number"
-            step="any"
-            value={Number.isFinite(val) ? val : ''}
-            onChange={(e) => {
-              const raw = e.target.value;
-              const n = raw === '' ? 0 : Number(raw);
-              onChangeVal(Number.isFinite(n) ? n : 0);
-            }}
-            className="w-full bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs text-white font-mono focus:outline-none focus:border-sky-500"
-          />
-        ) : Array.isArray(val) ? (
-          <input
-            type="text"
-            value={JSON.stringify(val)}
-            onChange={(e) => {
-              try {
-                onChangeVal(JSON.parse(e.target.value));
-              } catch {
-                onChangeVal(e.target.value);
+        {(() => {
+          const presetOptions = FIELD_VALUE_OPTIONS[key];
+          if (presetOptions && presetOptions.length > 0) {
+            const currentStr = val === null || val === undefined ? '' : String(val);
+            const matchesPreset = presetOptions.some((o) => o.value === currentStr);
+            const coerceVal = (raw: string) => {
+              if (typeof val === 'number') {
+                const n = Number(raw.replace(',', '.'));
+                return raw !== '' && Number.isFinite(n) ? n : raw;
               }
-            }}
-            className="w-full bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs text-sky-200 font-mono focus:outline-none focus:border-sky-500"
-          />
-        ) : (
-          <input
-            type="text"
-            value={val === null || val === undefined ? '' : String(val)}
-            onChange={(e) => onChangeVal(e.target.value)}
-            className="w-full bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs text-white focus:outline-none focus:border-sky-500"
-          />
-        )}
+              return raw;
+            };
+            return (
+              <div className="space-y-1.5">
+                <select
+                  value={matchesPreset ? currentStr : '__custom__'}
+                  onChange={(e) => {
+                    const next = e.target.value;
+                    if (next !== '__custom__') {
+                      onChangeVal(coerceVal(next));
+                    }
+                  }}
+                  className="w-full bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs text-white focus:outline-none focus:border-sky-500 cursor-pointer"
+                >
+                  {presetOptions.map((opt) => (
+                    <option key={opt.value} value={opt.value}>
+                      {opt.label}
+                    </option>
+                  ))}
+                  <option value="__custom__">Своё значение...</option>
+                </select>
+                {!matchesPreset && (
+                  <input
+                    type="text"
+                    value={currentStr}
+                    onChange={(e) => onChangeVal(coerceVal(e.target.value))}
+                    placeholder="Введите своё значение..."
+                    className="w-full bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs text-white focus:outline-none focus:border-sky-500"
+                  />
+                )}
+              </div>
+            );
+          }
+
+          if (typeof val === 'boolean') {
+            return (
+              <label className="inline-flex items-center gap-2 text-[11px] text-slate-300 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={val}
+                  onChange={(e) => onChangeVal(e.target.checked)}
+                  className="rounded border-slate-700 bg-slate-950 text-sky-500"
+                />
+                <span>{val ? 'Включено (true)' : 'Выключено (false)'}</span>
+              </label>
+            );
+          }
+
+          if (typeof val === 'number') {
+            return (
+              <input
+                type="number"
+                step="any"
+                value={Number.isFinite(val) ? val : ''}
+                onChange={(e) => {
+                  const raw = e.target.value;
+                  const n = raw === '' ? 0 : Number(raw);
+                  onChangeVal(Number.isFinite(n) ? n : 0);
+                }}
+                className="w-full bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs text-white font-mono focus:outline-none focus:border-sky-500"
+              />
+            );
+          }
+
+          if (Array.isArray(val)) {
+            return (
+              <input
+                type="text"
+                value={JSON.stringify(val)}
+                onChange={(e) => {
+                  try {
+                    onChangeVal(JSON.parse(e.target.value));
+                  } catch {
+                    onChangeVal(e.target.value);
+                  }
+                }}
+                className="w-full bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs text-sky-200 font-mono focus:outline-none focus:border-sky-500"
+              />
+            );
+          }
+
+          return (
+            <input
+              type="text"
+              value={val === null || val === undefined ? '' : String(val)}
+              onChange={(e) => onChangeVal(e.target.value)}
+              className="w-full bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs text-white focus:outline-none focus:border-sky-500"
+            />
+          );
+        })()}
       </div>
     );
   };
@@ -631,15 +699,43 @@ export const UserCalculationParamsEditor: React.FC<UserCalculationParamsEditorPr
               </p>
             )}
 
-            {/* Добавить произвольный параметр в cipherSnapshot */}
+            {/* Добавить параметр в cipherSnapshot (выпадающий список + своё поле) */}
             <div className="pt-2 border-t border-slate-800/80 flex flex-wrap items-center gap-1.5">
-              <input
-                type="text"
-                value={newSnapKey}
-                onChange={(e) => setNewSnapKey(e.target.value)}
-                placeholder="Имя параметра (напр. exitGasTempC)"
-                className="flex-1 min-w-[150px] bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1.5 text-[11px] text-white font-mono"
-              />
+              <select
+                value={newSnapPresetKey}
+                onChange={(e) => {
+                  const chosen = e.target.value;
+                  setNewSnapPresetKey(chosen);
+                  if (chosen === '__custom__') {
+                    setNewSnapKey('');
+                    setNewSnapValue('');
+                  } else {
+                    const meta = KNOWN_SNAPSHOT_FIELDS.find((f) => f.key === chosen);
+                    setNewSnapKey(chosen);
+                    setNewSnapType(meta?.defaultType || 'string');
+                    setNewSnapValue(meta?.options?.[0]?.value || '');
+                  }
+                }}
+                className="flex-1 min-w-[170px] bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1.5 text-[11px] text-white cursor-pointer"
+              >
+                {KNOWN_SNAPSHOT_FIELDS.map((f) => (
+                  <option key={f.key} value={f.key}>
+                    {f.label} ({f.key})
+                  </option>
+                ))}
+                <option value="__custom__">Своё поле...</option>
+              </select>
+
+              {newSnapPresetKey === '__custom__' && (
+                <input
+                  type="text"
+                  value={newSnapKey}
+                  onChange={(e) => setNewSnapKey(e.target.value)}
+                  placeholder="Ключ параметра (напр. customField)"
+                  className="flex-1 min-w-[140px] bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1.5 text-[11px] text-white font-mono"
+                />
+              )}
+
               <select
                 value={newSnapType}
                 onChange={(e) => setNewSnapType(e.target.value as NewFieldType)}
@@ -649,13 +745,41 @@ export const UserCalculationParamsEditor: React.FC<UserCalculationParamsEditorPr
                 <option value="number">Число</option>
                 <option value="boolean">Логич. (true/false)</option>
               </select>
-              <input
-                type="text"
-                value={newSnapValue}
-                onChange={(e) => setNewSnapValue(e.target.value)}
-                placeholder="Значение..."
-                className="flex-1 min-w-[120px] bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1.5 text-[11px] text-white"
-              />
+
+              {FIELD_VALUE_OPTIONS[newSnapKey] ? (
+                <select
+                  value={
+                    FIELD_VALUE_OPTIONS[newSnapKey].some((o) => o.value === newSnapValue)
+                      ? newSnapValue
+                      : '__custom_val__'
+                  }
+                  onChange={(e) => {
+                    const v = e.target.value;
+                    if (v === '__custom_val__') setNewSnapValue('');
+                    else setNewSnapValue(v);
+                  }}
+                  className="flex-1 min-w-[150px] bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1.5 text-[11px] text-white cursor-pointer"
+                >
+                  {FIELD_VALUE_OPTIONS[newSnapKey].map((opt) => (
+                    <option key={opt.value} value={opt.value}>
+                      {opt.label}
+                    </option>
+                  ))}
+                  <option value="__custom_val__">Своё значение...</option>
+                </select>
+              ) : null}
+
+              {(!FIELD_VALUE_OPTIONS[newSnapKey] ||
+                !FIELD_VALUE_OPTIONS[newSnapKey].some((o) => o.value === newSnapValue)) && (
+                <input
+                  type="text"
+                  value={newSnapValue}
+                  onChange={(e) => setNewSnapValue(e.target.value)}
+                  placeholder="Значение..."
+                  className="flex-1 min-w-[120px] bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1.5 text-[11px] text-white"
+                />
+              )}
+
               <button
                 type="button"
                 disabled={!newSnapKey.trim()}
@@ -697,13 +821,41 @@ export const UserCalculationParamsEditor: React.FC<UserCalculationParamsEditorPr
             )}
 
             <div className="pt-2 border-t border-slate-800/80 flex flex-wrap items-center gap-1.5">
-              <input
-                type="text"
-                value={newBaseKey}
-                onChange={(e) => setNewBaseKey(e.target.value)}
-                placeholder="Ключ (напр. basementTemp)"
-                className="flex-1 min-w-[150px] bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1.5 text-[11px] text-white font-mono"
-              />
+              <select
+                value={newBasePresetKey}
+                onChange={(e) => {
+                  const chosen = e.target.value;
+                  setNewBasePresetKey(chosen);
+                  if (chosen === '__custom__') {
+                    setNewBaseKey('');
+                    setNewBaseValue('');
+                  } else {
+                    const meta = KNOWN_BASEMENT_FIELDS.find((f) => f.key === chosen);
+                    setNewBaseKey(chosen);
+                    setNewBaseType(meta?.defaultType || 'string');
+                    setNewBaseValue(meta?.options?.[0]?.value || '');
+                  }
+                }}
+                className="flex-1 min-w-[170px] bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1.5 text-[11px] text-white cursor-pointer"
+              >
+                {KNOWN_BASEMENT_FIELDS.map((f) => (
+                  <option key={f.key} value={f.key}>
+                    {f.label} ({f.key})
+                  </option>
+                ))}
+                <option value="__custom__">Своё поле...</option>
+              </select>
+
+              {newBasePresetKey === '__custom__' && (
+                <input
+                  type="text"
+                  value={newBaseKey}
+                  onChange={(e) => setNewBaseKey(e.target.value)}
+                  placeholder="Ключ (напр. basementTemp)"
+                  className="flex-1 min-w-[140px] bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1.5 text-[11px] text-white font-mono"
+                />
+              )}
+
               <select
                 value={newBaseType}
                 onChange={(e) => setNewBaseType(e.target.value as NewFieldType)}
@@ -713,13 +865,41 @@ export const UserCalculationParamsEditor: React.FC<UserCalculationParamsEditorPr
                 <option value="number">Число</option>
                 <option value="boolean">Логич.</option>
               </select>
-              <input
-                type="text"
-                value={newBaseValue}
-                onChange={(e) => setNewBaseValue(e.target.value)}
-                placeholder="Значение..."
-                className="flex-1 min-w-[120px] bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1.5 text-[11px] text-white"
-              />
+
+              {FIELD_VALUE_OPTIONS[newBaseKey] ? (
+                <select
+                  value={
+                    FIELD_VALUE_OPTIONS[newBaseKey].some((o) => o.value === newBaseValue)
+                      ? newBaseValue
+                      : '__custom_val__'
+                  }
+                  onChange={(e) => {
+                    const v = e.target.value;
+                    if (v === '__custom_val__') setNewBaseValue('');
+                    else setNewBaseValue(v);
+                  }}
+                  className="flex-1 min-w-[150px] bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1.5 text-[11px] text-white cursor-pointer"
+                >
+                  {FIELD_VALUE_OPTIONS[newBaseKey].map((opt) => (
+                    <option key={opt.value} value={opt.value}>
+                      {opt.label}
+                    </option>
+                  ))}
+                  <option value="__custom_val__">Своё значение...</option>
+                </select>
+              ) : null}
+
+              {(!FIELD_VALUE_OPTIONS[newBaseKey] ||
+                !FIELD_VALUE_OPTIONS[newBaseKey].some((o) => o.value === newBaseValue)) && (
+                <input
+                  type="text"
+                  value={newBaseValue}
+                  onChange={(e) => setNewBaseValue(e.target.value)}
+                  placeholder="Значение..."
+                  className="flex-1 min-w-[120px] bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1.5 text-[11px] text-white"
+                />
+              )}
+
               <button
                 type="button"
                 disabled={!newBaseKey.trim()}

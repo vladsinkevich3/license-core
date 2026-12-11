@@ -5,6 +5,7 @@
  */
 
 import {
+  ChangeRequestItem,
   ChangeRequestRecord,
   ChangeRequestStatus,
   CreateUnifiedLicenseParams,
@@ -536,7 +537,12 @@ export async function updateChangeRequestStatusCloudflare(
   requestId: string,
   status: ChangeRequestStatus,
   adminNote = '',
-  options?: { reviewedBy?: string; autoApproved?: boolean }
+  options?: {
+    reviewedBy?: string;
+    autoApproved?: boolean;
+    applyChanges?: boolean;
+    requestedChanges?: ChangeRequestItem[];
+  }
 ): Promise<void> {
   await cfAdminFetch(`/api/admin/change-requests/${encodeURIComponent(requestId)}`, {
     method: 'PATCH',
@@ -545,6 +551,10 @@ export async function updateChangeRequestStatusCloudflare(
       adminNote: adminNote.trim().slice(0, 500),
       reviewedBy: options?.reviewedBy || 'admin',
       autoApproved: Boolean(options?.autoApproved),
+      applyChanges: options?.applyChanges !== false,
+      ...(Array.isArray(options?.requestedChanges)
+        ? { requestedChanges: options.requestedChanges }
+        : {}),
     }),
   });
   triggerCloudflareDataRefresh();

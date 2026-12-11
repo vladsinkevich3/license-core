@@ -467,7 +467,7 @@ export function inferEnabledCalculationsFromLegacy(legacy: {
 }
 
 /**
- * Нормализация списка мастер-приложений (максимум по 3 ключа на приложение проверяется отдельно)
+ * Нормализация списка мастер-приложений (количество мастер-лицензий не ограничено)
  */
 export function normalizeMasterApps(
   masterApps?: readonly string[] | null,

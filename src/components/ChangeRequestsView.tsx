@@ -29,22 +29,34 @@ import {
   Tag,
   Zap,
 } from 'lucide-react';
-import { ChangeRequestRecord, ChangeRequestStatus } from '../types/licensing';
+import {
+  ChangeRequestItem,
+  ChangeRequestRecord,
+  ChangeRequestStatus,
+  ManagedLicenseRecord,
+} from '../types/licensing';
 import { getAllRegisteredApps } from '../logic/appRegistry';
 import { getSafeLicenseTelegramUrl, getSafeTelHref } from '../logic/contacts';
+import { FIELD_VALUE_OPTIONS, KNOWN_SNAPSHOT_FIELDS } from '../logic/fieldOptions';
 
 interface ChangeRequestsViewProps {
   requests: ChangeRequestRecord[];
+  licenses?: ManagedLicenseRecord[];
   onUpdateStatus: (
     requestId: string,
     status: ChangeRequestStatus,
-    adminNote: string
+    adminNote: string,
+    options?: {
+      requestedChanges?: ChangeRequestItem[];
+      applyChanges?: boolean;
+    }
   ) => void;
   onDeleteRequest: (requestId: string) => void;
 }
 
 export const ChangeRequestsView: React.FC<ChangeRequestsViewProps> = ({
   requests,
+  licenses = [],
   onUpdateStatus,
   onDeleteRequest,
 }) => {
@@ -56,6 +68,8 @@ export const ChangeRequestsView: React.FC<ChangeRequestsViewProps> = ({
   const [reviewingRequest, setReviewingRequest] = useState<ChangeRequestRecord | null>(null);
   const [reviewAction, setReviewAction] = useState<ChangeRequestStatus>('approved');
   const [adminNoteInput, setAdminNoteInput] = useState('');
+  const [editableChanges, setEditableChanges] = useState<ChangeRequestItem[]>([]);
+  const [applyToLockedCalc, setApplyToLockedCalc] = useState(true);
 
   const registeredApps = useMemo(() => getAllRegisteredApps(), []);
 
@@ -94,16 +108,23 @@ export const ChangeRequestsView: React.FC<ChangeRequestsViewProps> = ({
   const handleOpenReview = (req: ChangeRequestRecord, action: ChangeRequestStatus) => {
     setReviewingRequest(req);
     setReviewAction(action);
+    setEditableChanges(
+      Array.isArray(req.requestedChanges) ? req.requestedChanges.map((c) => ({ ...c })) : []
+    );
+    setApplyToLockedCalc(action === 'approved');
     setAdminNoteInput(
       action === 'approved'
-        ? 'Изменения одобрены и применены в лицензии.'
+        ? 'Изменения одобрены и автоматически применены к зафиксированному расчёту.'
         : 'Запрос отклонён. Пожалуйста, свяжитесь с автором для уточнения.'
     );
   };
 
   const handleConfirmReview = () => {
     if (!reviewingRequest) return;
-    onUpdateStatus(reviewingRequest.id, reviewAction, adminNoteInput);
+    onUpdateStatus(reviewingRequest.id, reviewAction, adminNoteInput, {
+      requestedChanges: editableChanges,
+      applyChanges: reviewAction === 'approved' && applyToLockedCalc,
+    });
     setReviewingRequest(null);
   };
 
@@ -457,6 +478,130 @@ export const ChangeRequestsView: React.FC<ChangeRequestsViewProps> = ({
                 <X className="w-4 h-4" />
               </button>
             </div>
+
+            {reviewAction === 'approved' && (
+              <div className="space-y-3 bg-slate-950/75 border border-slate-800 rounded-xl p-3 text-xs">
+                <label className="flex items-start gap-2 cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={applyToLockedCalc}
+                    onChange={(e) => setApplyToLockedCalc(e.target.checked)}
+                    className="mt-0.5 rounded border-slate-700 bg-slate-900 text-emerald-500"
+                  />
+                  <span className="text-slate-200 leading-snug">
+                    Применить указанные изменения пользователю с сохранением{' '}
+                    <b className="text-amber-300">зафиксированного расчёта</b> (кнопка «Рассчитать» останется нажатой)
+                  </span>
+                </label>
+
+                {reviewingRequest.keyHash && (() => {
+                  const matchedLic = licenses.find((l) => l.keyHash === reviewingRequest.keyHash);
+                  if (!matchedLic) return null;
+                  return (
+                    <div className="text-[11px] text-slate-400 bg-slate-900/90 border border-slate-800 rounded-lg px-2.5 py-2">
+                      Лицензия: <b className="text-white">{matchedLic.ownerName}</b> • текущее превью:{' '}
+                      <span className="font-mono text-sky-300">{matchedLic.rawCipherPreview || 'не задано'}</span>
+                    </div>
+                  );
+                })()}
+
+                {editableChanges.length > 0 && (
+                  <div className="space-y-2">
+                    <div className="text-[11px] font-semibold text-sky-300">
+                      Проверьте или выберите значения из списка перед применением:
+                    </div>
+                    {editableChanges.map((ch, idx) => {
+                      const opts = FIELD_VALUE_OPTIONS[ch.fieldKey] || [];
+                      const knownMatch = opts.some((o) => o.value === ch.targetValue);
+                      return (
+                        <div key={idx} className="bg-slate-900 border border-slate-800 rounded-lg p-2.5 space-y-1.5">
+                          <div className="flex items-center justify-between gap-2">
+                            <select
+                              value={KNOWN_SNAPSHOT_FIELDS.some((f) => f.key === ch.fieldKey) ? ch.fieldKey : ch.fieldKey}
+                              onChange={(e) => {
+                                const fk = e.target.value;
+                                const meta = KNOWN_SNAPSHOT_FIELDS.find((f) => f.key === fk);
+                                setEditableChanges((prev) =>
+                                  prev.map((row, i) =>
+                                    i === idx
+                                      ? { ...row, fieldKey: fk, fieldLabel: meta ? meta.label : row.fieldLabel }
+                                      : row
+                                  )
+                                );
+                              }}
+                              className="bg-slate-950 border border-slate-700 rounded px-2 py-1 text-[11px] text-white"
+                            >
+                              {!KNOWN_SNAPSHOT_FIELDS.some((f) => f.key === ch.fieldKey) && (
+                                <option value={ch.fieldKey}>{ch.fieldLabel || ch.fieldKey}</option>
+                              )}
+                              {KNOWN_SNAPSHOT_FIELDS.map((f) => (
+                                <option key={f.key} value={f.key}>
+                                  {f.label}
+                                </option>
+                              ))}
+                            </select>
+                            {ch.currentValue && (
+                              <span className="text-[10px] text-slate-400 truncate">
+                                Было: {ch.currentValue}
+                              </span>
+                            )}
+                          </div>
+
+                          {opts.length > 0 ? (
+                            <div className="space-y-1">
+                              <select
+                                value={knownMatch ? ch.targetValue : '__custom__'}
+                                onChange={(e) => {
+                                  const v = e.target.value;
+                                  if (v !== '__custom__') {
+                                    setEditableChanges((prev) =>
+                                      prev.map((row, i) => (i === idx ? { ...row, targetValue: v } : row))
+                                    );
+                                  }
+                                }}
+                                className="w-full bg-slate-950 border border-slate-700 rounded px-2.5 py-1.5 text-xs text-emerald-300 font-semibold"
+                              >
+                                {opts.map((opt) => (
+                                  <option key={opt.value} value={opt.value}>
+                                    {opt.label}
+                                  </option>
+                                ))}
+                                <option value="__custom__">Своё значение...</option>
+                              </select>
+                              {!knownMatch && (
+                                <input
+                                  type="text"
+                                  value={ch.targetValue}
+                                  onChange={(e) => {
+                                    const v = e.target.value;
+                                    setEditableChanges((prev) =>
+                                      prev.map((row, i) => (i === idx ? { ...row, targetValue: v } : row))
+                                    );
+                                  }}
+                                  className="w-full bg-slate-950 border border-slate-700 rounded px-2.5 py-1.5 text-xs text-white"
+                                />
+                              )}
+                            </div>
+                          ) : (
+                            <input
+                              type="text"
+                              value={ch.targetValue}
+                              onChange={(e) => {
+                                const v = e.target.value;
+                                setEditableChanges((prev) =>
+                                  prev.map((row, i) => (i === idx ? { ...row, targetValue: v } : row))
+                                );
+                              }}
+                              className="w-full bg-slate-950 border border-slate-700 rounded px-2.5 py-1.5 text-xs text-emerald-300"
+                            />
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            )}
 
             <div className="space-y-2 text-xs">
               <label className="text-slate-300 font-medium block">

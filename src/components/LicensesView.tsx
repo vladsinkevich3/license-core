@@ -708,10 +708,16 @@ export const LicensesView: React.FC<LicensesViewProps> = ({
                               className={`text-[10px] px-2 py-0.5 rounded border font-semibold ${
                                 rec.activated
                                   ? 'bg-emerald-500/10 text-emerald-300 border-emerald-500/30'
+                                  : rec.locked
+                                  ? 'bg-sky-500/10 text-sky-300 border-sky-500/30'
                                   : 'bg-slate-800 text-slate-400 border-slate-700'
                               }`}
                             >
-                              {rec.activated ? 'Активирован' : 'Не вводился'}
+                              {rec.activated
+                                ? 'Активирован'
+                                : rec.locked
+                                ? 'Предзаполнен (ожидает ввода)'
+                                : 'Не вводился'}
                             </span>
                           </div>
 

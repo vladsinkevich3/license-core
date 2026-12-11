@@ -46,12 +46,14 @@ import {
   updateLicensePermissionsAndContactsCloudflare,
 } from './logic/cloudflareHubService';
 import {
+  ChangeRequestItem,
   ChangeRequestRecord,
   ChangeRequestStatus,
   CreateUnifiedLicenseParams,
   EnabledCalculationsMap,
   ManagedLicenseRecord,
 } from './types/licensing';
+import { applyChangeRequestToLicense } from './logic/applyChangeRequest';
 import { getAllRegisteredApps, subscribeConnectedApps } from './logic/appRegistry';
 import { initEnabledMirrorClients } from './logic/firebaseMirrors';
 import {
@@ -352,32 +354,33 @@ export default function App() {
       if (!lic) continue;
       autoProcessedRequestIdsRef.current.add(req.id);
 
-      const wantsUnlock =
-        !req.requestedChanges ||
-        req.requestedChanges.length === 0 ||
-        req.requestedChanges.some((ch) => ch.fieldKey !== 'permissions');
+      const patch = applyChangeRequestToLicense(lic, req, { isAutoApprove: true });
 
       void (async () => {
         try {
           await updateChangeRequestStatusCloudflare(
             req.id,
             'approved',
-            'Автоматический ответ: заявка одобрена автоматически.',
-            { reviewedBy: 'auto_approve', autoApproved: true }
+            'Автоматический ответ: заявка одобрена автоматически и применена к расчёту.',
+            { reviewedBy: 'auto_approve', autoApproved: true, applyChanges: true }
           );
 
-          if (lic.locked && wantsUnlock) {
-            await updateLicenseCalculationParamsCloudflare(lic.keyHash, {
-              rawCipherPreview: lic.rawCipherPreview || '',
-              locked: false,
-              actionLabel: 'Авто-одобрение заявки',
-              details: `Заявка ${req.id} (${req.requesterName}) одобрена автоматически, фиксация снята`,
-              existingAuditLog: lic.auditLog,
-            });
+          await updateLicenseCalculationParamsCloudflare(lic.keyHash, {
+            rawCipherPreview: patch.rawCipherPreview,
+            cipherSnapshot: patch.cipherSnapshot,
+            basementOverrides: patch.basementOverrides,
+            locked: patch.locked,
+            actionLabel: patch.auditEntry.action,
+            details: patch.auditEntry.details,
+            existingAuditLog: lic.auditLog,
+          });
+
+          if (patch.appliedDetails.some((d) => d.startsWith('Доступ к расчётам:'))) {
+            await updateLicenseCalculationsCloudflare(lic.keyHash, patch.enabledCalculations);
           }
 
           showToast(
-            `Заявка ${req.id} (${req.requesterName}) одобрена автоматически!`,
+            `Заявка ${req.id} (${req.requesterName}) одобрена автоматически и применена!`,
             'success'
           );
         } catch (err) {
@@ -393,14 +396,48 @@ export default function App() {
   const handleUpdateChangeRequestStatus = async (
     requestId: string,
     status: ChangeRequestStatus,
-    adminNote: string
+    adminNote: string,
+    options?: {
+      requestedChanges?: ChangeRequestItem[];
+      applyChanges?: boolean;
+    }
   ) => {
     if (!requireCloudSessionOrToast()) return;
     try {
-      await updateChangeRequestStatusCloudflare(requestId, status, adminNote);
+      const req = requests.find((r) => r.id === requestId);
+      const effectiveReq =
+        req && Array.isArray(options?.requestedChanges)
+          ? { ...req, requestedChanges: options.requestedChanges }
+          : req;
+      const shouldApply = status === 'approved' && options?.applyChanges !== false;
+
+      await updateChangeRequestStatusCloudflare(requestId, status, adminNote, {
+        applyChanges: shouldApply,
+        requestedChanges: options?.requestedChanges,
+      });
+
+      if (shouldApply && effectiveReq?.keyHash) {
+        const lic = licenses.find((l) => l.keyHash === effectiveReq.keyHash);
+        if (lic) {
+          const patch = applyChangeRequestToLicense(lic, effectiveReq, { isAutoApprove: false });
+          await updateLicenseCalculationParamsCloudflare(lic.keyHash, {
+            rawCipherPreview: patch.rawCipherPreview,
+            cipherSnapshot: patch.cipherSnapshot,
+            basementOverrides: patch.basementOverrides,
+            locked: patch.locked,
+            actionLabel: patch.auditEntry.action,
+            details: patch.auditEntry.details,
+            existingAuditLog: lic.auditLog,
+          });
+          if (patch.appliedDetails.some((d) => d.startsWith('Доступ к расчётам:'))) {
+            await updateLicenseCalculationsCloudflare(lic.keyHash, patch.enabledCalculations);
+          }
+        }
+      }
+
       showToast(
         status === 'approved'
-          ? 'Заявка пользователя одобрена!'
+          ? 'Заявка одобрена — изменения применены к заблокированному расчёту!'
           : 'Заявка пользователя отклонена.',
         'success'
       );
@@ -801,6 +838,7 @@ export default function App() {
             {activeTab === 'requests' && (
               <ChangeRequestsView
                 requests={requests}
+                licenses={licenses}
                 onUpdateStatus={handleUpdateChangeRequestStatus}
                 onDeleteRequest={handleDeleteChangeRequest}
               />

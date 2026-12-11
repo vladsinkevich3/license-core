@@ -410,7 +410,7 @@ await fetch(\`${workerUrl}/api/change-requests\`, {
 
               <div className="pt-3 border-t border-slate-800 text-xs flex items-center justify-between text-slate-400">
                 <span>Мастер-лицензий:</span>
-                <span className="font-bold text-amber-300 font-mono tabular-nums">{masterCount} / 3</span>
+                <span className="font-bold text-amber-300 font-mono tabular-nums">{masterCount} (безлимит)</span>
               </div>
             </div>
           );
