@@ -851,3 +851,57 @@ export function subscribeToActiveLicenseCloud(scope: any, keyHash: string, callb
   assert.ok(tguCr.includes('/api/change-requests'));
 });
 
+test('applyChangeRequestToLicense applies parameters while keeping calculation locked', async () => {
+  const { applyChangeRequestToLicense } = await import('../src/logic/applyChangeRequest');
+  const dummyLicense: any = {
+    keyHash: 'dummy_hash_1',
+    keyCode: 'UNI-AAAA-BBBB-CCCC',
+    ownerName: 'Иванов И.И.',
+    scope: 'cipher',
+    subject: 'thermophysics',
+    pairId: 'dummy_pair',
+    active: true,
+    activated: true,
+    locked: true,
+    rawCipherPreview: 'Минск - Жилое - 5',
+    cipherSnapshot: {
+      cityCode: 'Г1',
+      buildingType: 'Жилое',
+      floorsCount: 5,
+    },
+    basementOverrides: null,
+    enabledCalculations: { thermophysics_1: true },
+    adminRevision: 1,
+    masterApps: [],
+  };
+
+  const patch = applyChangeRequestToLicense(dummyLicense, {
+    id: 'cr_123',
+    appId: 'thermophysics',
+    requesterName: 'Иванов И.И.',
+    requestedChanges: [
+      { fieldKey: 'cityCode', fieldLabel: 'Город', currentValue: 'Г1', targetValue: 'Г2 (Брест)' },
+      { fieldKey: 'floorsCount', fieldLabel: 'Этажи', currentValue: '5', targetValue: '9' },
+    ],
+  });
+
+  assert.equal(patch.locked, true);
+  assert.equal(patch.adminRevision, 2);
+  assert.equal(patch.cipherSnapshot?.cityCode, 'Г2');
+  assert.equal(patch.cipherSnapshot?.floorsCount, 9);
+  assert.ok(patch.auditEntry.details.includes('Город: Г2'));
+  assert.ok(patch.auditEntry.details.includes('[расчёт зафиксирован]'));
+
+  // Явная разблокировка
+  const unlockPatch = applyChangeRequestToLicense(dummyLicense, {
+    id: 'cr_unlock',
+    appId: 'thermophysics',
+    requesterName: 'Иванов И.И.',
+    requestedChanges: [
+      { fieldKey: 'unlock', fieldLabel: 'Фиксация', targetValue: 'Снять фиксацию' },
+    ],
+  });
+  assert.equal(unlockPatch.locked, false);
+  assert.ok(unlockPatch.auditEntry.details.includes('[фиксация снята]'));
+});
+

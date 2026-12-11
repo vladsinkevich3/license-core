@@ -967,9 +967,13 @@ export default {
       // 4. Public Settings
       if (path === '/api/settings/public' && request.method === 'GET') {
         const rows = await env.DB.prepare('SELECT setting_key, value_json FROM app_settings').all();
-        const out = { creatorContact: null, apps: null };
+        const out = { creatorContact: null, creator_contact: null, apps: null };
         for (const r of rows.results || []) {
-          if (r.setting_key === 'creator_contact') out.creatorContact = safeJsonParse(r.value_json, null);
+          if (r.setting_key === 'creator_contact') {
+            const parsed = safeJsonParse(r.value_json, null);
+            out.creatorContact = parsed;
+            out.creator_contact = parsed;
+          }
           if (r.setting_key === 'github_apps') out.apps = safeJsonParse(r.value_json, null);
         }
         return jsonResponse(request, env, out, 200, true);

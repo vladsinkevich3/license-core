@@ -169,10 +169,15 @@ function buildUpdatedPreview(
  */
 export function applyChangeRequestToLicense(
   license: ManagedLicenseRecord,
-  req: Pick<
-    ChangeRequestRecord,
-    'id' | 'appId' | 'scope' | 'requesterName' | 'requestedChanges' | 'requestedCalculations' | 'message'
-  >,
+  req: {
+    id: string;
+    appId: string;
+    requesterName: string;
+    message?: string;
+    scope?: string;
+    requestedChanges?: ChangeRequestItem[];
+    requestedCalculations?: string[];
+  },
   options?: {
     isAutoApprove?: boolean;
     nowIso?: string;

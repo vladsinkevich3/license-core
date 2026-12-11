@@ -193,6 +193,10 @@ export function getCloudflareAdminSession(): CloudflareAdminSession | null {
   return memorySession;
 }
 
+export function getCloudflareAdminToken(): string | null {
+  return getCloudflareAdminSession()?.token ?? null;
+}
+
 export function isCloudflareAdminAuthenticated(): boolean {
   return Boolean(getCloudflareAdminSession()?.token && getConfiguredWorkerUrl());
 }

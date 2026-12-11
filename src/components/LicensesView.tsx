@@ -52,6 +52,7 @@ import {
 import { getSafeLicenseTelegramUrl, getSafeTelHref } from '../logic/contacts';
 import { exportLicensesToExcel } from '../export/excelExport';
 import { UserCalculationParamsEditor } from './UserCalculationParamsEditor';
+import { getCloudflareAdminToken } from '../logic/cloudflareApi';
 
 function buildAppLaunchUrl(
   baseUrl: string,
@@ -62,7 +63,9 @@ function buildAppLaunchUrl(
   if (!cleanBase) return '#';
   const sep = cleanBase.includes('?') ? '&' : '?';
   const scopePart = scope === 'basement' ? '&scope=basement' : '';
-  return `${cleanBase}${sep}autoKey=${encodeURIComponent(keyCode)}&adminMode=true${scopePart}`;
+  const token = getCloudflareAdminToken();
+  const tokenPart = token ? `&adminToken=${encodeURIComponent(token)}` : '';
+  return `${cleanBase}${sep}autoKey=${encodeURIComponent(keyCode)}&adminMode=true${scopePart}${tokenPart}`;
 }
 
 function formatCipherSummaryFromSnapshot(rec: ManagedLicenseRecord): string {

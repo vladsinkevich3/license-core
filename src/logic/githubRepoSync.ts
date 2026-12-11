@@ -656,7 +656,9 @@ function buildCloudflareClientHelperSnippet(options?: {
   hybridLegacySupport?: boolean;
 }): string {
   const defaultHybrid = options?.hybridLegacySupport !== false ? 'true' : 'false';
-  const fallbackWorkerUrl = (options?.workerUrl || '').trim().replace(/\/+$/, '').replace(/'/g, '');
+  const fallbackWorkerUrl =
+    (options?.workerUrl || '').trim().replace(/\/+$/, '').replace(/'/g, '') ||
+    'https://license-core-api.vladsinkevich4.workers.dev';
   const legacyHashes = BUILT_IN_KEYS.map((k) => `'${k.hash}'`).join(', ');
   return `
 // CENTRAL_CLOUDFLARE_CLIENT_V1
@@ -693,9 +695,15 @@ function getCentralCloudflareConfig(): { workerUrl: string; hybridLegacySupport:
     }
   }
   const rawUrl =
-    typeof cfg?.workerUrl === 'string' && cfg.workerUrl.trim()
+    (typeof cfg?.workerUrl === 'string' && cfg.workerUrl.trim()
       ? cfg.workerUrl.trim().replace(/\\/+$/, '')
-      : '${fallbackWorkerUrl}';
+      : '') ||
+    (typeof import.meta !== 'undefined' &&
+    typeof (import.meta as any).env?.VITE_CLOUDFLARE_WORKER_URL === 'string' &&
+    (import.meta as any).env.VITE_CLOUDFLARE_WORKER_URL.trim()
+      ? (import.meta as any).env.VITE_CLOUDFLARE_WORKER_URL.trim().replace(/\\/+$/, '')
+      : '') ||
+    '${fallbackWorkerUrl}';
   const hybridLegacySupport =
     typeof cfg?.hybridLegacySupport === 'boolean'
       ? cfg.hybridLegacySupport
@@ -707,6 +715,13 @@ function getCentralCloudflareConfig(): { workerUrl: string; hybridLegacySupport:
 const CF_ADMIN_TOKEN_STORAGE_KEY = 'cf_hub_admin_token_v1';
 let _cfAdminToken: string | null = (() => {
   try {
+    if (typeof window !== 'undefined') {
+      const qToken = new URLSearchParams(window.location.search).get('adminToken');
+      if (qToken) {
+        sessionStorage.setItem(CF_ADMIN_TOKEN_STORAGE_KEY, qToken);
+        return qToken;
+      }
+    }
     return typeof sessionStorage !== 'undefined'
       ? sessionStorage.getItem(CF_ADMIN_TOKEN_STORAGE_KEY)
       : null;
@@ -1322,12 +1337,12 @@ function patchSyncAndParamsForCloudflare(next: string): string {
       if (syncBody.includes('safePreview') && !syncBody.includes('CENTRAL_CF_CLIENT_UPDATE_V1')) {
         syncBody = syncBody.replace(
           /(const safePreview\s*=\s*\([^)]*\)[^;]*;)/,
-          `$1\n\n  // CENTRAL_CF_CLIENT_UPDATE_V1: сохранение блокировки расчёта в Cloudflare D1\n  const _cfSyncCfg = getCentralCloudflareConfig();\n  if (_cfSyncCfg.workerUrl && keyHash) {\n    const cfPayload: Record<string, unknown> = {\n      locked: true,\n      rawCipherPreview: safePreview,\n      ...(scope === 'cipher'\n        ? { cipherSnapshot: cleanSnapshot }\n        : { basementOverrides: cleanSnapshot }),\n    };\n    const cfOk = await postCloudflareClientUpdate(keyHash, cfPayload);\n    if (cfOk || !db) return;\n  }`
+          `$1\n\n  // CENTRAL_CF_CLIENT_UPDATE_V1: сохранение блокировки расчёта в Cloudflare D1\n  const _cfSyncCfg = getCentralCloudflareConfig();\n  const _cfEffectiveHash = (typeof keyHash !== 'undefined' && keyHash) || (typeof getActiveKeyHash === 'function' ? getActiveKeyHash(scope) : '') || '';\n  if (_cfSyncCfg.workerUrl && _cfEffectiveHash) {\n    const cfPayload: Record<string, unknown> = {\n      locked: true,\n      rawCipherPreview: safePreview,\n      ...(scope === 'cipher'\n        ? { cipherSnapshot: cleanSnapshot }\n        : { basementOverrides: cleanSnapshot }),\n    };\n    const cfOk = await postCloudflareClientUpdate(_cfEffectiveHash, cfPayload);\n    if (cfOk || !db) return;\n  }`
         );
       } else if (!syncBody.includes('CENTRAL_CF_CLIENT_UPDATE_V1')) {
         const sigEnd = syncBody.indexOf('{');
         if (sigEnd !== -1) {
-          syncBody = `${syncBody.slice(0, sigEnd + 1)}\n  // CENTRAL_CF_CLIENT_UPDATE_V1\n  if (getCentralCloudflareConfig().workerUrl && typeof keyHash !== 'undefined' && keyHash) {\n    const cfOk = await postCloudflareClientUpdate(keyHash, { locked: true });\n    if (cfOk || !db) return;\n  }\n${syncBody.slice(sigEnd + 1)}`;
+          syncBody = `${syncBody.slice(0, sigEnd + 1)}\n  // CENTRAL_CF_CLIENT_UPDATE_V1\n  const _cfSyncCfg = getCentralCloudflareConfig();\n  const _cfEffectiveHash = (typeof keyHash !== 'undefined' && keyHash) || (typeof getActiveKeyHash === 'function' ? getActiveKeyHash(scope) : '') || '';\n  if (_cfSyncCfg.workerUrl && _cfEffectiveHash) {\n    const cfOk = await postCloudflareClientUpdate(_cfEffectiveHash, { locked: true });\n    if (cfOk || !db) return;\n  }\n${syncBody.slice(sigEnd + 1)}`;
         }
       }
 
@@ -1820,6 +1835,18 @@ $1`
         actBody = actBody.replace(
           /await updateDoc\(doc\(db,\s*LICENSES_COL,\s*keyHash\),\s*\{([\s\S]*?)\}\);/,
           `if (_cfOnline) {\n          await postCloudflareClientUpdate(keyHash, { activated: true });\n        } else if (db) {\n          await updateDoc(doc(db, LICENSES_COL, keyHash), {$1});\n        }`
+        );
+
+        // Предотвращаем ложный сброс в catch "Ключ не найден в локальном кеше" при наличии интернета
+        actBody = actBody.replace(
+          /(const\s*\{\s*isOffline\s*\}\s*=\s*isPermissionOrOfflineError\(err\);)/,
+          `$1\n      if (_cfCfg.workerUrl && !_cfSnap) {\n        return {\n          success: false,\n          message: 'Ключ не найден в Едином Центре Лицензий. Проверьте правильность ввода.',\n        };\n      }`
+        );
+
+        // При повторном вводе не-мастер ключа: если расчет зафиксирован в ЕЦУЛ, гарантированно восстанавливаем блокировку
+        actBody = actBody.replace(
+          /if\s*\(\s*data\.locked\s*&&\s*cloudSnap\s*\)\s*\{\s*\n\s*lockCalculation\([^)]+\);\s*\n\s*\}/g,
+          `if (data.locked && !isKeyMaster) {\n        const effectiveSnap = (scope === 'cipher' ? data.cipherSnapshot : data.basementOverrides) || {};\n        lockCalculation(targetScope, effectiveSnap as any, data.rawCipherPreview);\n      }`
         );
       }
 
@@ -2773,6 +2800,45 @@ const ECOLOGY_FIELD_VARIANTS: Record<string, string[]> = {
     'Зона 3: Населённый пункт до 50 тыс. чел. (коэфф. 1.0)',
     'Курортная / рекреационная территория (коэфф. 1.5)',
   ],
+  cityId: [
+    'МНСК (Минск)',
+    'ГМЛ (Гомель)',
+    'БРСТ (Брест)',
+    'ВТБ (Витебск)',
+    'ГРД (Гродно)',
+    'МГЛ (Могилёв)',
+    'ХАБ (Хабаровск)',
+    'МСК (Москва)',
+    'СПБ (Санкт-Петербург)',
+    'БРН (Барановичи)',
+    'ББР (Бобруйск)',
+    'МЗР (Мозырь)',
+    'НВП (Новополоцк)',
+    'ПЛЦ (Полоцк)',
+  ],
+  fuelId: [
+    'gorlovsky_dm — Уголь каменный ДМ',
+    'gorlovsky_ar — Антрацит АР',
+    'donetsk_dr — Уголь ДР',
+    'peat_brick — Торфобрикет (БТ)',
+    'wood_dry — Древесное топливо (щепа / дрова)',
+    'mazut_low — Мазут малосернистый М100',
+    'natural_gas — Природный газ',
+  ],
+  furnaceId: [
+    'ТПР — Пневмомеханическая + неподвижная решётка',
+    'СТР — Слоевая ручная решётка',
+    'ТЦР — Цепная решётка прямого/обратного хода',
+    'КТС — Камерная пылеугольная (сухое шлакоудаление)',
+    'КТЖ — Камерная пылеугольная (жидкое шлакоудаление)',
+    'ГМГ — Газомазутная горелочная топка',
+  ],
+  collectorId: [
+    'ЦН-15 (циклон одиночный)',
+    'ЦН-15-4 (групповой циклон)',
+    'МВ-УО (мокрый золоуловитель)',
+    'ЭГА (электрофильтр)',
+  ],
 };
 
 interface ChangeRequestModalProps {
@@ -3647,11 +3713,11 @@ function getCentralHubWorkerUrl(): string {
   for (const k of Object.keys(CENTRAL_HUB_CONFIG_GLOB)) {
     const mod = CENTRAL_HUB_CONFIG_GLOB[k];
     const candidate = mod && typeof mod === 'object' ? mod.default ?? (mod as unknown as { workerUrl?: string }) : null;
-    if (candidate && typeof candidate === 'object' && typeof candidate.workerUrl === 'string') {
+    if (candidate && typeof candidate === 'object' && typeof candidate.workerUrl === 'string' && candidate.workerUrl.trim()) {
       return candidate.workerUrl.trim().replace(/\\/+$/, '');
     }
   }
-  return '';
+  return 'https://license-core-api.vladsinkevich4.workers.dev';
 }
 `;
     const colAnchor = next.indexOf('const FIRESTORE_SETTINGS_COL');
@@ -3670,11 +3736,12 @@ function getCentralHubWorkerUrl(): string {
   const workerUrl = getCentralHubWorkerUrl();
   if (workerUrl) {
     try {
-      const res = await fetch(\`\${workerUrl}/api/settings/public\`);
+      const res = await fetch(\`\${workerUrl}/api/settings/public\`, { cache: 'no-store' });
       if (res.ok) {
-        const data = (await res.json()) as { creator_contact?: Partial<CreatorContactInfo> };
-        if (data?.creator_contact) {
-          const sanitized = saveLocalCreatorContact(data.creator_contact);
+        const data = (await res.json()) as { creatorContact?: Partial<CreatorContactInfo>; creator_contact?: Partial<CreatorContactInfo> };
+        const contactObj = data?.creatorContact || data?.creator_contact;
+        if (contactObj) {
+          const sanitized = saveLocalCreatorContact(contactObj);
           return sanitized;
         }
       }
@@ -3811,8 +3878,26 @@ const THERMOPHYSICS_FIELD_VARIANTS: Record<string, string[]> = {
     'Новополоцк (t = -26 °C, z = 214 сут, t_от = -2.3 °C)',
     'Солигорск (t = -24 °C, z = 200 сут, t_от = -1.4 °C)',
   ],
+  cityCode: [
+    'Г1 (Минск)',
+    'Г2 (Брест)',
+    'Г3 (Витебск)',
+    'Г4 (Гомель)',
+    'Г5 (Гродно)',
+    'Г6 (Могилёв)',
+    'Г7 (Барановичи)',
+    'Г8 (Бобруйск)',
+    'Г9 (Борисов)',
+    'Г10 (Лида)',
+    'Г11 (Мозырь)',
+    'Г12 (Новополоцк)',
+    'Г13 (Орша)',
+    'Г14 (Пинск)',
+    'Г15 (Полоцк)',
+    'Г16 (Солигорск)',
+  ],
   buildingType: [
-    'Жилое здание (t_в = +18 °C)',
+    'Жилое (t_в = +18 °C)',
     'Гостиница / общежитие (t_в = +18 °C)',
     'Больница / лечебное учреждение (t_в = +20 °C)',
     'Детский ясли-сад (t_в = +20 °C)',
@@ -3820,6 +3905,20 @@ const THERMOPHYSICS_FIELD_VARIANTS: Record<string, string[]> = {
     'Административное здание (t_в = +18 °C)',
     'Торговое предприятие (t_в = +16 °C)',
   ],
+  buildingTypeId: [
+    'Жилое',
+    'Административное',
+    'Общественное',
+    'Школа',
+    'Детский сад',
+    'Больница',
+    'Производственное',
+  ],
+  wallCode: Array.from({ length: 30 }, (_, i) => 'С' + (i + 1)),
+  roofCode: Array.from({ length: 30 }, (_, i) => 'П' + (i + 1)),
+  basementCode: Array.from({ length: 20 }, (_, i) => 'ПТП' + (i + 1)),
+  insulationCode: Array.from({ length: 50 }, (_, i) => 'У' + (i + 1)),
+  windowCode: Array.from({ length: 44 }, (_, i) => 'О' + (i + 1)),
   wallInsulation: [
     'Минераловатные плиты (λ = 0.040 Вт/(м·°C))',
     'Пенополистирол (λ = 0.038 Вт/(м·°C))',
@@ -3842,6 +3941,7 @@ const THERMOPHYSICS_FIELD_VARIANTS: Record<string, string[]> = {
   basementFloorArea: ['120 м²', '180 м²', '240 м²', '320 м²', '450 м²', '600 м²'],
   basementPerimeter: ['12 м', '15 м', '18 м', '24 м', '30 м', '36 м'],
   floorsCount: ['1 этаж', '2 этажа', '3 этажа', '5 этажей', '9 этажей', '12 этажей', '16 этажей'],
+  floors: ['1', '2', '3', '4', '5', '9', '12', '16'],
 };
 `;
     next = next.replace(/(interface\s+ChangeRequestModalProps\s*\{)/, `${variantsDef}\n$1`);
@@ -3905,10 +4005,46 @@ export function patchTguChangeRequestModalTsx(original: string): string {
 // CENTRAL_TGU_VARIANTS_V1: выпадающие списки вариантов для заявок ТГУ
 const TGU_STATIC_FIELD_VARIANTS: Record<string, string[]> = {
   variantNumber: Array.from({ length: 47 }, (_, i) => \`Вариант \${i + 1}\`),
+  boilerId: [
+    'ДЕ-25-14 ГМ',
+    'ДЕ-16-14 ГМ',
+    'ДЕ-10-14 ГМ',
+    'ДЕ-6.5-14 ГМ',
+    'ДЕ-4-14 ГМ',
+    'ДКВР-20-13',
+    'ДКВР-10-13',
+    'ДКВР-6.5-13',
+    'ДКВР-4-13',
+    'КЕ-25-14 С',
+    'КЕ-10-14 С',
+    'КЕ-6.5-14 С',
+    'КЕ-4-14 С',
+  ],
+  fuelCode: [
+    '31 — Природный газ (Саратов — Москва)',
+    '32 — Природный газ (Ставрополь — Москва)',
+    '33 — Природный газ (Дашава — Киев)',
+    '34 — Природный газ (Бухара — Урал)',
+    '35 — Газ Средняя Азия — Центр',
+    '36 — Мазут топочный М40',
+    '37 — Мазут высокосернистый М100',
+    '1 — Донецкий АШ',
+    '2 — Донецкий Т',
+    '3 — Кузнецкий Т',
+    '4 — Печорский Д',
+    '5 — Подмосковный Б2',
+    '6 — Экибастузский СС',
+  ],
+  loadRatio: ['1.0 (100% номинала)', '0.9 (90% нагрузки)', '0.8 (80% нагрузки)', '0.7 (70% нагрузки)', '0.6 (60% нагрузки)'],
+  exitGasTempC: ['130 °C', '135 °C', '140 °C', '145 °C', '150 °C', '155 °C', '160 °C'],
+  coldAirTempC: ['15 °C', '20 °C', '25 °C', '30 °C'],
+  hotAirTempC: ['180 °C', '200 °C', '220 °C', '240 °C'],
+  feedWaterTempC: ['100 °C', '104 °C', '105 °C', '145 °C', '150 °C'],
   steamCapacity: ['4.0 т/ч', '6.5 т/ч', '10.0 т/ч', '16.0 т/ч', '20.0 т/ч', '25.0 т/ч'],
   steamPressure: ['1.3 МПа (13 ата)', '1.4 МПа (14 ата)', '2.4 МПа (24 ата)'],
   feedWaterTemp: ['100 °C', '105 °C', '145 °C', '150 °C'],
   economizerPipeLengthMm: ['1500 мм', '2000 мм', '2500 мм', '3000 мм'],
+  economizerPipesPerRow: ['10 шт.', '12 шт.', '14 шт.', '16 шт.', '18 шт.', '20 шт.'],
   economizerPasses: ['2 хода', '4 хода', '6 ходов'],
 };
 `;
@@ -3950,7 +4086,7 @@ export function patchClientAppTsxAutoKey(original: string, appId: string): strin
     // Разрешаем сохранение через Cloudflare Worker (без Firebase Google Auth), или через Google Auth если используется только Firebase
     next = next.replace(
       /if \(req\.mode === 'cloud' && !isSignedInAdmin\(auth\?\.currentUser\)\) \{\s*\n\s*showToast\('Войдите в Google как администратор[^']*'\);\s*\n\s*return;\s*\n\s*\}/,
-      `if (req.mode === 'cloud' && auth?.app && !isSignedInAdmin(auth?.currentUser)) {
+      `if (req.mode === 'cloud' && !getCentralCloudflareConfig().workerUrl && auth?.app && !isSignedInAdmin(auth?.currentUser)) {
       try {
         const signedUser = await signInAdminWithGoogle();
         if (!isSignedInAdmin(signedUser)) {
@@ -4105,7 +4241,7 @@ export function patchClientAppTsxAutoKey(original: string, appId: string): strin
 
   const handleSaveCentralTguAdminEdit = async () => {
     if (!centralAdminEdit || centralAdminEdit.saving) return;
-    if (auth?.app && !isSignedInAdmin(auth?.currentUser)) {
+    if (!getCentralCloudflareConfig().workerUrl && auth?.app && !isSignedInAdmin(auth?.currentUser)) {
       try {
         const u = await signInAdminWithGoogle();
         if (!isSignedInAdmin(u)) {
@@ -4130,7 +4266,7 @@ export function patchClientAppTsxAutoKey(original: string, appId: string): strin
       showToast(\`Параметры ТГУ сохранены пользователю (\${preview})!\`);
     } catch (err) {
       setCentralAdminEdit((prev) => (prev ? { ...prev, saving: false } : null));
-      showToast(err instanceof Error ? err.message : 'Ошибка сохранения в Firebase.');
+      showToast(err instanceof Error ? err.message : 'Ошибка сохранения параметров расчёта.');
     }
   };
 

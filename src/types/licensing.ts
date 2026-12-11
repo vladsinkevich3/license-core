@@ -103,6 +103,7 @@ export interface ChangeRequestItem {
 export interface ChangeRequestRecord {
   id: string;
   appId: string;
+  scope?: LicenseScope | string;
   requesterName: string;
   telegram?: string;
   phone?: string;
