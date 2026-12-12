@@ -57,6 +57,11 @@ import { applyChangeRequestToLicense } from './logic/applyChangeRequest';
 import { getAllRegisteredApps, subscribeConnectedApps } from './logic/appRegistry';
 import { initEnabledMirrorClients } from './logic/firebaseMirrors';
 import {
+  CreatorContactInfo,
+  getLocalCreatorContact,
+  subscribeCreatorContactChanges,
+} from './logic/creatorSettings';
+import {
   Shield,
   Sparkles,
   CheckCircle2,
@@ -89,6 +94,9 @@ export default function App() {
   const [licenses, setLicenses] = useState<ManagedLicenseRecord[]>([]);
   const [requests, setRequests] = useState<ChangeRequestRecord[]>([]);
   const [registeredApps, setRegisteredApps] = useState(() => getAllRegisteredApps());
+  const [creatorContact, setCreatorContact] = useState<CreatorContactInfo>(() =>
+    getLocalCreatorContact()
+  );
 
   // Модальные окна
   const [isCreateModalOpen, setIsCreateModalOpen] = useState(false);
@@ -145,19 +153,32 @@ export default function App() {
     initEnabledMirrorClients();
   }, []);
 
-  // Слушатель локального реестра подключённых приложений
+  // Слушатель локального реестра подключённых приложений и контактов автора
   useEffect(() => {
-    return subscribeConnectedApps((apps) => {
+    const unsubApps = subscribeConnectedApps((apps) => {
       setRegisteredApps(apps);
     });
+    const unsubContacts = subscribeCreatorContactChanges((next) => {
+      setCreatorContact(next);
+    });
+    return () => {
+      unsubApps();
+      unsubContacts();
+    };
   }, []);
 
   // Загрузка публичных настроек (приложения и контакты автора) из Cloudflare D1 при наличии Worker URL
   useEffect(() => {
     if (!health.configured || !health.ok) return;
-    void fetchPublicSettingsCloudflare().catch(() => {
-      // ignore if settings table empty
-    });
+    void fetchPublicSettingsCloudflare()
+      .then((res) => {
+        if (res.creatorContact) {
+          setCreatorContact(getLocalCreatorContact());
+        }
+      })
+      .catch(() => {
+        // ignore if settings table empty
+      });
   }, [health.configured, health.ok, isCloudAdmin]);
 
   // Строгая облачная подписка на лицензии в Cloudflare D1 (без локального обхода)
@@ -343,6 +364,18 @@ export default function App() {
     const autoCandidates = requests.filter((req) => {
       if (req.status !== 'pending' || !req.keyHash) return false;
       if (autoProcessedRequestIdsRef.current.has(req.id)) return false;
+      const changes = Array.isArray(req.requestedChanges) ? req.requestedChanges : [];
+      const hasCustomProposal = changes.some(
+        (c) =>
+          c.isCustomProposal ||
+          c.fieldKey === 'custom' ||
+          (c.fieldLabel || '').toLowerCase().includes('своё предложение') ||
+          (c.fieldLabel || '').toLowerCase().includes('свое предложение')
+      );
+      if (hasCustomProposal) return false;
+      if (changes.length === 0 && (!req.requestedCalculations || req.requestedCalculations.length === 0)) {
+        return false;
+      }
       const matched = licenses.find((l) => l.keyHash === req.keyHash);
       return Boolean(matched && matched.active && matched.autoApproveChangeRequests);
     });
@@ -891,10 +924,10 @@ export default function App() {
       <footer className="border-t border-slate-800/80 bg-slate-900/60 py-4 text-center text-xs text-slate-500">
         <div className="max-w-7xl mx-auto px-4 flex flex-col sm:flex-row items-center justify-between gap-2">
           <span>
-            Единый Центр Управления Лицензиями • Белорусский национальный технический университет (БНТУ)
+            Единый Центр Управления Лицензиями • {creatorContact.university}
           </span>
           <span className="font-mono text-slate-400">
-            Автор: Синькевич В. А. (@w_e_r_t_y_1)
+            Автор: {creatorContact.shortName} ({creatorContact.telegram})
           </span>
         </div>
       </footer>

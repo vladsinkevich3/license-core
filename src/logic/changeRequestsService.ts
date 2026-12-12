@@ -35,24 +35,40 @@ import { validateLicenseContacts } from './contacts';
 
 export const CHANGEABLE_FIELD_PRESETS: Record<string, ChangeableFieldPreset[]> = {
   thermophysics: [
-    { key: 'cipher', label: 'Шифр задания (вариант)', placeholder: 'Например: МГ-14-3...' },
+    { key: 'cipher', label: 'Шифр задания (вся строка)', placeholder: 'Например: Ж1-Г1-5-С1-П1-ПТП1-У1-О1' },
+    { key: 'buildingTypeId', label: 'Тип здания (Ж / Общ / Пр)', placeholder: 'Выберите тип здания' },
+    { key: 'cityCode', label: 'Город (Г1–Г129)', placeholder: 'Выберите город' },
+    { key: 'floorsCount', label: 'Этажность (1–24)', placeholder: 'Выберите этажность' },
+    { key: 'wallCode', label: 'Наружная стена (С1–С30)', placeholder: 'Выберите вариант стены' },
+    { key: 'roofCode', label: 'Покрытие / кровля (П1–П30)', placeholder: 'Выберите вариант покрытия' },
+    { key: 'basementCode', label: 'Перекрытие над подвалом (ПТП1–ПТП20)', placeholder: 'Выберите перекрытие' },
+    { key: 'insulationCode', label: 'Утеплитель (У1–У50)', placeholder: 'Выберите утеплитель' },
+    { key: 'windowCode', label: 'Окна (О1–О44)', placeholder: 'Выберите оконный блок' },
     { key: 'permissions', label: 'Права на расчёты (ТФ-1 / ТФ-2)', placeholder: 'Открыть Подвал / Шифр' },
     { key: 'unlock', label: 'Сброс фиксации варианта', placeholder: 'Снять фиксацию (разблокировать)' },
-    { key: 'custom', label: 'Другой параметр', placeholder: 'Укажите желаемое значение' },
+    { key: 'custom', label: 'Предложить своё изменение...', placeholder: 'Укажите параметр и желаемое значение' },
   ],
   ecology: [
+    { key: 'cityId', label: 'Город / населённый пункт', placeholder: 'Выберите город' },
+    { key: 'fuelId', label: 'Вид топлива', placeholder: 'Выберите топливо' },
+    { key: 'furnaceId', label: 'Тип топки / горелки', placeholder: 'Выберите топку' },
+    { key: 'collectorId', label: 'Золоуловитель / очистка газов', placeholder: 'Выберите установку очистки' },
+    { key: 'zoneId', label: 'Зона загрязнения (δ)', placeholder: 'Выберите зону' },
+    { key: 'currencyUnit', label: 'Валюта экономического расчёта', placeholder: 'Выберите валюту' },
     { key: 'permissions', label: 'Права на расчёты (ЭКО-1 / ЭКО-2)', placeholder: 'Открыть Выбросы / Рассеивание' },
     { key: 'unlock', label: 'Сброс фиксации варианта', placeholder: 'Снять фиксацию (разблокировать)' },
-    { key: 'custom', label: 'Другой параметр', placeholder: 'Укажите желаемое значение' },
+    { key: 'custom', label: 'Предложить своё изменение...', placeholder: 'Укажите параметр и желаемое значение' },
   ],
   tgu: [
     { key: 'fuelCode', label: 'Шифр топлива (00–46)', placeholder: 'Например: 31 — Природный газ' },
     { key: 'boilerId', label: 'Котлоагрегат', placeholder: 'Например: ДКВР-10-13' },
     { key: 'loadRatio', label: 'Коэффициент нагрузки β', placeholder: 'Например: 0.95' },
     { key: 'exitGasTempC', label: 'Температура уходящих газов ϑух', placeholder: 'Например: 140 °C' },
+    { key: 'economizerPipeLengthMm', label: 'Длина труб экономайзера', placeholder: 'Выберите длину труб' },
+    { key: 'economizerPipesPerRow', label: 'Число труб в ряду экономайзера', placeholder: 'Выберите количество труб' },
     { key: 'permissions', label: 'Права на расчёты (ТГУ)', placeholder: 'Открыть доступ к ТГУ' },
     { key: 'unlock', label: 'Сброс фиксации варианта', placeholder: 'Снять фиксацию (разблокировать)' },
-    { key: 'custom', label: 'Другой параметр', placeholder: 'Укажите желаемое значение' },
+    { key: 'custom', label: 'Предложить своё изменение...', placeholder: 'Укажите параметр и желаемое значение' },
   ],
 };
 
@@ -144,6 +160,7 @@ export function normalizeIncomingChangeRequestDoc(
             : typeof obj.requestedValue === 'string'
             ? obj.requestedValue
             : '',
+        ...(obj.isCustomProposal === true ? { isCustomProposal: true } : {}),
       });
     }
   } else if (Array.isArray(raw.changes)) {
@@ -160,6 +177,7 @@ export function normalizeIncomingChangeRequestDoc(
             : typeof obj.targetValue === 'string'
             ? obj.targetValue
             : '',
+        ...(obj.isCustomProposal === true ? { isCustomProposal: true } : {}),
       });
     }
   }

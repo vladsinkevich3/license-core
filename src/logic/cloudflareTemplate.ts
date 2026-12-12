@@ -21,6 +21,7 @@ CREATE TABLE IF NOT EXISTS licenses (
   raw_cipher_preview TEXT NOT NULL DEFAULT '',
   cipher_snapshot TEXT,
   basement_overrides TEXT,
+  last_app_id TEXT,
   is_master INTEGER NOT NULL DEFAULT 0,
   master_apps TEXT NOT NULL DEFAULT '[]',
   enabled_calculations TEXT NOT NULL DEFAULT '{}',
@@ -228,6 +229,11 @@ async function ensureSchema(db) {
   if (schemaBootstrapped) return;
   for (const sql of SCHEMA_STATEMENTS) {
     await db.prepare(sql).run();
+  }
+  try {
+    await db.prepare('ALTER TABLE licenses ADD COLUMN last_app_id TEXT').run();
+  } catch {
+    // column already exists
   }
   schemaBootstrapped = true;
 }
@@ -480,6 +486,7 @@ function mapPublicLicenseRow(row) {
     rawCipherPreview: row.raw_cipher_preview || '',
     cipherSnapshot: safeJsonParse(row.cipher_snapshot, null),
     basementOverrides: safeJsonParse(row.basement_overrides, null),
+    lastAppId: row.last_app_id || null,
     isMaster: row.is_master === 1,
     masterApps: safeJsonParse(row.master_apps, []),
     enabledCalculations: safeJsonParse(row.enabled_calculations, {}),
@@ -514,6 +521,7 @@ function mapAdminLicenseRow(stateRow, metaRow) {
     rawCipherPreview: stateRow?.raw_cipher_preview || '',
     cipherSnapshot: safeJsonParse(stateRow?.cipher_snapshot, null),
     basementOverrides: safeJsonParse(stateRow?.basement_overrides, null),
+    lastAppId: stateRow?.last_app_id || null,
     notes: metaRow?.notes || '',
     isBuiltIn: metaRow?.is_built_in === 1,
     archived: metaRow?.archived === 1,
@@ -713,6 +721,81 @@ async function applyChangeRequestToLicenseRows(db, keyHash, reqObj, isAutoApprov
       }
     }
 
+    const isEcoWorkerApp =
+      appId === 'ecology' ||
+      'cityId' in workingSnap ||
+      'fuelId' in workingSnap ||
+      'furnaceId' in workingSnap ||
+      'collectorId' in workingSnap;
+
+    if (fk === 'city' || fk === 'cityId') {
+      const cleanCity = extractCodePrefixWorker(targetVal) || targetVal;
+      if (isEcoWorkerApp) {
+        workingSnap.cityId = cleanCity;
+        if ('city' in workingSnap) workingSnap.city = cleanCity;
+        if ('cityCode' in workingSnap) workingSnap.cityCode = cleanCity;
+      } else {
+        workingSnap.cityCode = cleanCity;
+        if ('city' in workingSnap) workingSnap.city = cleanCity;
+      }
+      if (typeof workingSnap.rawCipher === 'string' && workingSnap.rawCipher.trim()) {
+        delete workingSnap.rawCipher;
+      }
+      snapTouched = true;
+      appliedDetails.push((item.fieldLabel || 'Город') + ': ' + cleanCity);
+      continue;
+    }
+
+    if (fk === 'fuel' || fk === 'fuelId') {
+      const cleanFuel = extractCodePrefixWorker(targetVal) || targetVal;
+      workingSnap.fuelId = cleanFuel;
+      if ('fuel' in workingSnap) workingSnap.fuel = cleanFuel;
+      if ('wallCode' in workingSnap && !isEcoWorkerApp) workingSnap.wallCode = cleanFuel;
+      if (typeof workingSnap.rawCipher === 'string' && workingSnap.rawCipher.trim()) {
+        delete workingSnap.rawCipher;
+      }
+      snapTouched = true;
+      appliedDetails.push((item.fieldLabel || 'Топливо') + ': ' + cleanFuel);
+      continue;
+    }
+
+    if (fk === 'furnace' || fk === 'furnaceId') {
+      const cleanFurnace = extractCodePrefixWorker(targetVal) || targetVal;
+      workingSnap.furnaceId = cleanFurnace;
+      if ('furnace' in workingSnap) workingSnap.furnace = cleanFurnace;
+      if ('roofCode' in workingSnap && !isEcoWorkerApp) workingSnap.roofCode = cleanFurnace;
+      if (typeof workingSnap.rawCipher === 'string' && workingSnap.rawCipher.trim()) {
+        delete workingSnap.rawCipher;
+      }
+      snapTouched = true;
+      appliedDetails.push((item.fieldLabel || 'Топка') + ': ' + cleanFurnace);
+      continue;
+    }
+
+    if (fk === 'collector' || fk === 'collectorId') {
+      const cleanCollector = extractCodePrefixWorker(targetVal) || targetVal;
+      workingSnap.collectorId = cleanCollector;
+      if ('collector' in workingSnap) workingSnap.collector = cleanCollector;
+      if ('basementCode' in workingSnap && !isEcoWorkerApp) workingSnap.basementCode = cleanCollector;
+      if (typeof workingSnap.rawCipher === 'string' && workingSnap.rawCipher.trim()) {
+        delete workingSnap.rawCipher;
+      }
+      snapTouched = true;
+      appliedDetails.push((item.fieldLabel || 'Золоуловитель') + ': ' + cleanCollector);
+      continue;
+    }
+
+    if (fk === 'buildingTypeId') {
+      const cleanType = extractCodePrefixWorker(targetVal);
+      workingSnap.buildingType = cleanType || targetVal;
+      if (typeof workingSnap.rawCipher === 'string' && workingSnap.rawCipher.trim()) {
+        delete workingSnap.rawCipher;
+      }
+      snapTouched = true;
+      appliedDetails.push((item.fieldLabel || 'Тип здания') + ': ' + workingSnap.buildingType);
+      continue;
+    }
+
     if (strSnapKeys.has(fk)) {
       const keepRaw = fk === 'studentName' || fk === 'groupName' || fk === 'reviewerName' || fk === 'variantTitle';
       const cleanVal = keepRaw ? targetVal : extractCodePrefixWorker(targetVal);
@@ -824,7 +907,7 @@ async function applyChangeRequestToLicenseRows(db, keyHash, reqObj, isAutoApprov
 
   await db.batch([
     db.prepare(
-      'UPDATE licenses SET activated = ?, activated_at = ?, locked = ?, locked_at = ?, raw_cipher_preview = ?, cipher_snapshot = ?, basement_overrides = ?, enabled_calculations = ?, allowed_modules = ?, admin_revision = ?, updated_at = ? WHERE key_hash = ?'
+      "UPDATE licenses SET activated = ?, activated_at = ?, locked = ?, locked_at = ?, raw_cipher_preview = ?, cipher_snapshot = ?, basement_overrides = ?, last_app_id = COALESCE(NULLIF(last_app_id, ''), ?), enabled_calculations = ?, allowed_modules = ?, admin_revision = ?, updated_at = ? WHERE key_hash = ?"
     ).bind(
       nextActivatedInt,
       nextActivatedAt,
@@ -833,6 +916,7 @@ async function applyChangeRequestToLicenseRows(db, keyHash, reqObj, isAutoApprov
       nextPreview,
       finalSnapJson,
       finalBaseJson,
+      appId || null,
       finalCalcsJson,
       finalModsJson,
       nextRevision,
@@ -1038,10 +1122,15 @@ export default {
               : JSON.stringify(body.basementOverrides)
             : existing.basement_overrides;
 
+        const nextLastAppId =
+          typeof body.lastAppId === 'string' && body.lastAppId.trim()
+            ? body.lastAppId.trim().slice(0, 64)
+            : existing.last_app_id || null;
+
         await env.DB.prepare(
           \`UPDATE licenses SET
             activated = ?, activated_at = ?, locked = ?, locked_at = ?,
-            raw_cipher_preview = ?, cipher_snapshot = ?, basement_overrides = ?, updated_at = ?
+            raw_cipher_preview = ?, cipher_snapshot = ?, basement_overrides = ?, last_app_id = ?, updated_at = ?
           WHERE key_hash = ?\`
         )
           .bind(
@@ -1052,6 +1141,7 @@ export default {
             nextPreview,
             nextCipherSnap,
             nextBasementOv,
+            nextLastAppId,
             now,
             keyHash
           )
@@ -1095,13 +1185,22 @@ export default {
         let reviewedAt = null;
         let pairId = body.pairId ? String(body.pairId).slice(0, 80) : null;
 
+        const hasCustomProposal = requestedChanges.some((c) => {
+          if (!c || typeof c !== 'object') return false;
+          if (c.isCustomProposal === true) return true;
+          const fk = String(c.fieldKey || '').trim();
+          const lbl = String(c.fieldLabel || '').toLowerCase();
+          return fk === 'custom' || lbl.includes('своё предложение') || lbl.includes('свое предложение');
+        });
+        const hasStructuredChange = requestedChanges.length > 0 || requestedCalculations.length > 0;
+
         if (keyHash) {
           const lic = await env.DB.prepare('SELECT active, auto_approve_change_requests, pair_id, locked FROM licenses WHERE key_hash = ?')
             .bind(keyHash)
             .first();
           if (lic) {
             pairId = pairId || lic.pair_id;
-            if (lic.active !== 0 && lic.auto_approve_change_requests === 1) {
+            if (lic.active !== 0 && lic.auto_approve_change_requests === 1 && !hasCustomProposal && hasStructuredChange) {
               status = 'approved';
               autoApproved = 1;
               adminNote = 'Автоматический ответ: заявка одобрена автоматически и применена к расчёту.';
@@ -1514,6 +1613,16 @@ export default {
                 ? 1
                 : 0
               : existingState?.is_master ?? existingMeta?.is_master ?? 0;
+          const nextLastAppId =
+            typeof body.lastAppId === 'string'
+              ? body.lastAppId.trim().slice(0, 64) || null
+              : existingState?.last_app_id ?? null;
+          const nextAdminActivated =
+            existingState?.activated === 1 || nextLocked === 1 || nextCipherSnap !== null || nextBasementOv !== null
+              ? 1
+              : existingState?.activated ?? 0;
+          const nextAdminActivatedAt =
+            existingState?.activated_at || (nextAdminActivated === 1 ? now : null);
           const nextRevision = (existingState?.admin_revision ?? 0) + 1;
 
           stmts.push(
@@ -1542,19 +1651,22 @@ export default {
             ),
             env.DB.prepare(
               \`UPDATE licenses SET
-                active = ?, locked = ?, locked_at = ?, raw_cipher_preview = ?,
-                cipher_snapshot = ?, basement_overrides = ?,
+                active = ?, activated = ?, activated_at = ?, locked = ?, locked_at = ?, raw_cipher_preview = ?,
+                cipher_snapshot = ?, basement_overrides = ?, last_app_id = ?,
                 enabled_calculations = ?, allowed_modules = ?,
                 master_apps = ?, is_master = ?,
                 auto_approve_change_requests = ?, admin_revision = ?, updated_at = ?
               WHERE key_hash = ?\`
             ).bind(
               nextActive,
+              nextAdminActivated,
+              nextAdminActivatedAt,
               nextLocked,
               nextLockedAt,
               nextPreview,
               nextCipherSnap,
               nextBasementOv,
+              nextLastAppId,
               nextCalcsJson,
               nextModsJson,
               nextMasterAppsJson,

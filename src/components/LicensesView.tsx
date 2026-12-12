@@ -118,6 +118,130 @@ function formatBasementSummaryFromOverrides(ov?: Record<string, unknown> | null)
   return keys.length > 0 ? `Доп. параметры (${keys.slice(0, 4).join(', ')})` : '';
 }
 
+function detectAppWithSavedData(
+  rec: ManagedLicenseRecord,
+  launchApps: RegisteredApp[]
+): RegisteredApp | null {
+  if (launchApps.length === 0) return null;
+
+  if (rec.lastAppId) {
+    const byLast = launchApps.find((a) => a.id === rec.lastAppId);
+    if (byLast) return byLast;
+  }
+
+  const snap = rec.cipherSnapshot;
+  if (snap && typeof snap === 'object') {
+    if (
+      snap.fuelCode !== undefined ||
+      snap.boilerId !== undefined ||
+      snap.exitGasTempC !== undefined ||
+      snap.loadRatio !== undefined
+    ) {
+      const tguApp = launchApps.find((a) => a.id === 'tgu');
+      if (tguApp) return tguApp;
+    }
+    if (
+      snap.fuelId !== undefined ||
+      snap.furnaceId !== undefined ||
+      snap.collectorId !== undefined ||
+      snap.cityId !== undefined
+    ) {
+      const ecoApp = launchApps.find((a) => a.id === 'ecology');
+      if (ecoApp) return ecoApp;
+    }
+    if (
+      snap.cityCode !== undefined ||
+      snap.buildingType !== undefined ||
+      snap.buildingTypeId !== undefined ||
+      snap.wallCode !== undefined ||
+      snap.roofCode !== undefined ||
+      snap.basementCode !== undefined
+    ) {
+      const tfApp = launchApps.find((a) => a.id === 'thermophysics');
+      if (tfApp) return tfApp;
+    }
+  }
+
+  const ov = rec.basementOverrides;
+  if (ov && typeof ov === 'object') {
+    if (
+      ov.zoneId !== undefined ||
+      ov.currencyUnit !== undefined ||
+      ov.economicsOverrides !== undefined
+    ) {
+      const ecoApp = launchApps.find((a) => a.id === 'ecology');
+      if (ecoApp) return ecoApp;
+    }
+    if (
+      ov.basementPlan !== undefined ||
+      ov.floorArea !== undefined ||
+      ov.basementHeight !== undefined
+    ) {
+      const tfApp = launchApps.find((a) => a.id === 'thermophysics');
+      if (tfApp) return tfApp;
+    }
+  }
+
+  const preview = (rec.rawCipherPreview || '').trim();
+  if (preview) {
+    if (/кот[её]л|дквр|топливо|β\s*=/i.test(preview)) {
+      const tguApp = launchApps.find((a) => a.id === 'tgu');
+      if (tguApp) return tguApp;
+    }
+    if (/топка|тпр|стр|цн|эко|выброс|зона/i.test(preview)) {
+      const ecoApp = launchApps.find((a) => a.id === 'ecology');
+      if (ecoApp) return ecoApp;
+    }
+    if (/С\d+.*П\d+|ПТП\d+|Г\d+/i.test(preview)) {
+      const tfApp = launchApps.find((a) => a.id === 'thermophysics');
+      if (tfApp) return tfApp;
+    }
+  }
+
+  return null;
+}
+
+function buildStructuredValueChips(rec: ManagedLicenseRecord): Array<{ label: string; value: string }> {
+  const chips: Array<{ label: string; value: string }> = [];
+  const snap = rec.cipherSnapshot;
+  if (snap && typeof snap === 'object') {
+    if (snap.buildingType || snap.buildingTypeId) {
+      chips.push({ label: 'Тип', value: String(snap.buildingType || snap.buildingTypeId) });
+    }
+    if (snap.cityCode || snap.cityId) {
+      chips.push({ label: 'Город', value: String(snap.cityCode || snap.cityId) });
+    }
+    if (snap.floorsCount !== undefined) {
+      chips.push({ label: 'Этажей', value: String(snap.floorsCount) });
+    }
+    if (snap.wallCode) chips.push({ label: 'Стена', value: String(snap.wallCode) });
+    if (snap.roofCode) chips.push({ label: 'Кровля', value: String(snap.roofCode) });
+    if (snap.basementCode) chips.push({ label: 'ПТП', value: String(snap.basementCode) });
+    if (snap.insulationCode) chips.push({ label: 'Утепл.', value: String(snap.insulationCode) });
+    if (snap.windowCode) chips.push({ label: 'Окна', value: String(snap.windowCode) });
+    if (snap.fuelCode) chips.push({ label: 'Топливо', value: String(snap.fuelCode) });
+    if (snap.boilerId) chips.push({ label: 'Котёл', value: String(snap.boilerId) });
+    if (snap.loadRatio !== undefined) chips.push({ label: 'β', value: String(snap.loadRatio) });
+    if (snap.exitGasTempC !== undefined) {
+      chips.push({ label: 'ϑух', value: `${String(snap.exitGasTempC)} °C` });
+    }
+    if (snap.fuelId) chips.push({ label: 'Топливо', value: String(snap.fuelId) });
+    if (snap.furnaceId) chips.push({ label: 'Топка', value: String(snap.furnaceId) });
+    if (snap.collectorId) chips.push({ label: 'Очистка', value: String(snap.collectorId) });
+  }
+  const ov = rec.basementOverrides;
+  if (ov && typeof ov === 'object') {
+    const bp = (ov.basementPlan && typeof ov.basementPlan === 'object'
+      ? ov.basementPlan
+      : ov) as Record<string, unknown>;
+    if (bp.floorArea !== undefined) chips.push({ label: 'Fпол', value: `${bp.floorArea} м²` });
+    if (bp.basementHeight !== undefined) chips.push({ label: 'Hпод', value: `${bp.basementHeight} м` });
+    if (bp.zoneId !== undefined) chips.push({ label: 'Зона', value: String(bp.zoneId) });
+    if (bp.currencyUnit !== undefined) chips.push({ label: 'Валюта', value: String(bp.currencyUnit) });
+  }
+  return chips.slice(0, 10);
+}
+
 interface LicensesViewProps {
   licenses: ManagedLicenseRecord[];
   isCloudAdmin: boolean;
@@ -170,6 +294,7 @@ export const LicensesView: React.FC<LicensesViewProps> = ({
   const [expandedCipherHash, setExpandedCipherHash] = useState<string | null>(null);
   const [editingParamsHash, setEditingParamsHash] = useState<string | null>(null);
   const [unlockingHash, setUnlockingHash] = useState<string | null>(null);
+  const [openPickerHash, setOpenPickerHash] = useState<string | null>(null);
 
   const registeredApps = useMemo(
     () => (propsRegisteredApps && propsRegisteredApps.length > 0 ? propsRegisteredApps : getAllRegisteredApps()),
@@ -661,28 +786,31 @@ export const LicensesView: React.FC<LicensesViewProps> = ({
                 {(() => {
                   const cipherSummary = formatCipherSummaryFromSnapshot(rec);
                   const basementSummary = formatBasementSummaryFromOverrides(rec.basementOverrides);
-                  const hasEnteredValues = Boolean(cipherSummary || basementSummary);
+                  const valueChips = buildStructuredValueChips(rec);
+                  const hasEnteredValues = Boolean(cipherSummary || basementSummary || valueChips.length > 0);
                   const isExpanded = expandedCipherHash === rec.keyHash;
                   const enabledAppsForCard = registeredApps.filter((app) =>
                     hasAnyAccessForApp(rec.enabledCalculations, rec.masterApps, app.id)
                   );
                   const launchApps = enabledAppsForCard.length > 0 ? enabledAppsForCard : registeredApps;
-                  const primaryApp =
+                  const matchedApp = detectAppWithSavedData(rec, launchApps);
+                  const directApp =
+                    matchedApp ||
+                    (launchApps.length === 1 ? launchApps[0] : undefined) ||
                     (selectedAppFilter !== 'all'
                       ? launchApps.find((a) => a.id === selectedAppFilter)
-                      : undefined) ||
-                    launchApps[0] ||
-                    registeredApps[0];
-                  const primaryScope: 'cipher' | 'basement' =
-                    primaryApp?.id === 'thermophysics' &&
+                      : undefined);
+                  const getScopeForApp = (app: RegisteredApp): 'cipher' | 'basement' =>
+                    app.id === 'thermophysics' &&
                     !rec.enabledCalculations?.thermophysics_1 &&
                     Boolean(rec.enabledCalculations?.thermophysics_2)
                       ? 'basement'
-                      : primaryApp?.id === 'ecology' &&
+                      : app.id === 'ecology' &&
                         !rec.enabledCalculations?.ecology_1 &&
                         Boolean(rec.enabledCalculations?.ecology_2)
                       ? 'basement'
                       : 'cipher';
+                  const isPickerOpen = openPickerHash === rec.keyHash;
 
                   return (
                     <div className="pt-2.5 pb-2 space-y-2.5 border-t border-slate-800/80">
@@ -699,12 +827,12 @@ export const LicensesView: React.FC<LicensesViewProps> = ({
                             {rec.locked ? (
                               <span className="inline-flex items-center gap-1.5 text-amber-300">
                                 <Lock className="w-3.5 h-3.5 text-amber-400" />
-                                <span>Шифр / расчёт зафиксирован</span>
+                                <span>Расчёт зафиксирован (кнопка «Рассчитать» нажата)</span>
                               </span>
                             ) : (
                               <span className="inline-flex items-center gap-1.5 text-emerald-300">
                                 <Unlock className="w-3.5 h-3.5 text-emerald-400" />
-                                <span>Не зафиксирован (можно менять)</span>
+                                <span>Не зафиксирован (можно вводить параметры)</span>
                               </span>
                             )}
                             <span
@@ -722,9 +850,14 @@ export const LicensesView: React.FC<LicensesViewProps> = ({
                                 ? 'Предзаполнен (ожидает ввода)'
                                 : 'Не вводился'}
                             </span>
+                            {matchedApp && (
+                              <span className="text-[10px] px-2 py-0.5 rounded bg-indigo-500/10 text-indigo-300 border border-indigo-500/30 font-semibold">
+                                Данные: {matchedApp.shortTitle}
+                              </span>
+                            )}
                           </div>
 
-                          <span className="text-[10px] text-slate-400 font-mono">
+                          <span className="text-[10px] text-slate-400 font-mono tabular-nums">
                             {rec.lockedAt
                               ? `Зафиксирован: ${new Date(rec.lockedAt).toLocaleString('ru-RU')}`
                               : rec.updatedAt
@@ -733,7 +866,7 @@ export const LicensesView: React.FC<LicensesViewProps> = ({
                           </span>
                         </div>
 
-                        <div className="space-y-1 text-xs">
+                        <div className="space-y-1.5 text-xs">
                           <div className="font-mono text-white break-all">
                             {cipherSummary ? (
                               cipherSummary
@@ -743,6 +876,19 @@ export const LicensesView: React.FC<LicensesViewProps> = ({
                               </span>
                             )}
                           </div>
+                          {valueChips.length > 0 && (
+                            <div className="flex flex-wrap gap-1.5 pt-0.5">
+                              {valueChips.map((chip, idx) => (
+                                <span
+                                  key={`${chip.label}_${idx}`}
+                                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-slate-900 border border-slate-800 text-[10px] text-slate-300"
+                                >
+                                  <span className="text-slate-500">{chip.label}:</span>
+                                  <span className="font-mono text-sky-200 tabular-nums">{chip.value}</span>
+                                </span>
+                              ))}
+                            </div>
+                          )}
                           {basementSummary && (
                             <div className="font-mono text-[11px] text-emerald-300 break-all">
                               Доп. расчёт: {basementSummary}
@@ -751,29 +897,81 @@ export const LicensesView: React.FC<LicensesViewProps> = ({
                         </div>
 
                         <div className="flex flex-wrap items-center gap-2 pt-1">
-                          {primaryApp && (
+                          {directApp ? (
                             <a
-                              href={buildAppLaunchUrl(primaryApp.githubUrl, rec.keyCode, primaryScope)}
+                              href={buildAppLaunchUrl(
+                                directApp.githubUrl,
+                                rec.keyCode,
+                                getScopeForApp(directApp)
+                              )}
                               target="_blank"
                               rel="noopener noreferrer"
                               data-testid={`quick-load-self-${rec.keyHash}`}
-                              title={`Открыть «${primaryApp.shortTitle}» с расчётом пользователя (${rec.ownerName}) в режиме редактирования`}
+                              title={`Открыть «${directApp.shortTitle}» с расчётом пользователя (${rec.ownerName})`}
                               className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-sky-600/25 hover:bg-sky-600/40 text-sky-200 border border-sky-500/45 text-xs font-bold transition"
                             >
                               <ExternalLink className="w-3.5 h-3.5" />
-                              <span>
-                                Загрузить себе ({primaryApp.shortTitle})
-                              </span>
+                              <span>Загрузить себе ({directApp.shortTitle})</span>
                             </a>
-                          )}
+                          ) : launchApps.length > 1 ? (
+                            <div className="relative">
+                              <button
+                                type="button"
+                                data-testid={`quick-load-self-${rec.keyHash}`}
+                                onClick={() =>
+                                  setOpenPickerHash((prev) =>
+                                    prev === rec.keyHash ? null : rec.keyHash
+                                  )
+                                }
+                                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-sky-600/25 hover:bg-sky-600/40 text-sky-200 border border-sky-500/45 text-xs font-bold transition cursor-pointer"
+                              >
+                                <ExternalLink className="w-3.5 h-3.5" />
+                                <span>Загрузить себе (выбрать приложение)</span>
+                                <ChevronDown
+                                  className={`w-3.5 h-3.5 transition-transform ${
+                                    isPickerOpen ? 'rotate-180' : ''
+                                  }`}
+                                />
+                              </button>
+                              {isPickerOpen && (
+                                <div className="mt-1.5 flex flex-wrap items-center gap-1.5 bg-slate-900 border border-sky-500/40 rounded-lg p-2">
+                                  <span className="text-[10px] text-slate-400 mr-1">
+                                    Куда перейти:
+                                  </span>
+                                  {launchApps.map((app) => (
+                                    <a
+                                      key={app.id}
+                                      href={buildAppLaunchUrl(
+                                        app.githubUrl,
+                                        rec.keyCode,
+                                        getScopeForApp(app)
+                                      )}
+                                      target="_blank"
+                                      rel="noopener noreferrer"
+                                      onClick={() => setOpenPickerHash(null)}
+                                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-sky-600/20 hover:bg-sky-600/35 text-sky-200 border border-sky-500/35 text-[11px] font-semibold transition"
+                                    >
+                                      <ExternalLink className="w-3 h-3" />
+                                      <span>{app.shortTitle}</span>
+                                    </a>
+                                  ))}
+                                </div>
+                              )}
+                            </div>
+                          ) : null}
 
-                          {launchApps.length > 1 &&
+                          {directApp &&
+                            launchApps.length > 1 &&
                             launchApps
-                              .filter((app) => app.id !== primaryApp?.id)
+                              .filter((app) => app.id !== directApp.id)
                               .map((app) => (
                                 <a
                                   key={app.id}
-                                  href={buildAppLaunchUrl(app.githubUrl, rec.keyCode, 'cipher')}
+                                  href={buildAppLaunchUrl(
+                                    app.githubUrl,
+                                    rec.keyCode,
+                                    getScopeForApp(app)
+                                  )}
                                   target="_blank"
                                   rel="noopener noreferrer"
                                   title={`Открыть расчёт пользователя в «${app.shortTitle}»`}

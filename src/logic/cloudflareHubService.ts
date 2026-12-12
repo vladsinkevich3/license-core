@@ -63,6 +63,7 @@ export async function fetchAdminLicensesCloudflare(): Promise<ManagedLicenseReco
       isMaster: masterApps.length > 0,
       archived: Boolean(rec.archived),
       autoApproveChangeRequests: Boolean(rec.autoApproveChangeRequests),
+      lastAppId: typeof rec.lastAppId === 'string' && rec.lastAppId.trim() ? rec.lastAppId.trim() : null,
       auditLog: Array.isArray(rec.auditLog) ? rec.auditLog : [],
       source: 'cloud',
     };
@@ -449,6 +450,7 @@ export async function updateLicenseCalculationParamsCloudflare(
     rawCipherPreview?: string;
     cipherSnapshot?: Record<string, unknown> | null;
     basementOverrides?: Record<string, unknown> | null;
+    lastAppId?: string | null;
     locked: boolean;
     actionLabel?: string;
     details?: string;
@@ -482,6 +484,7 @@ export async function updateLicenseCalculationParamsCloudflare(
       ...(params.basementOverrides !== undefined
         ? { basementOverrides: params.basementOverrides }
         : {}),
+      ...(params.lastAppId !== undefined ? { lastAppId: params.lastAppId } : {}),
       auditLog: [nextLogEntry, ...prevLog].slice(0, 50),
     }),
   });

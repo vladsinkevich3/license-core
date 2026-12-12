@@ -92,13 +92,18 @@ import {
 import {
   buildEcologyChangeRequestModalTsx,
   buildEcologyChangeRequestsLogicTs,
+  patchClientAdminLicensesTabTsx,
   patchClientAppTsxAutoKey,
+  patchClientCreatorSettingsTs,
   patchClientFirebaseTs,
   patchEcologyAppTsxForChangeRequests,
   patchEcologyEconomicsCalculatorTsx,
   patchEcologyTaskCipherInputTsx,
   patchFirebaseLicenseTsStrictCentral,
   patchLocalLicenseTsStrictCentral,
+  patchTeplofizChangeRequestModalTsx,
+  patchTguAppConfigTs,
+  patchTguChangeRequestModalTsx,
   patchTguChangeRequestsTs,
 } from '../src/logic/githubRepoSync';
 import {
@@ -904,4 +909,239 @@ test('applyChangeRequestToLicense applies parameters while keeping calculation l
   assert.equal(unlockPatch.locked, false);
   assert.ok(unlockPatch.auditEntry.details.includes('[фиксация снята]'));
 });
+
+test('Worker template enforces custom proposal manual review, locked preservation, and last_app_id tracking', () => {
+  const workerJs = buildCloudflareWorkerScript();
+  assert.ok(workerJs.includes('hasCustomProposal'));
+  assert.ok(workerJs.includes('isCustomProposal'));
+  assert.ok(workerJs.includes('shouldKeepLocked'));
+  assert.ok(workerJs.includes('explicitUnlock'));
+  assert.ok(workerJs.includes('last_app_id'));
+  assert.ok(!workerJs.includes('MAX_MASTER_KEYS_PER_APP = 3'));
+});
+
+test('applyChangeRequestToLicense supports Ecology and TGU dropdown targets while preserving locked=true', async () => {
+  const { applyChangeRequestToLicense } = await import('../src/logic/applyChangeRequest');
+
+  const ecoLicense: any = {
+    keyHash: 'eco_hash_1',
+    keyCode: 'UNI-ECOL-1111-2222',
+    ownerName: 'Петров П.П.',
+    scope: 'cipher',
+    subject: 'ecology',
+    pairId: 'eco_pair',
+    active: true,
+    activated: true,
+    locked: true,
+    rawCipherPreview: 'Минск - Газ - ПТГ-60',
+    cipherSnapshot: { city: 'Минск', fuel: 'Газ', furnace: 'ПТГ-60' },
+    basementOverrides: null,
+    enabledCalculations: { ecology_1: true, ecology_2: true },
+    adminRevision: 3,
+    masterApps: [],
+  };
+
+  const ecoPatch = applyChangeRequestToLicense(ecoLicense, {
+    id: 'cr_eco_1',
+    appId: 'ecology',
+    requesterName: 'Петров П.П.',
+    requestedChanges: [
+      { fieldKey: 'city', fieldLabel: 'Город', targetValue: 'Брест' },
+      { fieldKey: 'fuel', fieldLabel: 'Топливо', targetValue: 'Мазут' },
+      { fieldKey: 'furnace', fieldLabel: 'Печь', targetValue: 'ПТГ-80' },
+      { fieldKey: 'collector', fieldLabel: 'Пылеуловитель', targetValue: 'Циклон ЦН-15' },
+    ],
+  });
+  assert.equal(ecoPatch.locked, true);
+  assert.equal(ecoPatch.adminRevision, 4);
+  assert.equal(ecoPatch.cipherSnapshot?.cityId, 'Брест');
+  assert.equal(ecoPatch.cipherSnapshot?.city, 'Брест');
+  assert.equal(ecoPatch.cipherSnapshot?.fuelId, 'Мазут');
+  assert.equal(ecoPatch.cipherSnapshot?.fuel, 'Мазут');
+  assert.equal(ecoPatch.cipherSnapshot?.furnaceId, 'ПТГ-80');
+  assert.equal(ecoPatch.cipherSnapshot?.furnace, 'ПТГ-80');
+  assert.equal(ecoPatch.cipherSnapshot?.collectorId, 'Циклон ЦН-15');
+
+  const tguLicense: any = {
+    keyHash: 'tgu_hash_1',
+    keyCode: 'UNI-TGUU-1111-2222',
+    ownerName: 'Сидоров С.С.',
+    scope: 'cipher',
+    subject: 'tgu',
+    pairId: 'tgu_pair',
+    active: true,
+    activated: true,
+    locked: true,
+    rawCipherPreview: 'Котёл ДКВр-10',
+    cipherSnapshot: { boilerId: 'dkvr-10', fuelCode: 'gas', loadRatio: 0.8 },
+    basementOverrides: null,
+    enabledCalculations: { tgu_1: true },
+    adminRevision: 2,
+    masterApps: [],
+  };
+
+  const tguPatch = applyChangeRequestToLicense(tguLicense, {
+    id: 'cr_tgu_1',
+    appId: 'tgu',
+    requesterName: 'Сидоров С.С.',
+    requestedChanges: [
+      { fieldKey: 'boilerId', fieldLabel: 'Котёл', targetValue: 'ДЕ-25' },
+      { fieldKey: 'fuelCode', fieldLabel: 'Топливо', targetValue: 'Природный газ' },
+      { fieldKey: 'loadRatio', fieldLabel: 'Нагрузка', targetValue: '1.0' },
+    ],
+  });
+  assert.equal(tguPatch.locked, true);
+  assert.equal(tguPatch.cipherSnapshot?.boilerId, 'ДЕ-25');
+  assert.equal(tguPatch.cipherSnapshot?.fuelCode, 'Природный газ');
+  assert.equal(tguPatch.cipherSnapshot?.loadRatio, 1);
+});
+
+test('All client GitHub patchers (AdminTab, CreatorSettings, AppConfig, CR modals, App.tsx) are idempotent and meet requirements', () => {
+  // 1. patchTguAppConfigTs removes 3-master cap
+  const tguCfg = `export const MAX_MASTER_KEYS_PER_APP = 3;\nexport const APP_ID = 'tgu';`;
+  const patchedTguCfg = patchTguAppConfigTs(tguCfg);
+  assert.ok(patchedTguCfg.includes('Number.POSITIVE_INFINITY'));
+  assert.equal(patchTguAppConfigTs(patchedTguCfg), patchedTguCfg);
+
+  // 2. patchClientCreatorSettingsTs adds auto-refresh from ЕЦУЛ & is idempotent
+  const sampleCreator = `export const DEFAULT_CREATOR = { name: 'Автор' };
+export function saveCreatorContactSettings(s: unknown) { return s; }`;
+  const cs1 = patchClientCreatorSettingsTs(sampleCreator);
+  const cs2 = patchClientCreatorSettingsTs(cs1);
+  assert.equal(cs1, cs2);
+  assert.ok(cs1.includes('subscribeCreatorContactAutoRefresh'));
+  assert.ok(cs1.includes('cf_hub_admin_data_refresh'));
+
+  // 3. patchClientAdminLicensesTabTsx connects ECUL, removes 3-master limit, is idempotent
+  const sampleAdminTab = `import React, { useState, useEffect } from 'react';
+import { isSignedInAdmin } from '../firebase';
+const MAX_MASTER_KEYS_PER_APP = 3;
+export const AdminLicensesTab: React.FC = () => {
+  const [fbUser] = useState<any>(null);
+  const [cloudError] = useState<string | null>(null);
+  const [selectedMasters] = useState<string[]>([]);
+  const isCloudAdmin = isSignedInAdmin(fbUser);
+  const limitReached = selectedMasters.length >= MAX_MASTER_KEYS_PER_APP;
+  const handleUnlockSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (verifyAdminPanelPassword(passwordInput)) {
+      setUnlocked(true);
+    }
+  };
+  useEffect(() => {
+    if (!isSignedInAdmin(fbUser)) return;
+  }, [isCloudAdmin, fbUser]);
+  return (
+    <div>
+      {cloudError && <div>{cloudError}</div>}
+      {!isCloudAdmin && <div>Требуется вход</div>}
+      <span>{selectedMasters.length}/{MAX_MASTER_KEYS_PER_APP} (до 3 мастер-ключей)</span>
+    </div>
+  );
+};`;
+  const adm1 = patchClientAdminLicensesTabTsx(sampleAdminTab, 'thermophysics');
+  const adm2 = patchClientAdminLicensesTabTsx(adm1, 'thermophysics');
+  assert.equal(adm1, adm2);
+  assert.ok(adm1.includes('Number.POSITIVE_INFINITY'));
+  assert.ok(adm1.includes('cfAdminSignedIn'));
+  assert.ok(adm1.includes('renderCentralCfAdminBar'));
+  assert.ok(adm1.includes('loginCentralCloudflareAdmin'));
+  assert.ok(adm1.includes('!cfAdminSignedIn && !isSignedInAdmin(fbUser)'));
+  assert.ok(!adm1.includes('(!cfAdminSignedIn && (!cfAdminSignedIn'));
+
+  // 4. patchTeplofizChangeRequestModalTsx adds dropdowns + custom proposal cleanly & idempotently
+  const sampleTeploCrm = `import React, { useState } from 'react';
+interface ChangeRequestModalProps {
+  isOpen: boolean;
+}
+export const ChangeRequestModal: React.FC<ChangeRequestModalProps> = () => {
+  const [rows, setRows] = useState<any[]>([]);
+  const handleSubmit = () => {
+    const clean = rows.map((r, idx) => ({
+      fieldKey: r.fieldKey,
+      requestedValue: r.requestedValue.trim(),
+    }));
+    return clean;
+  };
+  return (
+    <div>
+      {rows.map((row, idx) => (
+        <input type="text" data-testid={\`change-request-value-input-\${idx}\`} value={row.requestedValue} onChange={() => {}} />
+      ))}
+    </div>
+  );
+};`;
+  const teploCrm1 = patchTeplofizChangeRequestModalTsx(sampleTeploCrm);
+  const teploCrm2 = patchTeplofizChangeRequestModalTsx(teploCrm1);
+  assert.equal(teploCrm1, teploCrm2);
+  assert.ok(teploCrm1.includes('THERMOPHYSICS_FIELD_VARIANTS'));
+  assert.ok(teploCrm1.includes('customRowUids'));
+  assert.ok(teploCrm1.includes('Предложить своё изменение...'));
+  assert.equal((teploCrm1.match(/isCustomProposal:/g) || []).length, 3);
+
+  // 5. patchTguChangeRequestModalTsx adds dropdowns + custom proposal cleanly & idempotently
+  const sampleTguCrm = `import React, { useState } from 'react';
+interface ChangeRequestModalProps {
+  isOpen: boolean;
+}
+export const ChangeRequestModal: React.FC<ChangeRequestModalProps> = () => {
+  const [draftFieldKey] = useState('boilerId');
+  const [draftTargetValue, setDraftTargetValue] = useState('');
+  const addItem = () => ({
+    fieldKey: draftFieldKey,
+    targetValue: draftTargetValue.trim(),
+  });
+  return (
+    <div>
+      {(() => {
+        return <input data-testid="change-request-target-value" value={draftTargetValue} onChange={() => {}} />;
+      })()}
+    </div>
+  );
+};`;
+  const tguCrm1 = patchTguChangeRequestModalTsx(sampleTguCrm);
+  const tguCrm2 = patchTguChangeRequestModalTsx(tguCrm1);
+  assert.equal(tguCrm1, tguCrm2);
+  assert.ok(tguCrm1.includes('TGU_STATIC_FIELD_VARIANTS'));
+  assert.ok(tguCrm1.includes('isCustomTargetMode'));
+  assert.ok(tguCrm1.includes('Предложить своё изменение...'));
+  assert.equal((tguCrm1.match(/isCustomProposal:/g) || []).length, 1);
+
+  // 6. Ecology change request modal & logic include full dropdown keys & custom proposals without Firebase text
+  const ecoModal = buildEcologyChangeRequestModalTsx();
+  assert.ok(ecoModal.includes('city: ECO_CITY_VARIANTS'));
+  assert.ok(ecoModal.includes('cityId: ECO_CITY_VARIANTS'));
+  assert.ok(ecoModal.includes('fuel: ECO_FUEL_VARIANTS'));
+  assert.ok(ecoModal.includes('furnace: ECO_FURNACE_VARIANTS'));
+  assert.ok(ecoModal.includes('collector: ECO_COLLECTOR_VARIANTS'));
+  assert.ok(ecoModal.includes('isCustomTargetMode'));
+  assert.ok(ecoModal.includes('Предложить своё изменение...'));
+  assert.ok(!ecoModal.includes('(Firebase)'));
+
+  const ecoLogic = buildEcologyChangeRequestsLogicTs({ workerUrl: 'https://hub.example.workers.dev' });
+  assert.ok(ecoLogic.includes('hasCustomProposal'));
+  assert.ok(ecoLogic.includes('cf_hub_license_updated'));
+
+  // 7. patchClientAppTsxAutoKey for thermophysics & ecology: inline Worker prompt modal, no signInAdminWithGoogle on Worker
+  const sampleClientApp = `import React, { useState, useEffect } from 'react';
+import { subscribeCreatorContactSettings } from './logic/creatorSettings';
+export default function App() {
+  const [cipher, setCipher] = useState<any>({});
+  return <div>App</div>;
+}`;
+  const appTeplo1 = patchClientAppTsxAutoKey(sampleClientApp, 'thermophysics');
+  const appTeplo2 = patchClientAppTsxAutoKey(appTeplo1, 'thermophysics');
+  assert.equal(appTeplo1, appTeplo2);
+  assert.ok(appTeplo1.includes('subscribeCreatorContactAutoRefresh'));
+  assert.ok(appTeplo1.includes('showCfAdminPrompt'));
+  assert.ok(!appTeplo1.includes('window.alert('));
+  assert.ok(!appTeplo1.includes('window.prompt('));
+
+  const appEco1 = patchClientAppTsxAutoKey(sampleClientApp, 'ecology');
+  const appEco2 = patchClientAppTsxAutoKey(appEco1, 'ecology');
+  assert.equal(appEco1, appEco2);
+  assert.ok(appEco1.includes('subscribeCreatorContactAutoRefresh'));
+  assert.ok(appEco1.includes('showCfAdminPrompt'));
+});
+
 

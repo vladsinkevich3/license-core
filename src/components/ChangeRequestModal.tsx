@@ -375,13 +375,15 @@ export const ChangeRequestModal: React.FC<ChangeRequestModalProps> = ({
     if (!targetVal) return null;
     const label =
       draftFieldKey === 'custom'
-        ? draftCustomLabel.trim() || 'Параметр'
+        ? draftCustomLabel.trim() || 'Своё предложение'
         : activePreset?.label || draftFieldKey;
+    const isCustomProposal = isCustomTargetMode || draftFieldKey === 'custom';
     return {
       fieldKey: draftFieldKey || 'custom',
       fieldLabel: label.slice(0, 120),
       currentValue: draftCurrentValue.trim().slice(0, 240),
       targetValue: targetVal.slice(0, 240),
+      ...(isCustomProposal ? { isCustomProposal: true } : {}),
     };
   };
 
@@ -818,6 +820,12 @@ export const ChangeRequestModal: React.FC<ChangeRequestModalProps> = ({
 
                   {draftFieldKey === 'custom' && <div className="hidden sm:block sm:col-span-3" />}
                 </div>
+
+                {(isCustomTargetMode || draftFieldKey === 'custom') && (
+                  <p className="text-[11px] text-amber-300/90 bg-amber-950/35 border border-amber-500/30 rounded-lg px-2.5 py-1.5">
+                    Своё предложение всегда направляется на ручную проверку администратору, даже если для ключа включён авто-ответ.
+                  </p>
+                )}
 
                 <div className="flex justify-end">
                   <button

@@ -502,6 +502,110 @@ function ensureNamedImports(
   return `${importLine}${source}`;
 }
 
+function extractFunctionParamNames(paramsText: string): string[] {
+  const result: string[] = [];
+  let depthParen = 0;
+  let depthAngle = 0;
+  let depthBrace = 0;
+  let depthBracket = 0;
+  let current = '';
+
+  const flush = () => {
+    const cleaned = current.trim();
+    current = '';
+    if (!cleaned) return;
+    const beforeDefault = cleaned.split('=')[0].trim();
+    const beforeType = beforeDefault.split(':')[0].trim().replace(/\?$/, '').replace(/^\.\.\./, '');
+    if (/^[a-zA-Z_$][a-zA-Z0-9_$]*$/.test(beforeType)) {
+      result.push(beforeType);
+    }
+  };
+
+  for (let i = 0; i < paramsText.length; i++) {
+    const ch = paramsText[i];
+    if (ch === '(') depthParen++;
+    else if (ch === ')' && depthParen > 0) depthParen--;
+    else if (ch === '<') depthAngle++;
+    else if (ch === '>' && depthAngle > 0) depthAngle--;
+    else if (ch === '{') depthBrace++;
+    else if (ch === '}' && depthBrace > 0) depthBrace--;
+    else if (ch === '[') depthBracket++;
+    else if (ch === ']' && depthBracket > 0) depthBracket--;
+    else if (ch === ',' && depthParen === 0 && depthAngle === 0 && depthBrace === 0 && depthBracket === 0) {
+      flush();
+      continue;
+    }
+    current += ch;
+  }
+  flush();
+  return result;
+}
+
+function injectOrReplaceFunctionHook(
+  source: string,
+  fnName: string,
+  marker: string,
+  buildHook: (params: string[], body: string) => string
+): string {
+  const sigRegex = new RegExp(`export\\s+(?:async\\s+)?function\\s+${fnName}\\s*\\(`);
+  const match = source.match(sigRegex);
+  if (!match || match.index === undefined) return source;
+
+  const startIdx = match.index;
+  const openParenIdx = source.indexOf('(', startIdx);
+  const closeParenIdx = openParenIdx !== -1 ? findMatchingParen(source, openParenIdx) : -1;
+  if (closeParenIdx === -1) return source;
+
+  const paramsText = source.slice(openParenIdx + 1, closeParenIdx);
+  const params = extractFunctionParamNames(paramsText);
+
+  let braceStart = -1;
+  let angleDepth = 0;
+  for (let i = closeParenIdx + 1; i < source.length; i++) {
+    const ch = source[i];
+    if (ch === '<') angleDepth++;
+    else if (ch === '>' && angleDepth > 0) angleDepth--;
+    else if (ch === '{') {
+      let j = i - 1;
+      while (j > closeParenIdx && /\s/.test(source[j])) j--;
+      if (source[j] === ':' || source[j] === '|') {
+        const typeEnd = findMatchingDelim(source, i, '{', '}');
+        if (typeEnd !== -1) {
+          i = typeEnd;
+          continue;
+        }
+      }
+      braceStart = i;
+      break;
+    }
+  }
+  if (braceStart === -1) return source;
+  const braceEnd = findMatchingDelim(source, braceStart, '{', '}');
+  if (braceEnd === -1) return source;
+
+  const body = source.slice(braceStart + 1, braceEnd);
+  const startMarker = `// ${marker}`;
+  const endMarker = `// END_${marker}`;
+  const hookCode = buildHook(params, body).trim();
+  if (!hookCode) return source;
+
+  const wrappedHook = `\n  ${startMarker}\n  ${hookCode.replace(/\n/g, '\n  ')}\n  ${endMarker}\n`;
+
+  const existingStart = body.indexOf(startMarker);
+  const existingEnd = existingStart !== -1 ? body.indexOf(endMarker, existingStart) : -1;
+  let nextBody: string;
+  if (existingStart !== -1 && existingEnd !== -1) {
+    const lineStart = body.lastIndexOf('\n', existingStart);
+    const sliceFrom = lineStart !== -1 ? lineStart : existingStart;
+    const afterEnd = existingEnd + endMarker.length;
+    nextBody = `${body.slice(0, sliceFrom)}${wrappedHook}${body.slice(afterEnd).replace(/^\s*\n/, '')}`;
+  } else {
+    nextBody = `${wrappedHook}${body.replace(/^\n/, '')}`;
+  }
+
+  return `${source.slice(0, braceStart + 1)}${nextBody}${source.slice(braceEnd)}`;
+}
+
 // ============================================================================
 // Патчинг src/logic/license.ts (с поддержкой старых ключей и авто-лечением синтаксиса)
 // ============================================================================
@@ -677,7 +781,7 @@ const KNOWN_LEGACY_KEY_HASHES = new Set<string>([
   ${legacyHashes},
 ]);
 
-function getCentralCloudflareConfig(): { workerUrl: string; hybridLegacySupport: boolean } {
+export function getCentralCloudflareConfig(): { workerUrl: string; hybridLegacySupport: boolean } {
   let cfg: CentralHubJsonConfig | null = null;
   for (const key of Object.keys(CENTRAL_HUB_CONFIG_GLOB)) {
     const mod = CENTRAL_HUB_CONFIG_GLOB[key];
@@ -716,9 +820,16 @@ const CF_ADMIN_TOKEN_STORAGE_KEY = 'cf_hub_admin_token_v1';
 let _cfAdminToken: string | null = (() => {
   try {
     if (typeof window !== 'undefined') {
-      const qToken = new URLSearchParams(window.location.search).get('adminToken');
+      const urlObj = new URL(window.location.href);
+      const qToken = urlObj.searchParams.get('adminToken');
       if (qToken) {
         sessionStorage.setItem(CF_ADMIN_TOKEN_STORAGE_KEY, qToken);
+        urlObj.searchParams.delete('adminToken');
+        try {
+          window.history.replaceState(null, '', urlObj.toString());
+        } catch {
+          // ignore history errors
+        }
         return qToken;
       }
     }
@@ -738,6 +849,27 @@ export function isCloudflareAdminSignedIn(): boolean {
 
 export function getCloudflareAdminToken(): string | null {
   return _cfAdminToken;
+}
+
+export function storeCloudflareAdminToken(token: string): void {
+  const clean = token.trim();
+  _cfAdminToken = clean || null;
+  try {
+    if (typeof sessionStorage !== 'undefined') {
+      if (clean) sessionStorage.setItem(CF_ADMIN_TOKEN_STORAGE_KEY, clean);
+      else sessionStorage.removeItem(CF_ADMIN_TOKEN_STORAGE_KEY);
+    }
+  } catch {
+    // ignore
+  }
+  _cfAdminListeners.forEach((fn) => {
+    try {
+      fn(Boolean(_cfAdminToken));
+    } catch {
+      // ignore
+    }
+  });
+  if (clean) notifyCloudflareAdminDataRefresh();
 }
 
 export function subscribeCloudflareAdminSession(cb: (signedIn: boolean) => void): () => void {
@@ -781,6 +913,21 @@ export function notifyCloudflareLicenseUpdated(keyHash?: string): void {
   }
 }
 
+export function subscribeCloudflareLicenseUpdated(
+  keyHash: string | null | undefined,
+  cb: () => void
+): () => void {
+  if (typeof window === 'undefined') return () => {};
+  const handler = (ev: Event) => {
+    const customEv = ev as CustomEvent<{ keyHash?: string }>;
+    if (!keyHash || !customEv.detail?.keyHash || customEv.detail.keyHash === keyHash) {
+      cb();
+    }
+  };
+  window.addEventListener('cf_hub_license_updated', handler);
+  return () => window.removeEventListener('cf_hub_license_updated', handler);
+}
+
 export async function loginCentralCloudflareAdmin(
   password: string
 ): Promise<{ success: boolean; message?: string }> {
@@ -798,49 +945,23 @@ export async function loginCentralCloudflareAdmin(
     }
     const data = (await res.json()) as { token?: string };
     if (data?.token) {
-      _cfAdminToken = data.token;
-      try {
-        if (typeof sessionStorage !== 'undefined') {
-          sessionStorage.setItem(CF_ADMIN_TOKEN_STORAGE_KEY, data.token);
-        }
-      } catch {
-        // ignore
-      }
-      _cfAdminListeners.forEach((fn) => {
-        try {
-          fn(true);
-        } catch {
-          // ignore
-        }
-      });
-      notifyCloudflareAdminDataRefresh();
+      storeCloudflareAdminToken(data.token);
       return { success: true };
     }
     return { success: false, message: 'Токен администратора не получен.' };
   } catch (e) {
     return {
       success: false,
-      message: e instanceof Error ? e.message : 'Ошибка сети при подключении к ЕЦУЛ.',
+      message:
+        e instanceof Error && !e.message.includes('Failed to fetch')
+          ? e.message
+          : 'Ошибка сети при подключении к серверу ЕЦУЛ (Cloudflare Worker).',
     };
   }
 }
 
 export function logoutCentralCloudflareAdmin(): void {
-  _cfAdminToken = null;
-  try {
-    if (typeof sessionStorage !== 'undefined') {
-      sessionStorage.removeItem(CF_ADMIN_TOKEN_STORAGE_KEY);
-    }
-  } catch {
-    // ignore
-  }
-  _cfAdminListeners.forEach((fn) => {
-    try {
-      fn(false);
-    } catch {
-      // ignore
-    }
-  });
+  storeCloudflareAdminToken('');
 }
 
 export async function cfAdminRequest<T>(path: string, init?: RequestInit): Promise<T> {
@@ -852,20 +973,130 @@ export async function cfAdminRequest<T>(path: string, init?: RequestInit): Promi
   if (!headers.has('Accept')) headers.set('Accept', 'application/json');
   if (init?.body && !headers.has('Content-Type')) headers.set('Content-Type', 'application/json');
 
-  const res = await fetch(\`\${workerUrl}\${path}\`, {
-    cache: 'no-store',
-    ...init,
-    headers,
-  });
+  let res: Response;
+  try {
+    res = await fetch(\`\${workerUrl}\${path}\`, {
+      cache: 'no-store',
+      ...init,
+      headers,
+    });
+  } catch {
+    throw new Error('Ошибка сети при подключении к серверу ЕЦУЛ (Cloudflare Worker).');
+  }
   if (res.status === 401) {
     logoutCentralCloudflareAdmin();
-    throw new Error('Сессия администратора ЕЦУЛ истекла. Введите пароль снова.');
+    throw new Error('ADMIN_CF_AUTH_REQUIRED: Сессия администратора ЕЦУЛ истекла. Введите пароль снова.');
   }
   if (!res.ok) {
     const errData = (await res.json().catch(() => ({}))) as { error?: string };
     throw new Error(errData?.error || \`HTTP \${res.status}: Ошибка операции ЕЦУЛ\`);
   }
   return res.json() as Promise<T>;
+}
+
+export function buildManagedLicenseFromCloudflare(
+  raw: Record<string, unknown>,
+  fallbackAppId = 'thermophysics'
+): any {
+  const keyHash = String(raw.keyHash || raw.key_hash || '');
+  const masterApps = Array.isArray(raw.masterApps) ? raw.masterApps : [];
+  const enabledCalculations =
+    raw.enabledCalculations && typeof raw.enabledCalculations === 'object'
+      ? raw.enabledCalculations
+      : {};
+  const scopeRaw = raw.scope === 'basement' ? 'basement' : 'cipher';
+  const subjectRaw =
+    typeof raw.subject === 'string' && raw.subject
+      ? raw.subject
+      : fallbackAppId === 'ecology'
+      ? 'ecology'
+      : fallbackAppId === 'tgu'
+      ? 'tgu'
+      : 'teplofiz';
+  return {
+    keyHash,
+    keyCode: String(raw.keyCode || raw.key_code || \`\${keyHash.slice(0, 12).toUpperCase()}...\`),
+    ownerName: String(raw.ownerName || raw.owner_name || 'Пользователь'),
+    telegram: typeof raw.telegram === 'string' ? raw.telegram : '',
+    phone: typeof raw.phone === 'string' ? raw.phone : '',
+    scope: scopeRaw,
+    subject: subjectRaw,
+    pairId: String(raw.pairId || raw.pair_id || keyHash.slice(0, 12)),
+    active: raw.active !== false && raw.active !== 0,
+    activated: Boolean(raw.activated),
+    activatedAt: raw.activatedAt ?? raw.activated_at ?? null,
+    locked: Boolean(raw.locked),
+    lockedAt: raw.lockedAt ?? raw.locked_at ?? null,
+    rawCipherPreview: String(raw.rawCipherPreview || raw.raw_cipher_preview || ''),
+    cipherSnapshot: raw.cipherSnapshot ?? raw.cipher_snapshot ?? null,
+    basementOverrides: raw.basementOverrides ?? raw.basement_overrides ?? null,
+    notes: typeof raw.notes === 'string' ? raw.notes : '',
+    isBuiltIn: Boolean(raw.isBuiltIn ?? raw.is_built_in),
+    archived: Boolean(raw.archived),
+    isMaster: Boolean(raw.isMaster) || masterApps.length > 0,
+    masterApps,
+    enabledCalculations,
+    autoApproveChangeRequests: Boolean(
+      raw.autoApproveChangeRequests ?? raw.auto_approve_change_requests
+    ),
+    lastAppId:
+      typeof (raw.lastAppId ?? raw.last_app_id) === 'string'
+        ? String(raw.lastAppId ?? raw.last_app_id)
+        : null,
+    adminRevision: Number(raw.adminRevision ?? raw.admin_revision ?? 0),
+    auditLog: Array.isArray(raw.auditLog) ? raw.auditLog : [],
+    createdAt: raw.createdAt ?? raw.created_at ?? null,
+    updatedAt: raw.updatedAt ?? raw.updated_at ?? null,
+    source: 'cloud',
+  };
+}
+
+export function buildClientChangeRequestFromCloudflare(raw: Record<string, unknown>): any {
+  const statusRaw = String(raw.status || 'pending');
+  const changesArr = Array.isArray(raw.requestedChanges)
+    ? raw.requestedChanges
+    : Array.isArray(raw.changes)
+    ? raw.changes
+    : [];
+  const mappedChanges = changesArr.map((c: any) => ({
+    fieldKey: String(c?.fieldKey || 'custom'),
+    fieldLabel: String(c?.fieldLabel || 'Параметр'),
+    currentValue: String(c?.currentValue || ''),
+    requestedValue: String(c?.targetValue ?? c?.requestedValue ?? ''),
+    targetValue: String(c?.targetValue ?? c?.requestedValue ?? ''),
+    isCustomProposal: Boolean(c?.isCustomProposal || c?.fieldKey === 'custom'),
+  }));
+  return {
+    id: String(raw.id || ''),
+    appId: String(raw.appId || raw.app_id || 'thermophysics'),
+    scope: raw.scope === 'basement' ? 'basement' : 'cipher',
+    pairId: raw.pairId ?? raw.pair_id ?? null,
+    keyHash: raw.keyHash ?? raw.key_hash ?? null,
+    keyPreview: raw.keyPreview ?? raw.key_preview ?? null,
+    requesterName: String(raw.requesterName || raw.requester_name || 'Пользователь'),
+    requesterContact: String(
+      raw.requesterContact ||
+        [raw.telegram, raw.phone].filter(Boolean).join(' · ') ||
+        ''
+    ),
+    telegram: String(raw.telegram || ''),
+    phone: String(raw.phone || ''),
+    comment: String(raw.message || raw.comment || ''),
+    message: String(raw.message || raw.comment || ''),
+    requestedCalculations: Array.isArray(raw.requestedCalculations) ? raw.requestedCalculations : [],
+    requestedChanges: mappedChanges,
+    changes: mappedChanges,
+    status: statusRaw,
+    autoApproved: Boolean(raw.autoApproved),
+    adminComment: typeof raw.adminNote === 'string' ? raw.adminNote : String(raw.adminComment || ''),
+    adminNote: typeof raw.adminNote === 'string' ? raw.adminNote : String(raw.adminComment || ''),
+    resolvedBy: raw.reviewedBy ?? raw.resolvedBy ?? undefined,
+    reviewedBy: raw.reviewedBy ?? raw.resolvedBy ?? undefined,
+    resolvedAt: raw.reviewedAt ?? raw.resolvedAt ?? null,
+    reviewedAt: raw.reviewedAt ?? raw.resolvedAt ?? null,
+    createdAt: raw.createdAt ?? raw.created_at ?? new Date().toISOString(),
+    source: 'cloud',
+  };
 }
 
 // Административные функции для работы с D1 напрямую из клиентских приложений
@@ -1002,11 +1233,16 @@ async function fetchCloudflareLicenseDoc(keyHash: string): Promise<{
   if (!workerUrl) {
     return { configured: false, exists: false, license: null };
   }
-  const res = await fetch(\`\${workerUrl}/api/licenses/\${encodeURIComponent(keyHash)}\`, {
-    method: 'GET',
-    cache: 'no-store',
-    headers: { Accept: 'application/json' },
-  });
+  let res: Response;
+  try {
+    res = await fetch(\`\${workerUrl}/api/licenses/\${encodeURIComponent(keyHash)}\`, {
+      method: 'GET',
+      cache: 'no-store',
+      headers: { Accept: 'application/json' },
+    });
+  } catch {
+    throw new Error('Ошибка сети при обращении к ЕЦУЛ (Cloudflare Worker).');
+  }
   if (res.status === 404) {
     return { configured: true, exists: false, license: null };
   }
@@ -1060,11 +1296,16 @@ async function postCloudflareChangeRequest(
 }> {
   const { workerUrl } = getCentralCloudflareConfig();
   if (!workerUrl) return { configured: false, ok: false };
-  const res = await fetch(\`\${workerUrl}/api/change-requests\`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
-    body: JSON.stringify(payload),
-  });
+  let res: Response;
+  try {
+    res = await fetch(\`\${workerUrl}/api/change-requests\`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+      body: JSON.stringify(payload),
+    });
+  } catch {
+    return { configured: true, ok: false };
+  }
   if (!res.ok) {
     return { configured: true, ok: false };
   }
@@ -1101,6 +1342,7 @@ export interface CentralAdminLoadedKey {
   rawCipherPreview?: string;
   cipherSnapshot?: unknown;
   basementOverrides?: unknown;
+  lastAppId?: string | null;
   active: boolean;
   isAdminSignedIn: boolean;
 }
@@ -1115,7 +1357,7 @@ export async function loadCentralLicenseByKeyForAdmin(
 
   try {
     const cfRes = await fetchCloudflareLicenseDoc(keyHash);
-    if (cfRes.exists && cfRes.license) {
+    if (cfRes.configured && cfRes.exists && cfRes.license) {
       const cfData = cfRes.license;
       const snapName =
         cfData.cipherSnapshot &&
@@ -1138,12 +1380,14 @@ export async function loadCentralLicenseByKeyForAdmin(
         rawCipherPreview: typeof cfData.rawCipherPreview === 'string' ? cfData.rawCipherPreview : '',
         cipherSnapshot: cfData.cipherSnapshot ?? null,
         basementOverrides: cfData.basementOverrides ?? null,
+        lastAppId: typeof cfData.lastAppId === 'string' ? cfData.lastAppId : null,
         active: cfData.active !== false,
-        isAdminSignedIn: true,
+        isAdminSignedIn: isCloudflareAdminSignedIn(),
       };
     }
+    if (cfRes.configured && !cfRes.exists) return null;
   } catch {
-    // fallback to Firestore if available
+    // fallback to Firestore only if Worker unavailable
   }
 
   if (!db) return null;
@@ -1218,12 +1462,17 @@ function patchTeplofizSubmitChangeRequestCloud(source: string): string {
   payload.appId = 'thermophysics';
   payload.requesterName = cleanName || 'Пользователь';
   payload.keyPreview = \`Ключ \${input.keyHash.slice(0, 8).toUpperCase()}…\`;
-  payload.requestedChanges = cleanChanges.map((c) => ({
-    fieldKey: c.fieldKey,
-    fieldLabel: c.fieldLabel,
-    currentValue: c.currentValue || '',
-    targetValue: c.requestedValue,
-  }));
+  payload.requestedChanges = cleanChanges.map((c, idx) => {
+    const rawC = input.changes?.[idx] as { isCustomProposal?: boolean } | undefined;
+    const isCustom = Boolean((c as { isCustomProposal?: boolean }).isCustomProposal || rawC?.isCustomProposal || c.fieldKey === 'custom');
+    return {
+      fieldKey: c.fieldKey,
+      fieldLabel: c.fieldLabel,
+      currentValue: c.currentValue || '',
+      targetValue: c.requestedValue,
+      ...(isCustom ? { isCustomProposal: true } : {}),
+    };
+  });
   payload.message = cleanComment;
   if (cleanContact) {
     payload.requesterContact = cleanContact;
@@ -1232,14 +1481,26 @@ function patchTeplofizSubmitChangeRequestCloud(source: string): string {
   }
   if (cleanComment) payload.comment = cleanComment;`
     );
+  } else {
+    // Обновляем уже вставленный payload.requestedChanges, чтобы гарантировать передачу isCustomProposal
+    fnBody = fnBody.replace(
+      /payload\.requestedChanges\s*=\s*cleanChanges\.map\([\s\S]*?\}\)\);/,
+      `payload.requestedChanges = cleanChanges.map((c, idx) => {
+    const rawC = input.changes?.[idx] as { isCustomProposal?: boolean } | undefined;
+    const isCustom = Boolean((c as { isCustomProposal?: boolean }).isCustomProposal || rawC?.isCustomProposal || c.fieldKey === 'custom');
+    return {
+      fieldKey: c.fieldKey,
+      fieldLabel: c.fieldLabel,
+      currentValue: c.currentValue || '',
+      targetValue: c.requestedValue,
+      ...(isCustom ? { isCustomProposal: true } : {}),
+    };
+  });`
+    );
   }
 
-  // Добавляем отправку через Cloudflare Workers + D1 перед Firestore
-  if (!fnBody.includes('CENTRAL_CF_CR_SUBMIT_V1')) {
-    fnBody = fnBody.replace(
-      /try\s*\{\s*\n(?:\s*\/\/\s*CENTRAL_AUTO_APPROVE_CR_V1[\s\S]*?)?(?=\s*await setDoc|\s*let isAutoApproved)/,
-      `try {
-    // CENTRAL_CF_CR_SUBMIT_V1: отправка заявки в Cloudflare Workers + D1 (если настроен)
+  const cfSubmitReplacement = `try {
+    // CENTRAL_CF_CR_SUBMIT_V1: отправка заявки в Cloudflare Workers + D1 (с сохранением фиксации при авто-применении)
     const cfSubmit = await postCloudflareChangeRequest({
       ...payload,
       id,
@@ -1250,9 +1511,31 @@ function patchTeplofizSubmitChangeRequestCloud(source: string): string {
       createdAt: new Date().toISOString(),
     });
     if (cfSubmit.ok) {
-      if (cfSubmit.autoApproved && cleanChanges.some((c) => c.fieldKey !== 'permissions')) {
+      if (cfSubmit.autoApproved) {
+        const wantsUnlock = cleanChanges.some(
+          (c) => c.fieldKey === 'unlock' || c.fieldKey === 'unlockEconomics'
+        );
         try {
-          clearCalculationLock(input.scope);
+          if (wantsUnlock) {
+            clearCalculationLock(input.scope);
+          } else {
+            const refreshed = await fetchCloudflareLicenseDoc(input.keyHash);
+            if (refreshed.exists && refreshed.license) {
+              const lic = refreshed.license;
+              const nextSnap =
+                input.scope === 'basement'
+                  ? lic.basementOverrides ?? {}
+                  : lic.cipherSnapshot ?? {};
+              const preview =
+                typeof lic.rawCipherPreview === 'string' ? lic.rawCipherPreview : undefined;
+              if (lic.locked === false) {
+                clearCalculationLock(input.scope);
+              } else {
+                lockCalculation(input.scope, nextSnap as any, preview);
+              }
+            }
+          }
+          notifyCloudflareLicenseUpdated(input.keyHash);
           dispatchLicenseChangeEvent();
         } catch {
           // ignore
@@ -1263,19 +1546,29 @@ function patchTeplofizSubmitChangeRequestCloud(source: string): string {
     if (!db) {
       return { syncedToCloud: false, id, reason: 'offline' };
     }
-`
+`;
+
+  if (fnBody.includes('// CENTRAL_CF_CR_SUBMIT_V1')) {
+    fnBody = fnBody.replace(
+      /try\s*\{\s*\n\s*\/\/\s*CENTRAL_CF_CR_SUBMIT_V1[\s\S]*?return\s*\{\s*syncedToCloud:\s*false,\s*id,\s*reason:\s*'offline'\s*\};\s*\n\s*\}\s*\n/,
+      cfSubmitReplacement
+    );
+  } else {
+    fnBody = fnBody.replace(
+      /try\s*\{\s*\n(?:\s*\/\/\s*CENTRAL_AUTO_APPROVE_CR_V1[\s\S]*?)?(?=\s*await setDoc|\s*let isAutoApproved)/,
+      cfSubmitReplacement
     );
   }
 
-  // CENTRAL_AUTO_APPROVE_CR_V1: проверка autoApproveChangeRequests на /licenses/{keyHash} (Firestore fallback)
-  if (!fnBody.includes('CENTRAL_AUTO_APPROVE_CR_V1')) {
-    fnBody = fnBody.replace(
-      /await setDoc\(doc\(db,\s*CHANGE_REQUESTS_COL,\s*id\),\s*payload\);\s*\n\s*return\s*\{\s*syncedToCloud:\s*true,\s*id\s*\};/,
-      `// CENTRAL_AUTO_APPROVE_CR_V1: автоматический ответ на заявку, если включён в Едином Центре
+  const autoApproveFallbackBlock = `// CENTRAL_AUTO_APPROVE_CR_V1: автоматический ответ на заявку, если включён в Едином Центре
     let isAutoApproved = false;
+    const hasCustomProposal = cleanChanges.some((c, idx) => {
+      const rawC = input.changes?.[idx] as { isCustomProposal?: boolean } | undefined;
+      return Boolean((c as { isCustomProposal?: boolean }).isCustomProposal || rawC?.isCustomProposal || c.fieldKey === 'custom');
+    });
     try {
       const licSnap = await getDoc(doc(db, LICENSES_COL, input.keyHash));
-      if (licSnap.exists()) {
+      if (licSnap.exists() && !hasCustomProposal) {
         const licData = licSnap.data() as Record<string, unknown>;
         if (licData.active !== false && licData.autoApproveChangeRequests === true) {
           isAutoApproved = true;
@@ -1294,7 +1587,10 @@ function patchTeplofizSubmitChangeRequestCloud(source: string): string {
       // fallback to pending
     }
     await setDoc(doc(db, CHANGE_REQUESTS_COL, id), payload);
-    if (isAutoApproved && cleanChanges.some((c) => c.fieldKey !== 'permissions')) {
+    const wantsUnlockFallback = cleanChanges.some(
+      (c) => c.fieldKey === 'unlock' || c.fieldKey === 'unlockEconomics'
+    );
+    if (isAutoApproved && wantsUnlockFallback) {
       try {
         await updateDoc(doc(db, LICENSES_COL, input.keyHash), {
           locked: false,
@@ -1311,61 +1607,147 @@ function patchTeplofizSubmitChangeRequestCloud(source: string): string {
         // ignore
       }
     }
-    return { syncedToCloud: true, id };`
+    return { syncedToCloud: true, id };`;
+
+  if (fnBody.includes('// CENTRAL_AUTO_APPROVE_CR_V1')) {
+    fnBody = fnBody.replace(
+      /\/\/\s*CENTRAL_AUTO_APPROVE_CR_V1[\s\S]*?return\s*\{\s*syncedToCloud:\s*true,\s*id\s*\};/,
+      autoApproveFallbackBlock
+    );
+  } else {
+    fnBody = fnBody.replace(
+      /await setDoc\(doc\(db,\s*CHANGE_REQUESTS_COL,\s*id\),\s*payload\);\s*\n\s*return\s*\{\s*syncedToCloud:\s*true,\s*id\s*\};/,
+      autoApproveFallbackBlock
     );
   }
 
   return `${source.slice(0, fnStart)}${fnBody}${source.slice(nextExport)}`;
 }
 
-function patchSyncAndParamsForCloudflare(next: string): string {
-  // Обновляем syncLockToCloud для прямой отправки фиксации в Cloudflare Workers + D1
-  if (!next.includes('CENTRAL_CF_CLIENT_UPDATE_V1')) {
-    const syncStart = next.indexOf('export async function syncLockToCloud');
-    if (syncStart !== -1) {
-      const nextFn = next.indexOf('export ', syncStart + 20);
-      const endPos = nextFn !== -1 ? nextFn : next.length;
-      let syncBody = next.slice(syncStart, endPos);
+function patchSyncAndParamsForCloudflare(source: string, safeAppId: string): string {
+  let next = source;
 
-      // Удаляем первичный отказ if (!db) return; в начале syncLockToCloud
+  // Удаляем первичный отказ if (!db) return; в начале syncLockToCloud, если он ещё есть
+  next = next.replace(
+    /(export\s+async\s+function\s+syncLockToCloud[^{]*\{)\s*\n\s*if\s*\(\s*!db\s*\)\s*return;\s*/,
+    '$1\n  '
+  );
+
+  // Удаляем старые маркеры без END_..., чтобы чисто обновить на актуальный V2-блок (сохраняя CENTRAL_CF_CLIENT_UPDATE_V1)
+  const syncStart = next.indexOf('export async function syncLockToCloud');
+  if (syncStart !== -1) {
+    const nextFn = next.indexOf('export ', syncStart + 20);
+    const endPos = nextFn !== -1 ? nextFn : next.length;
+    let syncBody = next.slice(syncStart, endPos);
+    if (syncBody.includes('// CENTRAL_CF_CLIENT_UPDATE_V1') && !syncBody.includes('// END_CENTRAL_CF_CLIENT_UPDATE_V1')) {
       syncBody = syncBody.replace(
-        /export\s+async\s+function\s+syncLockToCloud[^{]*\{\s*\n\s*if\s*\(\s*!db\s*\)\s*return;\s*/,
-        (match) => match.replace(/\s*if\s*\(\s*!db\s*\)\s*return;\s*/, '\n  ')
+        /\n\s*\/\/\s*CENTRAL_CF_CLIENT_UPDATE_V1[\s\S]*?if\s*\(\s*cfOk\s*\|\|\s*!db\s*\)\s*return;\s*\n\s*\}/,
+        ''
       );
-
-      // Вставляем отправку в Cloudflare Workers + D1 сразу после вычисления safePreview
-      if (syncBody.includes('safePreview') && !syncBody.includes('CENTRAL_CF_CLIENT_UPDATE_V1')) {
-        syncBody = syncBody.replace(
-          /(const safePreview\s*=\s*\([^)]*\)[^;]*;)/,
-          `$1\n\n  // CENTRAL_CF_CLIENT_UPDATE_V1: сохранение блокировки расчёта в Cloudflare D1\n  const _cfSyncCfg = getCentralCloudflareConfig();\n  const _cfEffectiveHash = (typeof keyHash !== 'undefined' && keyHash) || (typeof getActiveKeyHash === 'function' ? getActiveKeyHash(scope) : '') || '';\n  if (_cfSyncCfg.workerUrl && _cfEffectiveHash) {\n    const cfPayload: Record<string, unknown> = {\n      locked: true,\n      rawCipherPreview: safePreview,\n      ...(scope === 'cipher'\n        ? { cipherSnapshot: cleanSnapshot }\n        : { basementOverrides: cleanSnapshot }),\n    };\n    const cfOk = await postCloudflareClientUpdate(_cfEffectiveHash, cfPayload);\n    if (cfOk || !db) return;\n  }`
-        );
-      } else if (!syncBody.includes('CENTRAL_CF_CLIENT_UPDATE_V1')) {
-        const sigEnd = syncBody.indexOf('{');
-        if (sigEnd !== -1) {
-          syncBody = `${syncBody.slice(0, sigEnd + 1)}\n  // CENTRAL_CF_CLIENT_UPDATE_V1\n  const _cfSyncCfg = getCentralCloudflareConfig();\n  const _cfEffectiveHash = (typeof keyHash !== 'undefined' && keyHash) || (typeof getActiveKeyHash === 'function' ? getActiveKeyHash(scope) : '') || '';\n  if (_cfSyncCfg.workerUrl && _cfEffectiveHash) {\n    const cfOk = await postCloudflareClientUpdate(_cfEffectiveHash, { locked: true });\n    if (cfOk || !db) return;\n  }\n${syncBody.slice(sigEnd + 1)}`;
-        }
-      }
-
       next = `${next.slice(0, syncStart)}${syncBody}${next.slice(endPos)}`;
     }
   }
 
-  if (!next.includes('CENTRAL_CF_PARAMS_UPDATE_V1')) {
-    const paramsStart = next.indexOf('export async function updateLicenseParamsCloud');
-    if (paramsStart !== -1) {
-      const nextFn = next.indexOf('export ', paramsStart + 20);
-      const endPos = nextFn !== -1 ? nextFn : next.length;
-      let paramsBody = next.slice(paramsStart, endPos);
+  // Инжектим актуальный блок syncLockToCloud с поддержкой любых сигнатур + lastAppId
+  const syncBodyMatch = next.match(/export\s+async\s+function\s+syncLockToCloud\s*\(([^)]*)\)/);
+  if (syncBodyMatch) {
+    const syncFull = next.slice(next.indexOf('export async function syncLockToCloud'));
+    const hasSafePreview = /const\s+safePreview\s*=/.test(syncFull.slice(0, syncFull.indexOf('\nexport ', 20) === -1 ? undefined : syncFull.indexOf('\nexport ', 20)));
+    if (hasSafePreview && !syncFull.includes('// CENTRAL_CF_CLIENT_UPDATE_V1')) {
+      const sIdx = next.indexOf('export async function syncLockToCloud');
+      const nIdx = next.indexOf('export ', sIdx + 20);
+      const eIdx = nIdx !== -1 ? nIdx : next.length;
+      let sBody = next.slice(sIdx, eIdx);
+      const sParams = extractFunctionParamNames(syncBodyMatch[1]);
+      const p0 = sParams[0] || 'scope';
+      sBody = sBody.replace(
+        /(const safePreview\s*=\s*[^;]+;)/,
+        `$1\n\n  // CENTRAL_CF_CLIENT_UPDATE_V1\n  const _cfSyncCfg = getCentralCloudflareConfig();\n  const _cfEffectiveHash = (typeof getActiveKeyHash === 'function' ? (getActiveKeyHash(${p0}) || getActiveKeyHash('cipher') || getActiveKeyHash('basement')) : '') || '';\n  if (_cfSyncCfg.workerUrl && _cfEffectiveHash) {\n    const cfPayload: Record<string, unknown> = {\n      locked: true,\n      rawCipherPreview: safePreview,\n      lastAppId: '${safeAppId}',\n      ...(${p0} === 'cipher' ? { cipherSnapshot: cleanSnapshot } : { basementOverrides: cleanSnapshot }),\n    };\n    const cfOk = await postCloudflareClientUpdate(_cfEffectiveHash, cfPayload);\n    if (cfOk || !db) return;\n  }\n  // END_CENTRAL_CF_CLIENT_UPDATE_V1`
+      );
+      next = `${next.slice(0, sIdx)}${sBody}${next.slice(eIdx)}`;
+    } else {
+      next = injectOrReplaceFunctionHook(next, 'syncLockToCloud', 'CENTRAL_CF_CLIENT_UPDATE_V1', (params, body) => {
+        if (body.includes('const safePreview') && body.includes('// END_CENTRAL_CF_CLIENT_UPDATE_V1')) {
+          return '';
+        }
+        const p0 = params[0] || 'keyHash';
+        const p1 = params[1];
+        const p2 = params[2];
+        if (p0.toLowerCase().includes('scope')) {
+          const snapArg = p1 || 'undefined';
+          const prevArg = p2 || 'undefined';
+          return `const _cfSyncCfg = getCentralCloudflareConfig();
+const _cfEffectiveHash = (typeof getActiveKeyHash === 'function' ? (getActiveKeyHash(${p0}) || getActiveKeyHash('cipher') || getActiveKeyHash('basement')) : '') || '';
+if (_cfSyncCfg.workerUrl && _cfEffectiveHash) {
+  const cfPayload: Record<string, unknown> = {
+    locked: true,
+    lastAppId: '${safeAppId}',
+    ...(typeof ${prevArg} === 'string' ? { rawCipherPreview: String(${prevArg}).slice(0, 200) } : {}),
+    ...(${snapArg} !== undefined ? (${p0} === 'cipher' ? { cipherSnapshot: ${snapArg} } : { basementOverrides: ${snapArg} }) : {}),
+  };
+  const cfOk = await postCloudflareClientUpdate(_cfEffectiveHash, cfPayload);
+  if (cfOk || !db) return;
+}`;
+        }
+        const lockExpr = p1 && p1.toLowerCase().includes('lock') ? `Boolean(${p1})` : 'true';
+        const snapExpr = p1 && !p1.toLowerCase().includes('lock') ? p1 : undefined;
+        return `const _cfSyncCfg = getCentralCloudflareConfig();
+const _cfEffectiveHash = (${p0} || '').trim();
+if (_cfSyncCfg.workerUrl && _cfEffectiveHash) {
+  const cfPayload: Record<string, unknown> = {
+    locked: ${lockExpr},
+    lastAppId: '${safeAppId}',
+    ${snapExpr ? `...(typeof ${snapExpr} === 'object' && ${snapExpr} !== null ? { cipherSnapshot: ${snapExpr} } : {}),` : ''}
+    ${p2 ? `...(typeof ${p2} === 'string' ? { rawCipherPreview: String(${p2}).slice(0, 200) } : {}),` : ''}
+  };
+  const cfOk = await postCloudflareClientUpdate(_cfEffectiveHash, cfPayload);
+  if (cfOk || !db) return;
+}`;
+      });
+    }
+  }
 
-      const sigEnd = paramsBody.indexOf('{');
-      if (sigEnd !== -1) {
-        const cfHook = `\n  // CENTRAL_CF_PARAMS_UPDATE_V1\n  if (getCentralCloudflareConfig().workerUrl && keyHash) {\n    const rawObj = (payload && typeof payload === 'object' ? payload : {}) as Record<string, unknown>;\n    const cfPayload: Record<string, unknown> = {};\n    if ('locked' in rawObj) cfPayload.locked = Boolean(rawObj.locked);\n    if ('rawCipherPreview' in rawObj) cfPayload.rawCipherPreview = rawObj.rawCipherPreview;\n    if ('cipherSnapshot' in rawObj) cfPayload.cipherSnapshot = rawObj.cipherSnapshot;\n    if ('basementOverrides' in rawObj) cfPayload.basementOverrides = rawObj.basementOverrides;\n    if (Object.keys(cfPayload).length > 0) {\n      if (isCloudflareAdminSignedIn()) {\n        try {\n          await patchAdminCloudflareLicense(keyHash, cfPayload);\n          return;\n        } catch (err) {\n          console.warn('patchAdminCloudflareLicense error:', err);\n        }\n      }\n      const cfOk = await postCloudflareClientUpdate(keyHash, cfPayload);\n      if (cfOk || !db) return;\n    }\n  }`;
-        paramsBody = `${paramsBody.slice(0, sigEnd + 1)}${cfHook}${paramsBody.slice(sigEnd + 1)}`;
-      }
-
+  // Удаляем старый блок без END_CENTRAL_CF_PARAMS_UPDATE_V1 перед обновлением updateLicenseParamsCloud
+  const paramsStart = next.indexOf('export async function updateLicenseParamsCloud');
+  if (paramsStart !== -1) {
+    const nextFn = next.indexOf('export ', paramsStart + 20);
+    const endPos = nextFn !== -1 ? nextFn : next.length;
+    let paramsBody = next.slice(paramsStart, endPos);
+    if (paramsBody.includes('// CENTRAL_CF_PARAMS_UPDATE_V1') && !paramsBody.includes('// END_CENTRAL_CF_PARAMS_UPDATE_V1')) {
+      paramsBody = paramsBody.replace(
+        /\n\s*\/\/\s*CENTRAL_CF_PARAMS_UPDATE_V1[\s\S]*?if\s*\(\s*cfOk\s*\|\|\s*!db\s*\)\s*return;\s*\n\s*\}\s*\n\s*\}/,
+        ''
+      );
       next = `${next.slice(0, paramsStart)}${paramsBody}${next.slice(endPos)}`;
     }
   }
+
+  next = injectOrReplaceFunctionHook(next, 'updateLicenseParamsCloud', 'CENTRAL_CF_PARAMS_UPDATE_V1', (params) => {
+    const keyParam = params[0] || 'keyHash';
+    const lastParam = params[params.length - 1] || 'payload';
+    const payloadParam = params.includes('payload')
+      ? 'payload'
+      : params.includes('params')
+      ? 'params'
+      : lastParam !== keyParam
+      ? lastParam
+      : 'payload';
+    return `if (getCentralCloudflareConfig().workerUrl && ${keyParam}) {
+  const rawObj = (${payloadParam} && typeof ${payloadParam} === 'object' ? ${payloadParam} : {}) as Record<string, unknown>;
+  const cfPayload: Record<string, unknown> = { lastAppId: '${safeAppId}' };
+  if ('locked' in rawObj) cfPayload.locked = Boolean(rawObj.locked);
+  if ('rawCipherPreview' in rawObj) cfPayload.rawCipherPreview = rawObj.rawCipherPreview;
+  if ('cipherSnapshot' in rawObj) cfPayload.cipherSnapshot = rawObj.cipherSnapshot;
+  if ('basementOverrides' in rawObj) cfPayload.basementOverrides = rawObj.basementOverrides;
+  if ('actionLabel' in rawObj) cfPayload.actionLabel = rawObj.actionLabel;
+  if ('details' in rawObj) cfPayload.details = rawObj.details;
+  if (!isCloudflareAdminSignedIn()) {
+    throw new Error('ADMIN_CF_AUTH_REQUIRED: Введите пароль администратора ЕЦУЛ для сохранения изменений.');
+  }
+  await patchAdminCloudflareLicense(${keyParam}, cfPayload);
+  return;
+}`;
+  });
 
   return next;
 }
@@ -1473,15 +1855,12 @@ export function patchFirebaseLicenseTsStrictCentral(
         );
       }
 
-      // Инжектим проверку Cloudflare Workers + D1 перед обращением к Firestore
-      if (!actBody.includes('CENTRAL_CF_ACTIVATE_PROBE_V1')) {
-        actBody = actBody.replace(
-          /(const keyHash = await hashLicenseKey\(trimmed\);)/,
-          `$1
-  // CENTRAL_CF_ACTIVATE_PROBE_V1: сначала проверяем ключ в Едином Центре (Cloudflare Workers + D1)
+      // Инжектим/обновляем проверку Cloudflare Workers + D1 перед обращением к Firestore
+      const unifiedCfProbe = `// CENTRAL_CF_ACTIVATE_PROBE_V1: сначала проверяем ключ в Едином Центре (Cloudflare Workers + D1)
   const _cfCfg = getCentralCloudflareConfig();
   let _cfSnap: { exists: () => boolean; data: () => CloudLicenseStateDoc } | null = null;
   let _cfOnline = false;
+  let _cfError: string | null = null;
   if (_cfCfg.workerUrl) {
     try {
       const _cfRes = await fetchCloudflareLicenseDoc(keyHash);
@@ -1504,60 +1883,70 @@ export function patchFirebaseLicenseTsStrictCentral(
         }
       }
     } catch (cfErr) {
+      _cfError = cfErr instanceof Error ? cfErr.message : 'Ошибка сети';
       console.warn('[Cloudflare D1] Ошибка сети при проверке ключа:', cfErr);
     }
-  }`
-        );
+  }`;
 
-        // В ТГУ проверка онлайн: заменяем if (db && ...) на if ((_cfSnap || db) && ...)
+      if (actBody.includes('// CENTRAL_CF_ACTIVATE_PROBE_V1')) {
         actBody = actBody.replace(
-          /if\s*\(\s*db\s*&&\s*\/[^^]+\.test\(keyHash\)\s*\)/,
-          'if ((_cfSnap || db) && /^[a-f0-9]{64}$/.test(keyHash))'
+          /\/\/\s*CENTRAL_CF_ACTIVATE_PROBE_V1[\s\S]*?(?=\n\s*(?:if\s*\(|const\s+|return\s+|try\s*\{))/,
+          unifiedCfProbe
         );
-
-        // В ТГУ чтение документа: если есть _cfSnap, используем его без ожидания Firestore Promise.race
+      } else {
         actBody = actBody.replace(
-          /const snap\s*=\s*await Promise\.race\(\[\s*\n\s*getDoc\(doc\(db,\s*LICENSES_COL,\s*keyHash\)\),[\s\S]*?\]\);/,
-          `const snap = _cfSnap ?? (db ? await Promise.race([
+          /(const keyHash = await hashLicenseKey\(trimmed\);)/,
+          `$1\n  ${unifiedCfProbe}`
+        );
+      }
+
+      // В ТГУ проверка онлайн: заменяем if (db && ...) на if ((_cfSnap || db) && ...)
+      actBody = actBody.replace(
+        /if\s*\(\s*db\s*&&\s*\/[^^]+\.test\(keyHash\)\s*\)/,
+        'if ((_cfSnap || db) && /^[a-f0-9]{64}$/.test(keyHash))'
+      );
+
+      // В ТГУ чтение документа: если есть _cfSnap, используем его без ожидания Firestore Promise.race
+      actBody = actBody.replace(
+        /const snap\s*=\s*await Promise\.race\(\[\s*\n\s*getDoc\(doc\(db,\s*LICENSES_COL,\s*keyHash\)\),[\s\S]*?\]\);/,
+        `const snap = _cfSnap ?? (db ? await Promise.race([
         getDoc(doc(db, LICENSES_COL, keyHash)),
         new Promise<never>((_, reject) =>
           window.setTimeout(() => reject(new Error('firestore-timeout')), 3500)
         ),
       ]) : { exists: () => false, data: () => ({} as CloudLicenseStateDoc) });`
-        );
+      );
 
-        actBody = actBody.replace(
-          /if\s*\(\s*!db\s*\)/g,
-          'if (!_cfSnap && !db)'
-        );
-        actBody = actBody.replace(
-          /const docRef = doc\(db,\s*LICENSES_COL,\s*keyHash\);\s*\n\s*const snap = await getDoc\(docRef\);/,
-          `const docRef = !_cfSnap && db ? doc(db, LICENSES_COL, keyHash) : null;\n    const snap = _cfSnap ?? (docRef ? await getDoc(docRef) : { exists: () => false, data: () => ({} as CloudLicenseStateDoc) });`
-        );
-        actBody = actBody.replace(
-          /const snap = await getDoc\(doc\(db,\s*LICENSES_COL,\s*keyHash\)\);/,
-          `const snap = _cfSnap ?? (db ? await getDoc(doc(db, LICENSES_COL, keyHash)) : { exists: () => false, data: () => ({} as CloudLicenseStateDoc) });`
-        );
+      actBody = actBody.replace(/if\s*\(\s*!db\s*\)/g, 'if (!_cfSnap && !db)');
+      actBody = actBody.replace(
+        /const docRef = doc\(db,\s*LICENSES_COL,\s*keyHash\);\s*\n\s*const snap = await getDoc\(docRef\);/,
+        `const docRef = !_cfSnap && db ? doc(db, LICENSES_COL, keyHash) : null;\n    const snap = _cfSnap ?? (docRef ? await getDoc(docRef) : { exists: () => false, data: () => ({} as CloudLicenseStateDoc) });`
+      );
+      actBody = actBody.replace(
+        /const snap = await getDoc\(doc\(db,\s*LICENSES_COL,\s*keyHash\)\);/,
+        `const snap = _cfSnap ?? (db ? await getDoc(doc(db, LICENSES_COL, keyHash)) : { exists: () => false, data: () => ({} as CloudLicenseStateDoc) });`
+      );
 
-        // Обновление activated: при наличии _cfOnline отправляем в Cloudflare D1
-        actBody = actBody.replace(
-          /await updateDoc\(doc\(db,\s*LICENSES_COL,\s*keyHash\),\s*\{([\s\S]*?activated:\s*true[\s\S]*?)\}\);/,
-          `if (_cfOnline) {
-            await postCloudflareClientUpdate(keyHash, { activated: true });
-          } else if (db) {
-            await updateDoc(doc(db, LICENSES_COL, keyHash), {$1});
-          }`
-        );
+      // Обновление activated: при наличии _cfOnline отправляем в Cloudflare D1
+      actBody = actBody.replace(
+        /await updateDoc\(doc\(db,\s*LICENSES_COL,\s*keyHash\),\s*\{([\s\S]*?activated:\s*true[\s\S]*?)\}\);/,
+        `if (_cfOnline) {
+          await postCloudflareClientUpdate(keyHash, { activated: true, lastAppId: '${safeAppId}' });
+        } else if (db) {
+          await updateDoc(doc(db, LICENSES_COL, keyHash), {$1});
+        }`
+      );
 
-        actBody = actBody.replace(
-          /await updateDoc\(docRef,\s*\{(\s*activated:\s*true[\s\S]*?)\}\);/,
-          `if (_cfOnline) {\n          await postCloudflareClientUpdate(keyHash, { activated: true });\n        } else if (docRef) {\n          await updateDoc(docRef, {$1});\n        }`
-        );
+      actBody = actBody.replace(
+        /await updateDoc\(docRef,\s*\{(\s*activated:\s*true[\s\S]*?)\}\);/,
+        `if (_cfOnline) {\n        await postCloudflareClientUpdate(keyHash, { activated: true, lastAppId: '${safeAppId}' });\n      } else if (docRef) {\n        await updateDoc(docRef, {$1});\n      }`
+      );
 
-        // Предотвращаем ложный сброс в catch "Ключ не найден в локальном кеше" при наличии интернета
+      // Предотвращаем ложные сообщения «Подключитесь к интернету» при работе через Cloudflare Worker
+      if (!actBody.includes('if (_cfCfg.workerUrl && !_cfSnap)')) {
         actBody = actBody.replace(
           /(const\s*\{\s*isOffline\s*\}\s*=\s*isPermissionOrOfflineError\(err\);)/,
-          `$1\n      if (_cfCfg.workerUrl && !_cfSnap) {\n        return {\n          success: false,\n          message: 'Ключ не найден в Едином Центре Лицензий. Проверьте правильность ввода.',\n        };\n      }`
+          `$1\n      if (_cfCfg.workerUrl && !_cfSnap) {\n        return {\n          success: false,\n          message: _cfError ? \`Не удалось связаться с ЕЦУЛ: \${_cfError}\` : 'Ключ не найден в Едином Центре Лицензий. Проверьте правильность ввода.',\n        };\n      }`
         );
       }
 
@@ -1720,11 +2109,16 @@ function hasCentralGranularAccess(
           });
           const siblingSnap =
             siblingScope === 'cipher' ? data.cipherSnapshot ?? null : data.basementOverrides ?? null;
-          if (data.locked && siblingSnap) {
-            lockCalculation(siblingScope, siblingSnap, data.rawCipherPreview);
+          if (data.locked && !siblingAccess.isMasterForApp) {
+            lockCalculation(siblingScope, (siblingSnap ?? {}) as any, data.rawCipherPreview);
           }
         }
 $1`
+        );
+      } else {
+        actBody = actBody.replace(
+          /if\s*\(\s*data\.locked\s*&&\s*siblingSnap\s*\)\s*\{\s*\n\s*lockCalculation\(siblingScope,\s*siblingSnap,\s*data\.rawCipherPreview\);\s*\n\s*\}/,
+          `if (data.locked && !siblingAccess.isMasterForApp) {\n            lockCalculation(siblingScope, (siblingSnap ?? {}) as any, data.rawCipherPreview);\n          }`
         );
       }
 
@@ -1780,15 +2174,12 @@ $1`
         );
       }
 
-      // Подключаем Cloudflare Workers + D1 внутрь activateLicenseWithCloud
-      if (!actBody.includes('CENTRAL_CF_ACTIVATE_PROBE_V1')) {
-        actBody = actBody.replace(
-          /(const keyHash = await hashLicenseKey\(trimmed\);)/,
-          `$1
-  // CENTRAL_CF_ACTIVATE_PROBE_V1: проверка ключа в Едином Центре (Cloudflare Workers + D1)
+      // Подключаем/обновляем Cloudflare Workers + D1 внутрь activateLicenseWithCloud
+      const legacyCfProbe = `// CENTRAL_CF_ACTIVATE_PROBE_V1: проверка ключа в Едином Центре (Cloudflare Workers + D1)
   const _cfCfg = getCentralCloudflareConfig();
   let _cfSnap: { exists: () => boolean; data: () => CloudLicenseStateDoc } | null = null;
   let _cfOnline = false;
+  let _cfError: string | null = null;
   if (_cfCfg.workerUrl) {
     try {
       const _cfRes = await fetchCloudflareLicenseDoc(keyHash);
@@ -1811,44 +2202,60 @@ $1`
         }
       }
     } catch (cfErr) {
+      _cfError = cfErr instanceof Error ? cfErr.message : 'Ошибка сети';
       console.warn('[Cloudflare D1] Ошибка сети при проверке ключа:', cfErr);
     }
-  }`
-        );
+  }
+  // END_CENTRAL_CF_ACTIVATE_PROBE_V1`;
 
+      if (actBody.includes('// CENTRAL_CF_ACTIVATE_PROBE_V1') && actBody.includes('// END_CENTRAL_CF_ACTIVATE_PROBE_V1')) {
         actBody = actBody.replace(
-          /if\s*\(\s*!db\s*\)/g,
-          'if (!_cfSnap && !db)'
+          /\/\/\s*CENTRAL_CF_ACTIVATE_PROBE_V1[\s\S]*?\/\/\s*END_CENTRAL_CF_ACTIVATE_PROBE_V1/,
+          legacyCfProbe
         );
+      } else if (actBody.includes('// CENTRAL_CF_ACTIVATE_PROBE_V1')) {
         actBody = actBody.replace(
-          /const docRef = doc\(db,\s*LICENSES_COL,\s*keyHash\);\s*\n\s*const snap = await getDoc\(docRef\);/,
-          `const docRef = !_cfSnap && db ? doc(db, LICENSES_COL, keyHash) : null;\n    const snap = _cfSnap ?? (docRef ? await getDoc(docRef) : { exists: () => false, data: () => ({} as CloudLicenseStateDoc) });`
+          /\/\/\s*CENTRAL_CF_ACTIVATE_PROBE_V1[\s\S]*?\n\s*console\.warn\('\[Cloudflare D1\][^']*', cfErr\);\s*\n\s*\}\s*\n\s*\}/,
+          legacyCfProbe
         );
+      } else {
         actBody = actBody.replace(
-          /const snap = await getDoc\(doc\(db,\s*LICENSES_COL,\s*keyHash\)\);/,
-          `const snap = _cfSnap ?? (db ? await getDoc(doc(db, LICENSES_COL, keyHash)) : { exists: () => false, data: () => ({} as CloudLicenseStateDoc) });`
-        );
-        actBody = actBody.replace(
-          /await updateDoc\(docRef,\s*\{([\s\S]*?)\}\);/,
-          `if (_cfOnline) {\n          await postCloudflareClientUpdate(keyHash, { activated: true });\n        } else if (docRef) {\n          await updateDoc(docRef, {$1});\n        }`
-        );
-        actBody = actBody.replace(
-          /await updateDoc\(doc\(db,\s*LICENSES_COL,\s*keyHash\),\s*\{([\s\S]*?)\}\);/,
-          `if (_cfOnline) {\n          await postCloudflareClientUpdate(keyHash, { activated: true });\n        } else if (db) {\n          await updateDoc(doc(db, LICENSES_COL, keyHash), {$1});\n        }`
-        );
-
-        // Предотвращаем ложный сброс в catch "Ключ не найден в локальном кеше" при наличии интернета
-        actBody = actBody.replace(
-          /(const\s*\{\s*isOffline\s*\}\s*=\s*isPermissionOrOfflineError\(err\);)/,
-          `$1\n      if (_cfCfg.workerUrl && !_cfSnap) {\n        return {\n          success: false,\n          message: 'Ключ не найден в Едином Центре Лицензий. Проверьте правильность ввода.',\n        };\n      }`
-        );
-
-        // При повторном вводе не-мастер ключа: если расчет зафиксирован в ЕЦУЛ, гарантированно восстанавливаем блокировку
-        actBody = actBody.replace(
-          /if\s*\(\s*data\.locked\s*&&\s*cloudSnap\s*\)\s*\{\s*\n\s*lockCalculation\([^)]+\);\s*\n\s*\}/g,
-          `if (data.locked && !isKeyMaster) {\n        const effectiveSnap = (scope === 'cipher' ? data.cipherSnapshot : data.basementOverrides) || {};\n        lockCalculation(targetScope, effectiveSnap as any, data.rawCipherPreview);\n      }`
+          /(const keyHash = await hashLicenseKey\(trimmed\);)/,
+          `$1\n  ${legacyCfProbe}`
         );
       }
+
+      actBody = actBody.replace(/if\s*\(\s*!db\s*\)/g, 'if (!_cfSnap && !db)');
+      actBody = actBody.replace(
+        /const docRef = doc\(db,\s*LICENSES_COL,\s*keyHash\);\s*\n\s*const snap = await getDoc\(docRef\);/,
+        `const docRef = !_cfSnap && db ? doc(db, LICENSES_COL, keyHash) : null;\n    const snap = _cfSnap ?? (docRef ? await getDoc(docRef) : { exists: () => false, data: () => ({} as CloudLicenseStateDoc) });`
+      );
+      actBody = actBody.replace(
+        /const snap = await getDoc\(doc\(db,\s*LICENSES_COL,\s*keyHash\)\);/,
+        `const snap = _cfSnap ?? (db ? await getDoc(doc(db, LICENSES_COL, keyHash)) : { exists: () => false, data: () => ({} as CloudLicenseStateDoc) });`
+      );
+      actBody = actBody.replace(
+        /await updateDoc\(docRef,\s*\{([\s\S]*?)\}\);/,
+        `if (_cfOnline) {\n        await postCloudflareClientUpdate(keyHash, { activated: true, lastAppId: '${safeAppId}' });\n      } else if (docRef) {\n        await updateDoc(docRef, {$1});\n      }`
+      );
+      actBody = actBody.replace(
+        /await updateDoc\(doc\(db,\s*LICENSES_COL,\s*keyHash\),\s*\{([\s\S]*?)\}\);/,
+        `if (_cfOnline) {\n        await postCloudflareClientUpdate(keyHash, { activated: true, lastAppId: '${safeAppId}' });\n      } else if (db) {\n        await updateDoc(doc(db, LICENSES_COL, keyHash), {$1});\n      }`
+      );
+
+      // Предотвращаем ложный сброс в catch "Подключитесь к интернету" при работе через Cloudflare Worker
+      if (!actBody.includes('if (_cfCfg.workerUrl && !_cfSnap)')) {
+        actBody = actBody.replace(
+          /(const\s*\{\s*isOffline\s*\}\s*=\s*isPermissionOrOfflineError\(err\);)/,
+          `$1\n      if (_cfCfg.workerUrl && !_cfSnap) {\n        return {\n          success: false,\n          message: _cfError ? \`Не удалось связаться с ЕЦУЛ: \${_cfError}\` : 'Ключ не найден в Едином Центре Лицензий. Проверьте правильность ввода.',\n        };\n      }`
+        );
+      }
+
+      // При повторном вводе не-мастер ключа: если расчёт зафиксирован в ЕЦУЛ, гарантированно восстанавливаем блокировку даже при пустом snapshot
+      actBody = actBody.replace(
+        /if\s*\(\s*data\.locked\s*&&\s*cloudSnap\s*\)\s*\{\s*\n\s*lockCalculation\([^)]+\);\s*\n\s*\}/g,
+        `if (data.locked && !isKeyMaster) {\n        const effectiveSnap = (scope === 'cipher' ? data.cipherSnapshot : data.basementOverrides) || {};\n        lockCalculation(targetScope, effectiveSnap as any, data.rawCipherPreview);\n      }`
+      );
 
       next = `${next.slice(0, actStart)}${actBody}${next.slice(syncStart)}`;
     }
@@ -1859,7 +2266,7 @@ $1`
       `if (!existingData.active || hasCentralGranularAccess(existingData as unknown as Record<string, unknown>, scope).isMasterForApp) return;`
     );
 
-    // 10. subscribeToActiveLicenseCloud: cache-aware удаление, Cloudflare polling и проверка centralCheck.isMasterForApp
+    // 10. subscribeToActiveLicenseCloud: cache-aware удаление, Cloudflare polling и мгновенная синхронизация параметров с фиксацией
     next = next.replace(
       /if\s*\(\s*!snap\.exists\(\)\s*\)\s*\{\s*\n(?:\s*\/\/[^\n]*\n)?\s*return;\s*\n\s*\}/,
       `if (!snap.exists()) {
@@ -1892,14 +2299,10 @@ $1`
         'const incomingMaster = centralCheck.isMasterForApp;'
       );
 
-      // Встраиваем живой опрос Cloudflare Workers + D1 в subscribeToActiveLicenseCloud
-      if (!subPart.includes('CENTRAL_CF_SUB_POLL_V1')) {
-        subPart = subPart.replace(
-          /(export\s+function\s+subscribeToActiveLicenseCloud\s*\([^)]*\)[^{]*\{)/,
-          `$1
-  // CENTRAL_CF_SUB_POLL_V1: периодическая сверка активной лицензии с Cloudflare D1
+      const cfPollBlock = `// CENTRAL_CF_SUB_POLL_V1: периодическая сверка активной лицензии с Cloudflare D1
   let _cfDisposed = false;
   let _cfTimer: ReturnType<typeof setInterval> | null = null;
+  let _cfUnsubLocalUpdate: (() => void) | null = null;
   let _lastCfRevision = -1;
   const _pollCloudflare = async () => {
     if (_cfDisposed || typeof keyHash !== 'string' || !keyHash) return;
@@ -1929,32 +2332,78 @@ $1`
         return;
       }
       const rev = typeof cfData.adminRevision === 'number' ? cfData.adminRevision : 0;
-      if (rev !== _lastCfRevision && _lastCfRevision !== -1) {
-        if (typeof (callbacks as { onRemoteUpdate?: (d: unknown) => void }).onRemoteUpdate === 'function') {
-          (callbacks as { onRemoteUpdate: (d: unknown) => void }).onRemoteUpdate(cfData);
+      const localSess = typeof getLicenseSession === 'function' ? getLicenseSession(scope) : null;
+      const localRev = typeof localSess?.adminRevision === 'number' ? localSess.adminRevision : -1;
+      const hasNewRevision = (_lastCfRevision !== -1 && rev !== _lastCfRevision) || (localRev !== -1 && rev > localRev);
+      if (hasNewRevision) {
+        if (typeof saveActiveLicenseSession === 'function') {
+          saveActiveLicenseSession(scope, keyHash, {
+            isCloud: true,
+            adminRevision: rev,
+            isMaster: cfAccess.isMasterForApp,
+          });
+        }
+        if (cfData.locked && !cfAccess.isMasterForApp) {
+          const nextSnap = (scope === 'cipher' ? cfData.cipherSnapshot : cfData.basementOverrides) ?? {};
+          lockCalculation(scope, nextSnap as any, typeof cfData.rawCipherPreview === 'string' ? cfData.rawCipherPreview : undefined);
+        } else if (cfData.locked === false) {
+          clearCalculationLock(scope);
+        }
+        const shaped = {
+          ...cfData,
+          isMaster: cfAccess.isMasterForApp,
+          isAdminPush: true,
+        };
+        if (typeof (callbacks as { onRemoteUpdate?: (d: unknown, p?: boolean) => void }).onRemoteUpdate === 'function') {
+          (callbacks as { onRemoteUpdate: (d: unknown, p?: boolean) => void }).onRemoteUpdate(shaped, true);
         } else if (typeof dispatchLicenseChangeEvent === 'function') {
           dispatchLicenseChangeEvent();
         }
       }
       _lastCfRevision = rev;
     } catch {
-      // network offline: ignore until next tick
+      // network error: retry next tick
     }
   };
   if (typeof window !== 'undefined' && getCentralCloudflareConfig().workerUrl) {
     void _pollCloudflare();
     _cfTimer = setInterval(() => void _pollCloudflare(), 25000);
     window.addEventListener('focus', _pollCloudflare);
-  }`
-        );
+    _cfUnsubLocalUpdate = subscribeCloudflareLicenseUpdated(keyHash, () => {
+      void _pollCloudflare();
+    });
+  }
+  // END_CENTRAL_CF_SUB_POLL_V1`;
 
-        if (subPart.includes('CENTRAL_CF_SUB_POLL_V1')) {
-          // Гарантируем остановку _cfTimer даже при раннем return () => {} если !db
-          subPart = subPart.replace(
-            /if\s*\(\s*!db\s*(?:\|\|\s*!keyHash)?\s*\)\s*return\s*\(\)\s*=>\s*\{\s*\};/,
-            `if (!db || !keyHash) {\n    return () => {\n      _cfDisposed = true;\n      if (_cfTimer) clearInterval(_cfTimer);\n      if (typeof window !== 'undefined') window.removeEventListener('focus', _pollCloudflare);\n    };\n  }`
-          );
-        }
+      if (subPart.includes('// CENTRAL_CF_SUB_POLL_V1') && subPart.includes('// END_CENTRAL_CF_SUB_POLL_V1')) {
+        subPart = subPart.replace(
+          /\/\/\s*CENTRAL_CF_SUB_POLL_V1[\s\S]*?\/\/\s*END_CENTRAL_CF_SUB_POLL_V1/,
+          cfPollBlock
+        );
+      } else if (subPart.includes('// CENTRAL_CF_SUB_POLL_V1')) {
+        subPart = subPart.replace(
+          /\/\/\s*CENTRAL_CF_SUB_POLL_V1[\s\S]*?window\.addEventListener\('focus',\s*_pollCloudflare\);\s*\n\s*\}/,
+          cfPollBlock
+        );
+      } else {
+        subPart = subPart.replace(
+          /(export\s+function\s+subscribeToActiveLicenseCloud\s*\([^)]*\)[^{]*\{)/,
+          `$1\n  ${cfPollBlock}`
+        );
+      }
+
+      if (subPart.includes('CENTRAL_CF_SUB_POLL_V1')) {
+        subPart = subPart.replace(
+          /if\s*\(\s*!db\s*(?:\|\|\s*!keyHash)?\s*\)\s*return\s*\(\)\s*=>\s*\{\s*\};/,
+          `if (!db || !keyHash) {\n    return () => {\n      _cfDisposed = true;\n      if (_cfTimer) clearInterval(_cfTimer);\n      _cfUnsubLocalUpdate?.();\n      if (typeof window !== 'undefined') window.removeEventListener('focus', _pollCloudflare);\n    };\n  }`
+        );
+        subPart = subPart.replace(
+          /if\s*\(\s*_cfTimer\s*\)\s*clearInterval\(_cfTimer\);([ \t]*\r?\n[ \t]*)([^\n]*)/g,
+          (m, ws, nextLine) =>
+            nextLine.includes('_cfUnsubLocalUpdate')
+              ? m
+              : `if (_cfTimer) clearInterval(_cfTimer);${ws}_cfUnsubLocalUpdate?.();${ws}${nextLine}`
+        );
       }
 
       next = `${next.slice(0, subStart)}${subPart}`;
@@ -1967,15 +2416,13 @@ $1`
   }
 
   // 12. Обновляем syncLockToCloud / updateLicenseParamsCloud для прямой отправки в Cloudflare Workers + D1
-  next = patchSyncAndParamsForCloudflare(next);
+  next = patchSyncAndParamsForCloudflare(next, safeAppId);
 
-  // 13. Для TGU (isNativeUnified): опрос Cloudflare D1 внутри subscribeActiveLicenseCloud
-  if (isNativeUnified && next.includes('export function subscribeActiveLicenseCloud') && !next.includes('CENTRAL_CF_UNIFIED_POLL_V1')) {
-    next = next.replace(
-      /(export\s+function\s+subscribeActiveLicenseCloud\s*\([^)]*\)[^{]*\{)/,
-      `$1
-  // CENTRAL_CF_UNIFIED_POLL_V1: периодическая синхронизация сессий с Cloudflare D1
+  // 13. Для TGU (isNativeUnified): опрос Cloudflare D1 внутри subscribeActiveLicenseCloud (с синхронизацией locked + snapshot)
+  if (isNativeUnified && next.includes('export function subscribeActiveLicenseCloud')) {
+    const unifiedPollBlock = `// CENTRAL_CF_UNIFIED_POLL_V1: периодическая синхронизация сессий с Cloudflare D1
   let _cfUnifiedTimer: ReturnType<typeof setInterval> | null = null;
+  let _cfUnsubUnifiedLocal: (() => void) | null = null;
   const _pollAllUnifiedCf = async () => {
     const _cfg = getCentralCloudflareConfig();
     if (!_cfg.workerUrl || typeof window === 'undefined') return;
@@ -2002,6 +2449,26 @@ $1`
         const nextIsMaster = isMasterForApp(nextMasterApps, subjectToAppId(subject), st.isMaster, st.subject);
         const nextRev = st.adminRevision ?? 0;
         const nextActive = st.active !== false;
+        const nextLocked = Boolean(st.locked);
+        if (typeof cacheLicenseSnapshot === 'function') {
+          cacheLicenseSnapshot({
+            keyHash: s.keyHash,
+            scope: st.scope ?? s.scope,
+            subject: st.subject ?? s.subject,
+            pairId: st.pairId ?? s.keyHash.slice(0, 12),
+            active: nextActive,
+            activated: Boolean(st.activated),
+            locked: nextLocked,
+            isMaster: nextIsMaster,
+            masterApps: nextMasterApps,
+            enabledCalculations: nextEnabled,
+            adminRevision: nextRev,
+            cipherSnapshot: st.cipherSnapshot ?? null,
+            basementOverrides: st.basementOverrides ?? null,
+            rawCipherPreview: st.rawCipherPreview ?? '',
+            cachedAt: new Date().toISOString(),
+          });
+        }
         if (
           nextActive !== s.active ||
           nextRev !== (s.adminRevision ?? 0) ||
@@ -2016,13 +2483,14 @@ $1`
             adminRevision: nextRev,
           };
           saveActiveSession(upd);
+          if (typeof dispatchLicenseChangeEvent === 'function') dispatchLicenseChangeEvent();
           onSync?.(upd);
           if (!nextActive) {
             onRevoked?.('Лицензия была отключена администратором.');
           }
         }
       } catch {
-        // offline
+        // network error: retry next tick
       }
     }
   };
@@ -2030,16 +2498,243 @@ $1`
     void _pollAllUnifiedCf();
     _cfUnifiedTimer = setInterval(() => void _pollAllUnifiedCf(), 25000);
     window.addEventListener('focus', _pollAllUnifiedCf);
-  }`
-    );
+    _cfUnsubUnifiedLocal = subscribeCloudflareLicenseUpdated(null, () => {
+      void _pollAllUnifiedCf();
+    });
+  }
+  // END_CENTRAL_CF_UNIFIED_POLL_V1`;
+
+    if (next.includes('// CENTRAL_CF_UNIFIED_POLL_V1') && next.includes('// END_CENTRAL_CF_UNIFIED_POLL_V1')) {
+      next = next.replace(
+        /\/\/\s*CENTRAL_CF_UNIFIED_POLL_V1[\s\S]*?\/\/\s*END_CENTRAL_CF_UNIFIED_POLL_V1/,
+        unifiedPollBlock
+      );
+    } else if (next.includes('// CENTRAL_CF_UNIFIED_POLL_V1')) {
+      next = next.replace(
+        /\/\/\s*CENTRAL_CF_UNIFIED_POLL_V1[\s\S]*?window\.addEventListener\('focus',\s*_pollAllUnifiedCf\);\s*\n\s*\}/,
+        unifiedPollBlock
+      );
+    } else {
+      next = next.replace(
+        /(export\s+function\s+subscribeActiveLicenseCloud\s*\([^)]*\)[^{]*\{)/,
+        `$1\n  ${unifiedPollBlock}`
+      );
+    }
 
     next = next.replace(
       /(if\s*\(\s*typeof window === 'undefined' \|\| !db\s*\)\s*\{\s*\n\s*return )\(\)\s*=>\s*\{\};/,
-      `$1() => {\n      if (_cfUnifiedTimer) clearInterval(_cfUnifiedTimer);\n      if (typeof window !== 'undefined') window.removeEventListener('focus', _pollAllUnifiedCf);\n    };`
+      `$1() => {\n      if (_cfUnifiedTimer) clearInterval(_cfUnifiedTimer);\n      _cfUnsubUnifiedLocal?.();\n      if (typeof window !== 'undefined') window.removeEventListener('focus', _pollAllUnifiedCf);\n    };`
     );
   }
 
-  // 14. Для всех 3 приложений: добавляем loadCentralLicenseByKeyForAdmin для прямого перехода по ?autoKey=...
+  // 14. Админ-операции внутри клиентских приложений через Cloudflare Workers + D1 (ЕЦУЛ)
+  next = injectOrReplaceFunctionHook(next, 'subscribeAdminCloudLicenses', 'CENTRAL_CF_ADMIN_SUB_LICENSES_V2', (params) => {
+    const onData = params[0] || 'onData';
+    const onError = params[1] || 'onError';
+    return `if (getCentralCloudflareConfig().workerUrl) {
+  if (!isCloudflareAdminSignedIn()) {
+    if (!db || !auth || !isSignedInAdmin(auth.currentUser)) {
+      ${onError}(new Error('ADMIN_CF_AUTH_REQUIRED: Подключитесь к ЕЦУЛ с паролем администратора.'));
+      return () => {};
+    }
+  } else {
+    let disposed = false;
+    const loadFromCf = async () => {
+      if (disposed || !isCloudflareAdminSignedIn()) return;
+      try {
+        const res = await fetchAdminCloudflareLicenses();
+        if (disposed) return;
+        const rows = Array.isArray(res?.licenses) ? res.licenses : [];
+        ${onData}(rows.map((r: any) => buildManagedLicenseFromCloudflare(r, '${safeAppId}')));
+      } catch (err) {
+        if (!disposed) ${onError}(err instanceof Error ? err : new Error(String(err)));
+      }
+    };
+    void loadFromCf();
+    const timer = typeof window !== 'undefined' ? window.setInterval(() => void loadFromCf(), 20000) : 0;
+    const unsubRefresh = subscribeCloudflareAdminDataChanges(() => void loadFromCf());
+    return () => {
+      disposed = true;
+      if (timer && typeof window !== 'undefined') window.clearInterval(timer);
+      unsubRefresh();
+    };
+  }
+}`;
+  });
+
+  for (const createFn of ['createUnifiedLicenseCloud', 'createLicensePairCloud', 'createLicenseCloud']) {
+    next = injectOrReplaceFunctionHook(next, createFn, 'CENTRAL_CF_ADMIN_CREATE_V2', (params) => {
+      const p0 = params[0] || 'params';
+      const p1 = params[1];
+      const p2 = params[2];
+      return `if (getCentralCloudflareConfig().workerUrl && isCloudflareAdminSignedIn()) {
+  const payload = typeof ${p0} === 'object' && ${p0} !== null
+    ? { subject: '${safeAppId === 'ecology' ? 'ecology' : safeAppId === 'tgu' ? 'tgu' : 'teplofiz'}', ...${p0} }
+    : { ownerName: String(${p0} || 'Пользователь'), ${p1 ? `scope: ${p1},` : ''} ${p2 ? `notes: ${p2},` : ''} subject: '${safeAppId === 'ecology' ? 'ecology' : safeAppId === 'tgu' ? 'tgu' : 'teplofiz'}' };
+  const res = await postAdminCloudflareCreateLicense(payload);
+  return {
+    ...res,
+    cipherCode: res?.keyCode,
+    basementCode: res?.keyCode,
+    keyCode: res?.keyCode,
+    keyHash: res?.keyHash,
+    pairId: res?.pairId,
+  };
+}`;
+    });
+  }
+
+  next = injectOrReplaceFunctionHook(next, 'setLicensesActiveCloud', 'CENTRAL_CF_ADMIN_ACTIVE_V2', (params) => {
+    const p0 = params[0] || 'keyHashes';
+    const p1 = params[1] || 'active';
+    return `if (getCentralCloudflareConfig().workerUrl && isCloudflareAdminSignedIn()) {
+  if (Array.isArray(${p0}) && ${p0}.length > 0) await postAdminCloudflareBulkActive(${p0}, Boolean(${p1}));
+  return;
+}`;
+  });
+
+  next = injectOrReplaceFunctionHook(next, 'setLicensesArchivedCloud', 'CENTRAL_CF_ADMIN_ARCHIVE_V2', (params) => {
+    const p0 = params[0] || 'keyHashes';
+    const p1 = params[1] || 'archived';
+    return `if (getCentralCloudflareConfig().workerUrl && isCloudflareAdminSignedIn()) {
+  if (Array.isArray(${p0}) && ${p0}.length > 0) await postAdminCloudflareBulkArchive(${p0}, Boolean(${p1}));
+  return;
+}`;
+  });
+
+  next = injectOrReplaceFunctionHook(next, 'deleteLicensesCloud', 'CENTRAL_CF_ADMIN_DELETE_V2', (params) => {
+    const p0 = params[0] || 'keyHashes';
+    return `if (getCentralCloudflareConfig().workerUrl && isCloudflareAdminSignedIn()) {
+  if (Array.isArray(${p0}) && ${p0}.length > 0) await postAdminCloudflareBulkDelete(${p0});
+  return;
+}`;
+  });
+
+  next = injectOrReplaceFunctionHook(next, 'updateLicenseCalculationsCloud', 'CENTRAL_CF_ADMIN_CALCS_V2', (params) => {
+    const p0 = params[0] || 'keyHash';
+    const p1 = params[1] || 'enabledCalculations';
+    return `if (getCentralCloudflareConfig().workerUrl && isCloudflareAdminSignedIn()) {
+  await patchAdminCloudflareLicense(${p0}, { enabledCalculations: ${p1} });
+  return;
+}`;
+  });
+
+  next = injectOrReplaceFunctionHook(next, 'setLicenseAutoApproveCloud', 'CENTRAL_CF_ADMIN_AUTOAPPROVE_V2', (params) => {
+    const p0 = params[0] || 'keyHash';
+    const p1 = params[1] || 'enabled';
+    return `if (getCentralCloudflareConfig().workerUrl && isCloudflareAdminSignedIn()) {
+  await patchAdminCloudflareLicense(${p0}, { autoApproveChangeRequests: Boolean(${p1}) });
+  return;
+}`;
+  });
+
+  for (const metaFn of ['updateLicensePermissionsAndContactsCloud', 'updateLicenseOwnerCloud', 'updateLicenseMetaCloud']) {
+    next = injectOrReplaceFunctionHook(next, metaFn, 'CENTRAL_CF_ADMIN_META_V2', (params) => {
+      const p0 = params[0] || 'keyHash';
+      const p1 = params[1] || 'params';
+      return `if (getCentralCloudflareConfig().workerUrl && isCloudflareAdminSignedIn()) {
+  const obj = typeof ${p1} === 'object' && ${p1} !== null ? ${p1} : { ownerName: ${p1} };
+  await patchAdminCloudflareLicense(${p0}, obj);
+  return;
+}`;
+    });
+  }
+
+  next = injectOrReplaceFunctionHook(next, 'setMasterKeysForAppCloud', 'CENTRAL_CF_ADMIN_MASTERS_V2', (params) => {
+    const p1 = params[1] || 'appId';
+    const p2 = params[2] || 'targetKeyHashes';
+    return `if (getCentralCloudflareConfig().workerUrl && isCloudflareAdminSignedIn()) {
+  await postAdminCloudflareSetMasters(${p1}, Array.isArray(${p2}) ? ${p2} : []);
+  return;
+}`;
+  });
+
+  next = injectOrReplaceFunctionHook(next, 'toggleMasterKeyForAppCloud', 'CENTRAL_CF_ADMIN_TOGGLE_MASTER_V2', (params) => {
+    const p0 = params[0] || 'allRecords';
+    const p1 = params[1] || 'targetKeyHash';
+    const p2 = params[2] || 'appId';
+    const p3 = params[3] || 'makeMaster';
+    return `if (getCentralCloudflareConfig().workerUrl && isCloudflareAdminSignedIn()) {
+  const curForApp = (Array.isArray(${p0}) ? ${p0} : [])
+    .filter((r: any) => Array.isArray(r?.masterApps) ? r.masterApps.includes(${p2}) : Boolean(r?.isMaster))
+    .map((r: any) => r.keyHash);
+  const nextHashes = ${p3}
+    ? Array.from(new Set([...curForApp, ${p1}]))
+    : curForApp.filter((h: string) => h !== ${p1});
+  await postAdminCloudflareSetMasters(${p2}, nextHashes);
+  return;
+}`;
+  });
+
+  next = injectOrReplaceFunctionHook(next, 'setMasterPairCloud', 'CENTRAL_CF_ADMIN_MASTER_PAIR_V2', (params) => {
+    const p0 = params[0] || 'keyHash';
+    const p1 = params[1] || 'isMaster';
+    return `if (getCentralCloudflareConfig().workerUrl && isCloudflareAdminSignedIn()) {
+  await patchAdminCloudflareLicense(${p0}, {
+    isMaster: Boolean(${p1}),
+    masterApps: ${p1} ? ['${safeAppId}'] : [],
+  });
+  return;
+}`;
+  });
+
+  for (const crSubFn of ['subscribeAdminCloudChangeRequests', 'subscribeCloudChangeRequests']) {
+    next = injectOrReplaceFunctionHook(next, crSubFn, 'CENTRAL_CF_ADMIN_SUB_CR_V2', (params) => {
+      const onData = params[0] || 'onData';
+      const onError = params[1] || 'onError';
+      return `if (getCentralCloudflareConfig().workerUrl) {
+  if (!isCloudflareAdminSignedIn()) {
+    if (!db || !auth || !isSignedInAdmin(auth.currentUser)) {
+      ${onError}?.(new Error('ADMIN_CF_AUTH_REQUIRED: Подключитесь к ЕЦУЛ с паролем администратора.'));
+      return () => {};
+    }
+  } else {
+    let disposed = false;
+    const loadFromCf = async () => {
+      if (disposed || !isCloudflareAdminSignedIn()) return;
+      try {
+        const list = await fetchAdminCloudflareChangeRequests();
+        if (!disposed) ${onData}(list.map((r: any) => buildClientChangeRequestFromCloudflare(r)));
+      } catch (err) {
+        if (!disposed) ${onError}?.(err instanceof Error ? err : new Error(String(err)));
+      }
+    };
+    void loadFromCf();
+    const timer = typeof window !== 'undefined' ? window.setInterval(() => void loadFromCf(), 20000) : 0;
+    const unsubRefresh = subscribeCloudflareAdminDataChanges(() => void loadFromCf());
+    return () => {
+      disposed = true;
+      if (timer && typeof window !== 'undefined') window.clearInterval(timer);
+      unsubRefresh();
+    };
+  }
+}`;
+    });
+  }
+
+  for (const resolveCrFn of ['resolveChangeRequestCloud', 'updateChangeRequestStatusCloud']) {
+    next = injectOrReplaceFunctionHook(next, resolveCrFn, 'CENTRAL_CF_ADMIN_RESOLVE_CR_V2', (params) => {
+      const p0 = params[0] || 'id';
+      const p1 = params[1] || 'status';
+      const p2 = params[2];
+      return `if (getCentralCloudflareConfig().workerUrl && isCloudflareAdminSignedIn()) {
+  const st = String(${p1} || 'approved');
+  const apply = st === 'approved' || st === 'resolved';
+  await patchAdminCloudflareChangeRequest(${p0}, st, ${p2 ? `typeof ${p2} === 'string' ? ${p2} : undefined` : 'undefined'}, apply);
+  return;
+}`;
+    });
+  }
+
+  next = injectOrReplaceFunctionHook(next, 'deleteChangeRequestCloud', 'CENTRAL_CF_ADMIN_DEL_CR_V2', (params) => {
+    const p0 = params[0] || 'id';
+    return `if (getCentralCloudflareConfig().workerUrl && isCloudflareAdminSignedIn()) {
+  await deleteAdminCloudflareChangeRequest(${p0});
+  return;
+}`;
+  });
+
+  // 15. Для всех 3 приложений: добавляем loadCentralLicenseByKeyForAdmin для прямого перехода по ?autoKey=...
   if (next.includes('CENTRAL_ADMIN_DEEPLINK_HELPER_V1')) {
     const startIdx = next.indexOf('// CENTRAL_ADMIN_DEEPLINK_HELPER_V1');
     next = `${next.slice(0, startIdx).trimEnd()}\n${buildAdminDeepLinkHelperSnippet(safeAppId)}`;
@@ -2148,11 +2843,18 @@ function getTguCentralWorkerUrl(): string {
     "$1'pending'"
   );
 
-  // 1b. Отправка в Cloudflare Workers + D1 + авто-одобрение для ТГУ
-  if (!next.includes('CENTRAL_TGU_AUTO_APPROVE_V1')) {
-    next = next.replace(
-      /(try\s*\{\s*\n\s*await setDoc\(doc\(db,\s*CHANGE_REQUESTS_COL,\s*id\),\s*payload\);)/,
-      `// CENTRAL_TGU_AUTO_APPROVE_V1
+  // 1b. Отправка в Cloudflare Workers + D1 + авто-одобрение для ТГУ (сохраняя фиксацию, если не unlock)
+  const upgradedTguAutoBlock = `// CENTRAL_TGU_AUTO_APPROVE_V1
+  const _tguCleanChanges = (Array.isArray(cleanRequestedChanges) ? cleanRequestedChanges : []).map((c: any) => ({
+    ...c,
+    isCustomProposal: Boolean(c?.isCustomProposal || c?.fieldKey === 'custom'),
+  }));
+  const _tguHasCustomProposal = _tguCleanChanges.some(
+    (c: any) => Boolean(c?.isCustomProposal) || c?.fieldKey === 'custom'
+  );
+  const _tguWantsUnlock = _tguCleanChanges.some(
+    (c: any) => c?.fieldKey === 'unlock' || c?.fieldKey === 'unlockEconomics'
+  );
   const _tguWorkerUrl = getTguCentralWorkerUrl();
   if (_tguWorkerUrl) {
     try {
@@ -2165,12 +2867,15 @@ function getTguCentralWorkerUrl(): string {
           appId: 'tgu',
           keyHash: validKeyHash || payload.keyHash || null,
           requestedCalculations: ['tgu_1'],
-          requestedChanges: cleanRequestedChanges,
+          requestedChanges: _tguCleanChanges,
           createdAt: new Date().toISOString(),
         }),
       });
       if (cfRes.ok) {
         const cfJson = (await cfRes.json().catch(() => ({}))) as { id?: string; status?: string; autoApproved?: boolean };
+        if ((cfJson.status === 'approved' || cfJson.autoApproved) && validKeyHash && typeof window !== 'undefined') {
+          window.dispatchEvent(new CustomEvent('cf_hub_license_updated', { detail: { keyHash: validKeyHash } }));
+        }
         return {
           syncedToCloud: true,
           id: cfJson.id || id,
@@ -2182,7 +2887,7 @@ function getTguCentralWorkerUrl(): string {
     }
   }
   let isAutoApproved = false;
-  if (validKeyHash && db) {
+  if (validKeyHash && db && !_tguHasCustomProposal) {
     try {
       const licSnap = await getDoc(doc(db, 'licenses', validKeyHash));
       if (licSnap.exists()) {
@@ -2205,12 +2910,7 @@ function getTguCentralWorkerUrl(): string {
   }
   try {
     await setDoc(doc(db, CHANGE_REQUESTS_COL, id), payload);
-    if (
-      isAutoApproved &&
-      validKeyHash &&
-      (cleanRequestedChanges.length === 0 ||
-        cleanRequestedChanges.some((c) => c.fieldKey !== 'permissions'))
-    ) {
+    if (isAutoApproved && validKeyHash && _tguWantsUnlock) {
       try {
         await updateDoc(doc(db, 'licenses', validKeyHash), {
           locked: false,
@@ -2220,7 +2920,104 @@ function getTguCentralWorkerUrl(): string {
       } catch {
         // ignore unlock failure
       }
-    }`
+    }
+  // END_CENTRAL_TGU_AUTO_APPROVE_V1`;
+
+  if (next.includes('// CENTRAL_TGU_AUTO_APPROVE_V1') && next.includes('// END_CENTRAL_TGU_AUTO_APPROVE_V1')) {
+    next = next.replace(
+      /\/\/ CENTRAL_TGU_AUTO_APPROVE_V1[\s\S]*?\/\/ END_CENTRAL_TGU_AUTO_APPROVE_V1/,
+      upgradedTguAutoBlock
+    );
+  } else if (next.includes('// CENTRAL_TGU_AUTO_APPROVE_V1')) {
+    next = next.replace(
+      /\/\/ CENTRAL_TGU_AUTO_APPROVE_V1[\s\S]*?catch\s*\{\s*\n\s*\/\/ ignore unlock failure\s*\n\s*\}\s*\n\s*\}/,
+      upgradedTguAutoBlock
+    );
+  } else {
+    next = next.replace(
+      /(try\s*\{\s*\n\s*await setDoc\(doc\(db,\s*CHANGE_REQUESTS_COL,\s*id\),\s*payload\);)/,
+      upgradedTguAutoBlock
+    );
+  }
+
+  // 1c. Если в файле присутствуют админские функции заявок ТГУ, подключаем их к Cloudflare Workers + D1
+  if (
+    next.includes('subscribeAllChangeRequestsCloud') ||
+    next.includes('updateChangeRequestStatusCloud') ||
+    next.includes('deleteChangeRequestCloud')
+  ) {
+    next = ensureNamedImports(next, '../logic/firebaseLicense', [
+      'getCentralCloudflareConfig',
+      'isCloudflareAdminSignedIn',
+      'fetchAdminCloudflareChangeRequests',
+      'buildClientChangeRequestFromCloudflare',
+      'patchAdminCloudflareChangeRequest',
+      'deleteAdminCloudflareChangeRequest',
+      'subscribeCloudflareAdminDataChanges',
+    ]);
+
+    next = injectOrReplaceFunctionHook(
+      next,
+      'subscribeAllChangeRequestsCloud',
+      'CENTRAL_CF_TGU_ADMIN_SUB_CR_V1',
+      (params) => {
+        const onData = params[0] || 'onData';
+        const onError = params[1] || 'onError';
+        return `if (getCentralCloudflareConfig().workerUrl) {
+  if (!isCloudflareAdminSignedIn()) {
+    ${onError}?.(new Error('ADMIN_CF_AUTH_REQUIRED: Подключитесь к ЕЦУЛ с паролем администратора.'));
+    return () => {};
+  }
+  let disposed = false;
+  const loadFromCf = async () => {
+    if (disposed || !isCloudflareAdminSignedIn()) return;
+    try {
+      const list = await fetchAdminCloudflareChangeRequests();
+      if (!disposed) ${onData}(list.map((r: any) => buildClientChangeRequestFromCloudflare(r)));
+    } catch (err) {
+      if (!disposed) ${onError}?.(err instanceof Error ? err : new Error(String(err)));
+    }
+  };
+  void loadFromCf();
+  const timer = typeof window !== 'undefined' ? window.setInterval(() => void loadFromCf(), 20000) : 0;
+  const unsubRefresh = subscribeCloudflareAdminDataChanges(() => void loadFromCf());
+  return () => {
+    disposed = true;
+    if (timer && typeof window !== 'undefined') window.clearInterval(timer);
+    unsubRefresh();
+  };
+}`;
+      }
+    );
+
+    next = injectOrReplaceFunctionHook(
+      next,
+      'updateChangeRequestStatusCloud',
+      'CENTRAL_CF_TGU_ADMIN_RESOLVE_CR_V1',
+      (params) => {
+        const p0 = params[0] || 'id';
+        const p1 = params[1] || 'status';
+        const p2 = params[2];
+        return `if (getCentralCloudflareConfig().workerUrl && isCloudflareAdminSignedIn()) {
+  const st = String(${p1} || 'approved');
+  const apply = st === 'approved' || st === 'resolved';
+  await patchAdminCloudflareChangeRequest(${p0}, st, ${p2 ? `typeof ${p2} === 'string' ? ${p2} : undefined` : 'undefined'}, apply);
+  return;
+}`;
+      }
+    );
+
+    next = injectOrReplaceFunctionHook(
+      next,
+      'deleteChangeRequestCloud',
+      'CENTRAL_CF_TGU_ADMIN_DEL_CR_V1',
+      (params) => {
+        const p0 = params[0] || 'id';
+        return `if (getCentralCloudflareConfig().workerUrl && isCloudflareAdminSignedIn()) {
+  await deleteAdminCloudflareChangeRequest(${p0});
+  return;
+}`;
+      }
     );
   }
 
@@ -2260,7 +3057,7 @@ export function buildEcologyChangeRequestsLogicTs(options?: { workerUrl?: string
  * Модуль заявок на изменение параметров и прав расчёта (Инженерная экология)
  * - Сохраняет локальную историю заявок в localStorage
  * - Отправляет заявки в Cloudflare Workers + D1 (или Firebase Firestore fallback) с appId='ecology'
- * - Поддерживает автоматическое одобрение заявок при включённом авто-ответе в Едином Центре
+ * - Поддерживает автоматическое одобрение заявок с применением параметров без снятия фиксации (кроме unlock)
  * - Формирует быстрые ссылки уведомления администратора в Telegram и по Email
  */
 
@@ -2308,6 +3105,7 @@ export interface EcologyChangeRequestItem {
   fieldLabel: string;
   currentValue: string;
   targetValue: string;
+  isCustomProposal?: boolean;
 }
 
 export interface EcologyChangeRequestRecord {
@@ -2512,12 +3310,16 @@ export async function submitEcologyChangeRequest(input: {
   }
 
   const cleanChanges = input.requestedChanges
-    .map((c) => ({
-      fieldKey: (c.fieldKey || 'custom').trim().slice(0, 64),
-      fieldLabel: (c.fieldLabel || 'Параметр').trim().slice(0, 120),
-      currentValue: (c.currentValue || '').trim().slice(0, 240),
-      targetValue: (c.targetValue || '').trim().slice(0, 240),
-    }))
+    .map((c) => {
+      const fk = (c.fieldKey || 'custom').trim().slice(0, 64);
+      return {
+        fieldKey: fk,
+        fieldLabel: (c.fieldLabel || 'Параметр').trim().slice(0, 120),
+        currentValue: (c.currentValue || '').trim().slice(0, 240),
+        targetValue: (c.targetValue || '').trim().slice(0, 240),
+        isCustomProposal: Boolean(c.isCustomProposal || fk === 'custom'),
+      };
+    })
     .filter((c) => Boolean(c.targetValue));
 
   const cleanMessage = (input.message || '').trim().slice(0, 1000);
@@ -2566,8 +3368,12 @@ export async function submitEcologyChangeRequest(input: {
     }
   };
 
-  const wantsUnlock =
-    cleanChanges.length === 0 || cleanChanges.some((c) => c.fieldKey !== 'permissions');
+  // Фиксация снимается только при явном запросе разблокировки (unlock / unlockEconomics);
+  // при изменении параметров расчёт остаётся зафиксированным (locked: true)
+  const wantsUnlock = cleanChanges.some(
+    (c) => c.fieldKey === 'unlock' || c.fieldKey === 'unlockEconomics'
+  );
+  const hasCustomProposal = cleanChanges.some((c) => c.isCustomProposal || c.fieldKey === 'custom');
 
   const workerUrl = getEcologyCentralWorkerUrl();
   if (workerUrl) {
@@ -2603,7 +3409,12 @@ export async function submitEcologyChangeRequest(input: {
           isAutoApproved = true;
           autoAdminNote =
             cfData.adminNote || 'Автоматический ответ: заявка одобрена автоматически.';
-          if (wantsUnlock) unlockEcologyLocally();
+          if (wantsUnlock) {
+            unlockEcologyLocally();
+          } else if (activeHash && typeof window !== 'undefined') {
+            window.dispatchEvent(new CustomEvent('cf_hub_license_updated', { detail: { keyHash: activeHash } }));
+            dispatchLicenseChangeEvent();
+          }
         }
       }
     } catch (err) {
@@ -2613,7 +3424,7 @@ export async function submitEcologyChangeRequest(input: {
 
   if (!syncedToCloud && db) {
     try {
-      if (activeHash) {
+      if (activeHash && !hasCustomProposal) {
         try {
           const licSnap = await getDoc(doc(db, 'licenses', activeHash));
           if (licSnap.exists()) {
@@ -2649,6 +3460,7 @@ export async function submitEcologyChangeRequest(input: {
           fieldLabel: c.fieldLabel,
           currentValue: c.currentValue,
           requestedValue: c.targetValue,
+          isCustomProposal: Boolean(c.isCustomProposal),
         })),
         status: isAutoApproved ? 'approved' : 'pending',
         autoApproved: isAutoApproved,
@@ -2764,6 +3576,49 @@ import {
 } from '../logic/changeRequests';
 
 // CENTRAL_ECOLOGY_VARIANTS_V1: выпадающие списки вариантов для заявок Экологии
+const ECO_CITY_VARIANTS = [
+  'МНСК (Минск)',
+  'ГМЛ (Гомель)',
+  'БРСТ (Брест)',
+  'ВТБ (Витебск)',
+  'ГРД (Гродно)',
+  'МГЛ (Могилёв)',
+  'ХАБ (Хабаровск)',
+  'МСК (Москва)',
+  'СПБ (Санкт-Петербург)',
+  'БРН (Барановичи)',
+  'ББР (Бобруйск)',
+  'МЗР (Мозырь)',
+  'НВП (Новополоцк)',
+  'ПЛЦ (Полоцк)',
+];
+
+const ECO_FUEL_VARIANTS = [
+  'gorlovsky_dm — Уголь каменный ДМ',
+  'gorlovsky_ar — Антрацит АР',
+  'donetsk_dr — Уголь ДР',
+  'peat_brick — Торфобрикет (БТ)',
+  'wood_dry — Древесное топливо (щепа / дрова)',
+  'mazut_low — Мазут малосернистый М100',
+  'natural_gas — Природный газ',
+];
+
+const ECO_FURNACE_VARIANTS = [
+  'ТПР — Пневмомеханическая + неподвижная решётка',
+  'СТР — Слоевая ручная решётка',
+  'ТЦР — Цепная решётка прямого/обратного хода',
+  'КТС — Камерная пылеугольная (сухое шлакоудаление)',
+  'КТЖ — Камерная пылеугольная (жидкое шлакоудаление)',
+  'ГМГ — Газомазутная горелочная топка',
+];
+
+const ECO_COLLECTOR_VARIANTS = [
+  'ЦН-15 (циклон одиночный)',
+  'ЦН-15-4 (групповой циклон)',
+  'МВ-УО (мокрый золоуловитель)',
+  'ЭГА (электрофильтр)',
+];
+
 const ECOLOGY_FIELD_VARIANTS: Record<string, string[]> = {
   region: [
     'Минская область',
@@ -2800,45 +3655,15 @@ const ECOLOGY_FIELD_VARIANTS: Record<string, string[]> = {
     'Зона 3: Населённый пункт до 50 тыс. чел. (коэфф. 1.0)',
     'Курортная / рекреационная территория (коэфф. 1.5)',
   ],
-  cityId: [
-    'МНСК (Минск)',
-    'ГМЛ (Гомель)',
-    'БРСТ (Брест)',
-    'ВТБ (Витебск)',
-    'ГРД (Гродно)',
-    'МГЛ (Могилёв)',
-    'ХАБ (Хабаровск)',
-    'МСК (Москва)',
-    'СПБ (Санкт-Петербург)',
-    'БРН (Барановичи)',
-    'ББР (Бобруйск)',
-    'МЗР (Мозырь)',
-    'НВП (Новополоцк)',
-    'ПЛЦ (Полоцк)',
-  ],
-  fuelId: [
-    'gorlovsky_dm — Уголь каменный ДМ',
-    'gorlovsky_ar — Антрацит АР',
-    'donetsk_dr — Уголь ДР',
-    'peat_brick — Торфобрикет (БТ)',
-    'wood_dry — Древесное топливо (щепа / дрова)',
-    'mazut_low — Мазут малосернистый М100',
-    'natural_gas — Природный газ',
-  ],
-  furnaceId: [
-    'ТПР — Пневмомеханическая + неподвижная решётка',
-    'СТР — Слоевая ручная решётка',
-    'ТЦР — Цепная решётка прямого/обратного хода',
-    'КТС — Камерная пылеугольная (сухое шлакоудаление)',
-    'КТЖ — Камерная пылеугольная (жидкое шлакоудаление)',
-    'ГМГ — Газомазутная горелочная топка',
-  ],
-  collectorId: [
-    'ЦН-15 (циклон одиночный)',
-    'ЦН-15-4 (групповой циклон)',
-    'МВ-УО (мокрый золоуловитель)',
-    'ЭГА (электрофильтр)',
-  ],
+  economicsCurrency: ['у.е.', 'BYN'],
+  city: ECO_CITY_VARIANTS,
+  cityId: ECO_CITY_VARIANTS,
+  fuel: ECO_FUEL_VARIANTS,
+  fuelId: ECO_FUEL_VARIANTS,
+  furnace: ECO_FURNACE_VARIANTS,
+  furnaceId: ECO_FURNACE_VARIANTS,
+  collector: ECO_COLLECTOR_VARIANTS,
+  collectorId: ECO_COLLECTOR_VARIANTS,
 };
 
 interface ChangeRequestModalProps {
@@ -2882,6 +3707,7 @@ export const ChangeRequestModal: React.FC<ChangeRequestModalProps> = ({
   const [customLabel, setCustomLabel] = useState('');
   const [currentVal, setCurrentVal] = useState('');
   const [targetVal, setTargetVal] = useState('');
+  const [isCustomTargetMode, setIsCustomTargetMode] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [lastRecord, setLastRecord] = useState<EcologyChangeRequestRecord | null>(null);
@@ -2912,6 +3738,7 @@ export const ChangeRequestModal: React.FC<ChangeRequestModalProps> = ({
     setCustomLabel('');
     setCurrentVal(getEcologyCurrentFieldValue(defaultField, currentCipher));
     setTargetVal('');
+    setIsCustomTargetMode(false);
     if (currentCipher.studentName && !requesterName) {
       const full = currentCipher.groupName
         ? \`\${currentCipher.studentName} (\${currentCipher.groupName})\`
@@ -2928,11 +3755,13 @@ export const ChangeRequestModal: React.FC<ChangeRequestModalProps> = ({
     setFieldKey(nextField);
     setCurrentVal(getEcologyCurrentFieldValue(nextField, currentCipher));
     setTargetVal('');
+    setIsCustomTargetMode(false);
   };
 
   const handleFieldChange = (nextKey: string) => {
     setFieldKey(nextKey);
     setCurrentVal(getEcologyCurrentFieldValue(nextKey, currentCipher));
+    setIsCustomTargetMode(false);
     setTargetVal(
       nextKey === 'unlock' || nextKey === 'unlockEconomics'
         ? 'Снять фиксацию (разблокировать)'
@@ -2949,6 +3778,7 @@ export const ChangeRequestModal: React.FC<ChangeRequestModalProps> = ({
       fieldLabel: label,
       currentValue: currentVal.trim(),
       targetValue: tv,
+      isCustomProposal: isCustomTargetMode || fieldKey === 'custom',
     };
   };
 
@@ -2960,6 +3790,7 @@ export const ChangeRequestModal: React.FC<ChangeRequestModalProps> = ({
     }
     setRows((prev) => [...prev, row]);
     setTargetVal('');
+    setIsCustomTargetMode(false);
     setErrorMsg(null);
   };
 
@@ -2985,7 +3816,7 @@ export const ChangeRequestModal: React.FC<ChangeRequestModalProps> = ({
       setHistoryList(getLocalEcologyChangeRequests());
       onSubmitted?.(
         record.status === 'approved'
-          ? 'Заявка одобрена автоматически! Изменение параметров доступно сразу.'
+          ? 'Заявка одобрена автоматически! Параметры расчёта обновлены.'
           : record.source === 'cloud'
           ? 'Заявка на изменение отправлена в Единый Центр Лицензий!'
           : 'Заявка сохранена локально. Для мгновенной реакции отправьте уведомление в Telegram.'
@@ -3148,9 +3979,9 @@ export const ChangeRequestModal: React.FC<ChangeRequestModalProps> = ({
                 <div className="text-[11px] text-emerald-300">
                   ID: <span className="font-mono">{lastRecord.id}</span> ·{' '}
                   {lastRecord.status === 'approved'
-                    ? lastRecord.adminNote || 'Автоматический ответ активирован: можно сразу вносить изменения в расчёт.'
+                    ? lastRecord.adminNote || 'Автоматический ответ: изменение применено к расчёту.'
                     : lastRecord.source === 'cloud'
-                    ? 'Отправлена администратору в Единый Центр Лицензий (Firebase).'
+                    ? 'Отправлена администратору в Единый Центр Лицензий.'
                     : 'Сохранена локально — отправьте текст администратору в Telegram или на Email.'}
                 </div>
               </div>
@@ -3300,15 +4131,21 @@ export const ChangeRequestModal: React.FC<ChangeRequestModalProps> = ({
                   <div className="space-y-1">
                     <select
                       value={
-                        ECOLOGY_FIELD_VARIANTS[fieldKey].includes(targetVal)
-                          ? targetVal
-                          : targetVal
+                        isCustomTargetMode
                           ? '__CUSTOM__'
+                          : ECOLOGY_FIELD_VARIANTS[fieldKey].includes(targetVal)
+                          ? targetVal
                           : ''
                       }
                       onChange={(e) => {
                         const val = e.target.value;
-                        setTargetVal(val === '__CUSTOM__' ? '' : val);
+                        if (val === '__CUSTOM__') {
+                          setIsCustomTargetMode(true);
+                          setTargetVal('');
+                        } else {
+                          setIsCustomTargetMode(false);
+                          setTargetVal(val);
+                        }
                       }}
                       className="w-full bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1.5 text-white"
                     >
@@ -3320,7 +4157,7 @@ export const ChangeRequestModal: React.FC<ChangeRequestModalProps> = ({
                       ))}
                       <option value="__CUSTOM__">Предложить своё изменение...</option>
                     </select>
-                    {(!ECOLOGY_FIELD_VARIANTS[fieldKey].includes(targetVal) || targetVal === '') && (
+                    {isCustomTargetMode && (
                       <input
                         type="text"
                         value={targetVal}
@@ -3340,6 +4177,12 @@ export const ChangeRequestModal: React.FC<ChangeRequestModalProps> = ({
                   />
                 )}
               </div>
+
+              {(isCustomTargetMode || fieldKey === 'custom') && (
+                <div className="text-[11px] text-amber-300/90 bg-amber-950/35 border border-amber-500/30 rounded-lg px-2.5 py-1.5">
+                  Своё предложение всегда направляется на ручную проверку администратору.
+                </div>
+              )}
 
               <button
                 type="button"
@@ -3772,10 +4615,7 @@ function getCentralHubWorkerUrl(): string {
     );
   }
 
-  if (!next.includes('export function subscribeCreatorContactAutoRefresh')) {
-    next = `${next.trimEnd()}
-
-// CENTRAL_CREATOR_AUTO_REFRESH_V1: периодическое авто-обновление контактов автора во всех клиентских приложениях
+  const autoRefreshBlock = `// CENTRAL_CREATOR_AUTO_REFRESH_V1: периодическое авто-обновление контактов автора во всех клиентских приложениях
 export function subscribeCreatorContactAutoRefresh(): () => void {
   if (typeof window === 'undefined') return () => {};
   void fetchCreatorContactFromCloud();
@@ -3786,12 +4626,27 @@ export function subscribeCreatorContactAutoRefresh(): () => void {
     void fetchCreatorContactFromCloud();
   };
   window.addEventListener('focus', handleFocus);
+  window.addEventListener('cf_hub_admin_data_refresh', handleFocus);
   return () => {
     window.clearInterval(timer);
     window.removeEventListener('focus', handleFocus);
+    window.removeEventListener('cf_hub_admin_data_refresh', handleFocus);
   };
 }
-`;
+// END_CENTRAL_CREATOR_AUTO_REFRESH_V1`;
+
+  if (next.includes('// CENTRAL_CREATOR_AUTO_REFRESH_V1') && next.includes('// END_CENTRAL_CREATOR_AUTO_REFRESH_V1')) {
+    next = next.replace(
+      /\/\/ CENTRAL_CREATOR_AUTO_REFRESH_V1[\s\S]*?\/\/ END_CENTRAL_CREATOR_AUTO_REFRESH_V1/,
+      autoRefreshBlock
+    );
+  } else if (next.includes('export function subscribeCreatorContactAutoRefresh')) {
+    next = next.replace(
+      /\/\/ CENTRAL_CREATOR_AUTO_REFRESH_V1[\s\S]*?export function subscribeCreatorContactAutoRefresh\(\)[\s\S]*?\}\s*\n\s*\}/,
+      autoRefreshBlock
+    );
+  } else {
+    next = `${next.trimEnd()}\n\n${autoRefreshBlock}\n`;
   }
 
   return next;
@@ -3801,7 +4656,7 @@ export function subscribeCreatorContactAutoRefresh(): () => void {
 // Патчер AdminLicensesTab.tsx (управление лицензиями через ЕЦУЛ + безлимит)
 // ============================================================================
 
-export function patchClientAdminLicensesTabTsx(original: string, appId: string): string {
+export function patchClientAdminLicensesTabTsx(original: string, _appId: string): string {
   let next = original;
 
   // 1. Снимаем лимит на 3 мастер-лицензии
@@ -3826,25 +4681,191 @@ export function patchClientAdminLicensesTabTsx(original: string, appId: string):
   next = next.replace(/до\s*3\s*мастер-ключей/g, 'безлимитное количество мастер-ключей');
 
   // 2. Импортируем auth-хелперы Cloudflare D1
-  next = ensureNamedImports(next, appId === 'tgu' ? '../logic/firebaseLicense' : '../logic/firebaseLicense', [
+  next = ensureNamedImports(next, '../logic/firebaseLicense', [
+    'getCentralCloudflareConfig',
     'isCloudflareAdminSignedIn',
     'loginCentralCloudflareAdmin',
     'logoutCentralCloudflareAdmin',
     'subscribeCloudflareAdminSession',
   ]);
+  if (/\bfrom\s+['"]react['"]/.test(next)) {
+    next = ensureNamedImports(next, 'react', ['useEffect', 'useState']);
+  }
 
-  // 3. Поддерживаем вход администратора через Cloudflare D1 (без Google Auth)
+  // 3. Реактивная сессия ЕЦУЛ + поддержка управления через Cloudflare D1 (без Google Auth)
+  const cfStateSnippet = `// CENTRAL_CF_ADMIN_STATE_V2
+  const [cfAdminSignedIn, setCfAdminSignedIn] = useState<boolean>(() => isCloudflareAdminSignedIn());
+  const [cfAdminPwInput, setCfAdminPwInput] = useState('');
+  const [cfAdminAuthBusy, setCfAdminAuthBusy] = useState(false);
+  const [cfAdminAuthErr, setCfAdminAuthErr] = useState<string | null>(null);
+  useEffect(() => {
+    return subscribeCloudflareAdminSession((signed) => {
+      setCfAdminSignedIn(signed);
+      if (signed) setCfAdminAuthErr(null);
+    });
+  }, []);
+  // END_CENTRAL_CF_ADMIN_STATE_V2`;
+
+  if (next.includes('// CENTRAL_CF_ADMIN_STATE_V2') && next.includes('// END_CENTRAL_CF_ADMIN_STATE_V2')) {
+    next = next.replace(
+      /\/\/ CENTRAL_CF_ADMIN_STATE_V2[\s\S]*?\/\/ END_CENTRAL_CF_ADMIN_STATE_V2/,
+      cfStateSnippet
+    );
+  } else if (next.includes('const isCloudAdmin =')) {
+    next = next.replace(
+      /(const\s+isCloudAdmin\s*=)/,
+      `${cfStateSnippet}\n  $1`
+    );
+  }
+
   next = next.replace(
-    /const\s+isCloudAdmin\s*=\s*(?:Boolean\()?isSignedInAdmin\(fbUser\)\)?;/,
-    'const isCloudAdmin = Boolean(isCloudflareAdminSignedIn() || isSignedInAdmin(fbUser));'
+    /const\s+isCloudAdmin\s*=\s*(?:Boolean\()?(?:isCloudflareAdminSignedIn\(\)\s*\|\|\s*)?isSignedInAdmin\(([^)]+)\)\)?;/,
+    'const isCloudAdmin = Boolean(cfAdminSignedIn || isSignedInAdmin($1));'
   );
 
-  // 4. При вводе пароля администратора в форму разблокировки панели пробуем также авторизоваться в ЕЦУЛ
-  if (!next.includes('CENTRAL_CF_ADMIN_TAB_LOGIN_V1')) {
+  // Заменяем прямые проверки isSignedInAdmin(...) вне объявления isCloudAdmin на проверку с cfAdminSignedIn
+  next = next.replace(
+    /(?:\(\s*!cfAdminSignedIn\s*&&\s*!isSignedInAdmin\(([^)]+)\)\s*\)|!isSignedInAdmin\(([^)]+)\))/g,
+    (_m, g1, g2) => `(!cfAdminSignedIn && !isSignedInAdmin(${g1 || g2}))`
+  );
+
+  // Добавляем cfAdminSignedIn в зависимости useEffect, чтобы панель сразу грузилась после входа в ЕЦУЛ
+  next = next.replace(
+    /(\}\s*,\s*\[[^\]]*\b(?:isCloudAdmin|fbUser)\b[^\]]*\]\s*\);)/g,
+    (block) => (block.includes('cfAdminSignedIn') ? block : block.replace(/\]/, ', cfAdminSignedIn]'))
+  );
+
+  // 4. При вводе пароля администратора в форму разблокировки панели автоматически подключаемся к ЕЦУЛ
+  const unlockLoginHook = `// CENTRAL_CF_ADMIN_TAB_LOGIN_V1: параллельный вход в ЕЦУЛ Cloudflare D1 по паролю
+    void loginCentralCloudflareAdmin(passwordInput).then((res) => {
+      if (!res.success && res.message) setCfAdminAuthErr(res.message);
+    }).catch(() => {});
+    // END_CENTRAL_CF_ADMIN_TAB_LOGIN_V1`;
+
+  if (next.includes('// CENTRAL_CF_ADMIN_TAB_LOGIN_V1') && next.includes('// END_CENTRAL_CF_ADMIN_TAB_LOGIN_V1')) {
+    next = next.replace(
+      /\/\/ CENTRAL_CF_ADMIN_TAB_LOGIN_V1[\s\S]*?\/\/ END_CENTRAL_CF_ADMIN_TAB_LOGIN_V1/,
+      unlockLoginHook
+    );
+  } else if (next.includes('// CENTRAL_CF_ADMIN_TAB_LOGIN_V1')) {
+    next = next.replace(
+      /\/\/ CENTRAL_CF_ADMIN_TAB_LOGIN_V1[^\n]*\n[^\n]*loginCentralCloudflareAdmin\([^;]+;/,
+      unlockLoginHook
+    );
+  } else {
     next = next.replace(
       /(const\s+handleUnlockSubmit\s*=\s*\(e:\s*React\.FormEvent\)\s*=>\s*\{[\s\S]*?if\s*\(\s*verifyAdminPanelPassword\(passwordInput\)\s*\)\s*\{)/,
-      `$1\n    // CENTRAL_CF_ADMIN_TAB_LOGIN_V1: параллельный вход в ЕЦУЛ Cloudflare D1 по паролю\n    void loginCentralCloudflareAdmin(passwordInput).catch(() => {});`
+      `$1\n    ${unlockLoginHook}`
     );
+  }
+
+  // 5. Встроенная панель подключения / выхода из ЕЦУЛ (Cloudflare D1) внутри админки приложения
+  const cfBarHelper = `// CENTRAL_CF_ADMIN_BAR_V2
+  const renderCentralCfAdminBar = () => {
+    const _cfg = getCentralCloudflareConfig();
+    if (!_cfg.workerUrl) return null;
+    if (cfAdminSignedIn) {
+      return (
+        <div className="bg-emerald-950/40 border border-emerald-500/40 rounded-xl px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
+          <div className="text-emerald-200">
+            <span className="font-semibold text-white">ЕЦУЛ (Cloudflare D1) подключён:</span>{' '}
+            лицензии и заявки автоматически синхронизируются с Единым Центром.
+          </div>
+          <button
+            type="button"
+            onClick={() => logoutCentralCloudflareAdmin()}
+            className="px-2.5 py-1 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-700 text-slate-200 font-medium cursor-pointer"
+          >
+            Выйти из ЕЦУЛ
+          </button>
+        </div>
+      );
+    }
+    return (
+      <div className="bg-amber-950/40 border border-amber-500/40 rounded-xl p-3 space-y-2 text-xs">
+        <div className="font-semibold text-amber-200">
+          Подключение админки к Единому Центру (Cloudflare Workers + D1)
+        </div>
+        <div className="flex flex-wrap items-center gap-2">
+          <input
+            type="password"
+            value={cfAdminPwInput}
+            onChange={(e) => setCfAdminPwInput(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' && cfAdminPwInput.trim() && !cfAdminAuthBusy) {
+                e.preventDefault();
+                setCfAdminAuthBusy(true);
+                setCfAdminAuthErr(null);
+                void loginCentralCloudflareAdmin(cfAdminPwInput)
+                  .then((res) => {
+                    if (res.success) {
+                      setCfAdminPwInput('');
+                    } else {
+                      setCfAdminAuthErr(res.message || 'Неверный пароль ЕЦУЛ.');
+                    }
+                  })
+                  .finally(() => setCfAdminAuthBusy(false));
+              }
+            }}
+            placeholder="Пароль администратора Worker ЕЦУЛ..."
+            className="flex-1 min-w-[200px] bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-1.5 text-white placeholder-slate-500 focus:outline-none focus:border-amber-400"
+          />
+          <button
+            type="button"
+            disabled={cfAdminAuthBusy || !cfAdminPwInput.trim()}
+            onClick={() => {
+              setCfAdminAuthBusy(true);
+              setCfAdminAuthErr(null);
+              void loginCentralCloudflareAdmin(cfAdminPwInput)
+                .then((res) => {
+                  if (res.success) {
+                    setCfAdminPwInput('');
+                  } else {
+                    setCfAdminAuthErr(res.message || 'Неверный пароль ЕЦУЛ.');
+                  }
+                })
+                .finally(() => setCfAdminAuthBusy(false));
+            }}
+            className="px-3 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-500 text-white font-semibold cursor-pointer disabled:opacity-50"
+          >
+            {cfAdminAuthBusy ? 'Вход...' : 'Подключиться к ЕЦУЛ'}
+          </button>
+        </div>
+        {cfAdminAuthErr && <div className="text-rose-300 text-[11px]">{cfAdminAuthErr}</div>}
+      </div>
+    );
+  };
+  // END_CENTRAL_CF_ADMIN_BAR_V2`;
+
+  if (next.includes('// CENTRAL_CF_ADMIN_BAR_V2') && next.includes('// END_CENTRAL_CF_ADMIN_BAR_V2')) {
+    next = next.replace(
+      /\/\/ CENTRAL_CF_ADMIN_BAR_V2[\s\S]*?\/\/ END_CENTRAL_CF_ADMIN_BAR_V2/,
+      cfBarHelper
+    );
+  } else if (next.includes('// END_CENTRAL_CF_ADMIN_STATE_V2')) {
+    next = next.replace(
+      '// END_CENTRAL_CF_ADMIN_STATE_V2',
+      `// END_CENTRAL_CF_ADMIN_STATE_V2\n  ${cfBarHelper}`
+    );
+  }
+
+  // Вставляем отображение {renderCentralCfAdminBar()} над {cloudError && ...} или {!isCloudAdmin && ...}
+  next = next.replace(
+    /\{cloudError && \(/g,
+    '{!cfAdminSignedIn && cloudError && !String(cloudError).includes(\'ADMIN_CF_AUTH_REQUIRED\') && ('
+  );
+  if (!next.includes('{renderCentralCfAdminBar()}')) {
+    if (next.includes('cloudError &&')) {
+      next = next.replace(
+        /(\{!cfAdminSignedIn && cloudError && !String\(cloudError\)\.includes\('ADMIN_CF_AUTH_REQUIRED'\) && \()/,
+        `{renderCentralCfAdminBar()}\n      $1`
+      );
+    } else if (next.includes('{!isCloudAdmin && (')) {
+      next = next.replace(
+        /(\{!isCloudAdmin && \()/,
+        `{renderCentralCfAdminBar()}\n      $1`
+      );
+    }
   }
 
   return next;
@@ -3857,9 +4878,7 @@ export function patchClientAdminLicensesTabTsx(original: string, appId: string):
 export function patchTeplofizChangeRequestModalTsx(original: string): string {
   let next = original;
 
-  if (!next.includes('CENTRAL_VARIANT_DROPDOWNS_V1')) {
-    const variantsDef = `
-// CENTRAL_VARIANT_DROPDOWNS_V1: выпадающие списки вариантов для запроса на изменение
+  const variantsDef = `// CENTRAL_VARIANT_DROPDOWNS_V1: выпадающие списки вариантов для запроса на изменение
 const THERMOPHYSICS_FIELD_VARIANTS: Record<string, string[]> = {
   city: [
     'Минск (t = -24 °C, z = 202 сут, t_от = -1.6 °C)',
@@ -3938,22 +4957,44 @@ const THERMOPHYSICS_FIELD_VARIANTS: Record<string, string[]> = {
     'Однокамерный стеклопакет (4M1-16-4M1, R = 0.35)',
     'Трёхкамерный энергоэффективный стеклопакет (R = 1.0)',
   ],
+  basementType: ['Отапливаемый подвал', 'Неотапливаемый подвал', 'Техническое подполье', 'Полы по грунту'],
   basementFloorArea: ['120 м²', '180 м²', '240 м²', '320 м²', '450 м²', '600 м²'],
   basementPerimeter: ['12 м', '15 м', '18 м', '24 м', '30 м', '36 м'],
-  floorsCount: ['1 этаж', '2 этажа', '3 этажа', '5 этажей', '9 этажей', '12 этажей', '16 этажей'],
+  floorsCount: ['1', '2', '3', '4', '5', '9', '12', '16'],
   floors: ['1', '2', '3', '4', '5', '9', '12', '16'],
 };
-`;
-    next = next.replace(/(interface\s+ChangeRequestModalProps\s*\{)/, `${variantsDef}\n$1`);
+// END_CENTRAL_VARIANT_DROPDOWNS_V1`;
 
+  if (next.includes('// CENTRAL_VARIANT_DROPDOWNS_V1') && next.includes('// END_CENTRAL_VARIANT_DROPDOWNS_V1')) {
     next = next.replace(
-      /(<input\s+type="text"\s+data-testid=\{\`change-request-value-input-\$\{idx\}\`\}[\s\S]*?\/>)/,
-      `{THERMOPHYSICS_FIELD_VARIANTS[row.fieldKey] ? (
+      /\/\/ CENTRAL_VARIANT_DROPDOWNS_V1[\s\S]*?\/\/ END_CENTRAL_VARIANT_DROPDOWNS_V1/,
+      variantsDef
+    );
+  } else if (next.includes('// CENTRAL_VARIANT_DROPDOWNS_V1')) {
+    next = next.replace(
+      /\/\/ CENTRAL_VARIANT_DROPDOWNS_V1[\s\S]*?(?=interface\s+ChangeRequestModalProps)/,
+      `${variantsDef}\n\n`
+    );
+  } else {
+    next = next.replace(/(interface\s+ChangeRequestModalProps\s*\{)/, `${variantsDef}\n\n$1`);
+  }
+
+  if (!next.includes('customRowUids')) {
+    next = next.replace(
+      /(const\s+\[rows,\s*setRows\]\s*=\s*useState[^\n]+;)/,
+      `$1\n  const [customRowUids, setCustomRowUids] = useState<Record<string, boolean>>({});`
+    );
+  }
+
+  const buildDropdownJsx = (inputTag: string): string => `{/* CENTRAL_TEPLO_DROPDOWN_V2 */}
+                              {THERMOPHYSICS_FIELD_VARIANTS[row.fieldKey] ? (
                                 <div className="space-y-1">
                                   <select
                                     data-testid={\`change-request-variant-select-\${idx}\`}
                                     value={
-                                      THERMOPHYSICS_FIELD_VARIANTS[row.fieldKey].includes(row.requestedValue)
+                                      customRowUids[row.uid]
+                                        ? '__CUSTOM__'
+                                        : THERMOPHYSICS_FIELD_VARIANTS[row.fieldKey].includes(row.requestedValue)
                                         ? row.requestedValue
                                         : row.requestedValue
                                         ? '__CUSTOM__'
@@ -3961,13 +5002,21 @@ const THERMOPHYSICS_FIELD_VARIANTS: Record<string, string[]> = {
                                     }
                                     onChange={(e) => {
                                       const val = e.target.value;
-                                      setRows((prev) =>
-                                        prev.map((x) =>
-                                          x.uid === row.uid
-                                            ? { ...x, requestedValue: val === '__CUSTOM__' ? '' : val }
-                                            : x
-                                        )
-                                      );
+                                      if (val === '__CUSTOM__') {
+                                        setCustomRowUids((prev) => ({ ...prev, [row.uid]: true }));
+                                        setRows((prev) =>
+                                          prev.map((x) =>
+                                            x.uid === row.uid ? { ...x, requestedValue: '', isCustomProposal: true } : x
+                                          )
+                                        );
+                                      } else {
+                                        setCustomRowUids((prev) => ({ ...prev, [row.uid]: false }));
+                                        setRows((prev) =>
+                                          prev.map((x) =>
+                                            x.uid === row.uid ? { ...x, requestedValue: val, isCustomProposal: false } : x
+                                          )
+                                        );
+                                      }
                                     }}
                                     className="w-full bg-slate-900 border border-amber-500/50 rounded-lg px-2.5 py-1.5 text-xs text-white focus:outline-none focus:border-amber-400"
                                   >
@@ -3979,16 +5028,53 @@ const THERMOPHYSICS_FIELD_VARIANTS: Record<string, string[]> = {
                                     ))}
                                     <option value="__CUSTOM__">Предложить своё изменение...</option>
                                   </select>
-                                  {(!THERMOPHYSICS_FIELD_VARIANTS[row.fieldKey].includes(row.requestedValue) ||
-                                    row.requestedValue === '') && (
-                                    $1
+                                  {(customRowUids[row.uid] ||
+                                    (Boolean(row.requestedValue) &&
+                                      !THERMOPHYSICS_FIELD_VARIANTS[row.fieldKey].includes(row.requestedValue))) && (
+                                    <div className="space-y-1">
+                                      ${inputTag}
+                                      <div className="text-[10px] text-amber-300/90">
+                                        Своё предложение всегда направляется на ручную проверку администратору.
+                                      </div>
+                                    </div>
                                   )}
                                 </div>
                               ) : (
-                                $1
-                              )}`
+                                ${inputTag}
+                              )}
+                              {/* END_CENTRAL_TEPLO_DROPDOWN_V2 */}`;
+
+  if (next.includes('{/* CENTRAL_TEPLO_DROPDOWN_V2 */}') && next.includes('{/* END_CENTRAL_TEPLO_DROPDOWN_V2 */}')) {
+    const existingInputMatch = next.match(/<input\s+type="text"\s+data-testid=\{\`change-request-value-input-\$\{idx\}\`\}[\s\S]*?\/>/);
+    if (existingInputMatch) {
+      next = next.replace(
+        /\{\/\* CENTRAL_TEPLO_DROPDOWN_V2 \*\/\}[\s\S]*?\{\/\* END_CENTRAL_TEPLO_DROPDOWN_V2 \*\/\}/,
+        buildDropdownJsx(existingInputMatch[0])
+      );
+    }
+  } else if (next.includes('THERMOPHYSICS_FIELD_VARIANTS[row.fieldKey] ? (')) {
+    const existingInputMatch = next.match(/<input\s+type="text"\s+data-testid=\{\`change-request-value-input-\$\{idx\}\`\}[\s\S]*?\/>/);
+    if (existingInputMatch) {
+      next = next.replace(
+        /\{THERMOPHYSICS_FIELD_VARIANTS\[row\.fieldKey\] \? \([\s\S]*?\)\s*\}/,
+        buildDropdownJsx(existingInputMatch[0])
+      );
+    }
+  } else {
+    next = next.replace(
+      /(<input\s+type="text"\s+data-testid=\{\`change-request-value-input-\$\{idx\}\`\}[\s\S]*?\/>)/,
+      (m) => buildDropdownJsx(m)
     );
   }
+
+  // Проставляем isCustomProposal при формировании списка изменений (строго идемпотентно)
+  next = next.replace(
+    /(requestedValue:\s*r\.requestedValue\.trim\(\),)([ \t]*\r?\n[ \t]*)([^\n]*)/g,
+    (m, p1, ws, nextLine) =>
+      nextLine.trimStart().startsWith('isCustomProposal')
+        ? m
+        : `${p1}${ws}isCustomProposal: Boolean(customRowUids[r.uid] || (r as { isCustomProposal?: boolean }).isCustomProposal || r.fieldKey === 'custom'),${ws}${nextLine}`
+  );
 
   return next;
 }
@@ -4000,9 +5086,7 @@ const THERMOPHYSICS_FIELD_VARIANTS: Record<string, string[]> = {
 export function patchTguChangeRequestModalTsx(original: string): string {
   let next = original;
 
-  if (!next.includes('CENTRAL_TGU_VARIANTS_V1')) {
-    const tguVariants = `
-// CENTRAL_TGU_VARIANTS_V1: выпадающие списки вариантов для заявок ТГУ
+  const tguVariants = `// CENTRAL_TGU_VARIANTS_V1: выпадающие списки вариантов для заявок ТГУ
 const TGU_STATIC_FIELD_VARIANTS: Record<string, string[]> = {
   variantNumber: Array.from({ length: 47 }, (_, i) => \`Вариант \${i + 1}\`),
   boilerId: [
@@ -4046,10 +5130,141 @@ const TGU_STATIC_FIELD_VARIANTS: Record<string, string[]> = {
   economizerPipeLengthMm: ['1500 мм', '2000 мм', '2500 мм', '3000 мм'],
   economizerPipesPerRow: ['10 шт.', '12 шт.', '14 шт.', '16 шт.', '18 шт.', '20 шт.'],
   economizerPasses: ['2 хода', '4 хода', '6 ходов'],
+  unlock: ['Снять фиксацию (разблокировать)'],
+  permissions: ['Открыть доступ к расчёту ТГУ'],
 };
-`;
-    next = next.replace(/(interface\s+ChangeRequestModalProps\s*\{)/, `${tguVariants}\n$1`);
+// END_CENTRAL_TGU_VARIANTS_V1`;
 
+  if (next.includes('// CENTRAL_TGU_VARIANTS_V1') && next.includes('// END_CENTRAL_TGU_VARIANTS_V1')) {
+    next = next.replace(
+      /\/\/ CENTRAL_TGU_VARIANTS_V1[\s\S]*?\/\/ END_CENTRAL_TGU_VARIANTS_V1/,
+      tguVariants
+    );
+  } else if (next.includes('// CENTRAL_TGU_VARIANTS_V1')) {
+    next = next.replace(
+      /\/\/ CENTRAL_TGU_VARIANTS_V1[\s\S]*?(?=interface\s+ChangeRequestModalProps)/,
+      `${tguVariants}\n\n`
+    );
+  } else {
+    next = next.replace(/(interface\s+ChangeRequestModalProps\s*\{)/, `${tguVariants}\n\n$1`);
+  }
+
+  if (!next.includes('isCustomTargetMode')) {
+    next = next.replace(
+      /(const\s+\[draftTargetValue,\s*setDraftTargetValue\]\s*=\s*useState[^\n]+;)/,
+      `$1\n  const [isCustomTargetMode, setIsCustomTargetMode] = useState(false);`
+    );
+    next = next.replace(
+      /(const\s+initDraftForField\s*=\s*\([^)]*\)\s*=>\s*\{)/,
+      `$1\n    setIsCustomTargetMode(false);`
+    );
+  }
+
+  const tguTargetPicker = `{/* CENTRAL_TGU_TARGET_PICKER_V2 */}
+                    {(() => {
+                      let dropdownOptions: Array<{ value: string; label: string }> | null = null;
+                      if (draftFieldKey === 'fuelCode' && typeof fuelOptions !== 'undefined' && Array.isArray(fuelOptions) && fuelOptions.length > 0) {
+                        dropdownOptions = fuelOptions.map((f: any) => ({
+                          value: \`\${f.code} — \${f.name}\`,
+                          label: \`\${f.code} — \${f.name}\`,
+                        }));
+                      } else if (draftFieldKey === 'boilerId' && typeof boilerOptions !== 'undefined' && Array.isArray(boilerOptions) && boilerOptions.length > 0) {
+                        dropdownOptions = boilerOptions.map((b: any) => ({
+                          value: \`\${b.id} (\${b.name})\`,
+                          label: \`\${b.name}\${b.nominalCapacity ? \` (\${b.nominalCapacity} \${b.capacityUnit || ''})\` : ''}\`,
+                        }));
+                      } else if (TGU_STATIC_FIELD_VARIANTS[draftFieldKey]) {
+                        dropdownOptions = TGU_STATIC_FIELD_VARIANTS[draftFieldKey].map((opt) => ({
+                          value: opt,
+                          label: opt,
+                        }));
+                      }
+
+                      if (dropdownOptions && dropdownOptions.length > 0) {
+                        const selectValue = isCustomTargetMode
+                          ? '__CUSTOM__'
+                          : dropdownOptions.some((o) => o.value === draftTargetValue)
+                          ? draftTargetValue
+                          : '';
+
+                        return (
+                          <div className="space-y-1.5">
+                            <select
+                              value={selectValue}
+                              onChange={(e) => {
+                                const val = e.target.value;
+                                if (val === '__CUSTOM__') {
+                                  setIsCustomTargetMode(true);
+                                  setDraftTargetValue('');
+                                } else {
+                                  setIsCustomTargetMode(false);
+                                  setDraftTargetValue(val);
+                                }
+                              }}
+                              data-testid="change-request-target-value"
+                              className="w-full rounded-lg bg-slate-900 border border-slate-700 px-2.5 py-2 text-xs text-white outline-none focus:border-sky-500"
+                            >
+                              <option value="">Выберите вариант из списка...</option>
+                              {dropdownOptions.map((opt) => (
+                                <option key={opt.value} value={opt.value}>
+                                  {opt.label}
+                                </option>
+                              ))}
+                              <option value="__CUSTOM__">Предложить своё изменение...</option>
+                            </select>
+
+                            {isCustomTargetMode && (
+                              <input
+                                type="text"
+                                maxLength={240}
+                                value={draftTargetValue}
+                                onChange={(e) => setDraftTargetValue(e.target.value)}
+                                placeholder="Введите свой вариант изменения..."
+                                data-testid="change-request-target-custom-input"
+                                className="w-full rounded-lg bg-slate-950 border border-sky-500/60 px-2.5 py-2 text-xs text-white placeholder-slate-500 outline-none focus:border-sky-400"
+                              />
+                            )}
+                            {(isCustomTargetMode || draftFieldKey === 'custom') && (
+                              <div className="text-[10px] text-amber-300/90">
+                                Своё предложение всегда направляется на ручную проверку администратору.
+                              </div>
+                            )}
+                          </div>
+                        );
+                      }
+
+                      return (
+                        <div className="space-y-1">
+                          <input
+                            type="text"
+                            maxLength={240}
+                            value={draftTargetValue}
+                            onChange={(e) => setDraftTargetValue(e.target.value)}
+                            placeholder="Желаемое значение или своё предложение"
+                            data-testid="change-request-target-value"
+                            className="w-full rounded-lg bg-slate-900 border border-slate-700 px-2.5 py-2 text-xs text-white placeholder-slate-600 outline-none focus:border-sky-500"
+                          />
+                          {draftFieldKey === 'custom' && (
+                            <div className="text-[10px] text-amber-300/90">
+                              Своё предложение всегда направляется на ручную проверку администратору.
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })()}
+                    {/* END_CENTRAL_TGU_TARGET_PICKER_V2 */}`;
+
+  if (next.includes('{/* CENTRAL_TGU_TARGET_PICKER_V2 */}') && next.includes('{/* END_CENTRAL_TGU_TARGET_PICKER_V2 */}')) {
+    next = next.replace(
+      /\{\/\* CENTRAL_TGU_TARGET_PICKER_V2 \*\/\}[\s\S]*?\{\/\* END_CENTRAL_TGU_TARGET_PICKER_V2 \*\/\}/,
+      tguTargetPicker
+    );
+  } else if (/\{\(\(\)\s*=>\s*\{[\s\S]*?data-testid="change-request-target-value"[\s\S]*?\}\)\(\)\}/.test(next)) {
+    next = next.replace(
+      /\{\(\(\)\s*=>\s*\{[\s\S]*?data-testid="change-request-target-value"[\s\S]*?\}\)\(\)\}/,
+      tguTargetPicker
+    );
+  } else {
     next = next.replace(
       /(<select[^>]*data-testid="change-request-target-value"[^>]*>[\s\S]*?<\/select>)/g,
       (selectBlock) => {
@@ -4058,6 +5273,22 @@ const TGU_STATIC_FIELD_VARIANTS: Record<string, string[]> = {
       }
     );
   }
+
+  // Добавляем isCustomProposal к создаваемым строкам изменений (строго идемпотентно)
+  next = next.replace(
+    /(targetValue:\s*draftTargetValue\.trim\(\),)([ \t]*\r?\n[ \t]*)([^\n]*)/g,
+    (m, p1, ws, nextLine) =>
+      nextLine.trimStart().startsWith('isCustomProposal')
+        ? m
+        : `${p1}${ws}isCustomProposal: isCustomTargetMode || draftFieldKey === 'custom',${ws}${nextLine}`
+  );
+  next = next.replace(
+    /(requestedValue:\s*draftTargetValue\.trim\(\),)([ \t]*\r?\n[ \t]*)([^\n]*)/g,
+    (m, p1, ws, nextLine) =>
+      nextLine.trimStart().startsWith('isCustomProposal')
+        ? m
+        : `${p1}${ws}isCustomProposal: isCustomTargetMode || draftFieldKey === 'custom',${ws}${nextLine}`
+  );
 
   return next;
 }
@@ -4077,27 +5308,183 @@ export function patchClientAppTsxAutoKey(original: string, appId: string): strin
   // 2. Гарантируем нужные импорты из ./logic/firebaseLicense и ./firebase
   const neededLicenseFns =
     appId === 'tgu'
-      ? ['activateLicenseWithCloud', 'loadCentralLicenseByKeyForAdmin', 'updateLicenseParamsCloud']
-      : ['activateLicenseWithCloud', 'loadCentralLicenseByKeyForAdmin'];
+      ? [
+          'activateLicenseWithCloud',
+          'loadCentralLicenseByKeyForAdmin',
+          'updateLicenseParamsCloud',
+          'getCentralCloudflareConfig',
+          'isCloudflareAdminSignedIn',
+          'loginCentralCloudflareAdmin',
+        ]
+      : [
+          'activateLicenseWithCloud',
+          'loadCentralLicenseByKeyForAdmin',
+          'getCentralCloudflareConfig',
+          'isCloudflareAdminSignedIn',
+          'loginCentralCloudflareAdmin',
+        ];
   next = ensureNamedImports(next, './logic/firebaseLicense', neededLicenseFns);
   next = ensureNamedImports(next, './firebase', ['auth', 'isSignedInAdmin', 'signInAdminWithGoogle']);
+  if (/\bfrom\s+['"]react['"]/.test(next)) {
+    next = ensureNamedImports(next, 'react', ['useEffect', 'useRef', 'useState']);
+  }
+
+  // Авто-обновление контактов автора из Единого Центра (если модуль creatorSettings подключён)
+  if (next.includes('./logic/creatorSettings') || next.includes('./licensing/creatorSettings')) {
+    const csImportPath = next.includes('./licensing/creatorSettings')
+      ? './licensing/creatorSettings'
+      : './logic/creatorSettings';
+    next = ensureNamedImports(next, csImportPath, ['subscribeCreatorContactAutoRefresh']);
+    if (!next.includes('CENTRAL_CREATOR_SYNC_EFFECT_V1')) {
+      next = next.replace(
+        /(export\s+(?:default\s+)?function\s+App\s*\([^)]*\)\s*\{)/,
+        `$1
+  // CENTRAL_CREATOR_SYNC_EFFECT_V1: авто-синхронизация контактов автора из ЕЦУЛ
+  useEffect(() => subscribeCreatorContactAutoRefresh(), []);`
+      );
+    }
+  }
+
+  // Состояние встроенной модальной формы пароля Worker ЕЦУЛ (без window.prompt и без Firebase)
+  const cfPromptStateSnippet = `// CENTRAL_CF_ADMIN_PROMPT_STATE_V1
+  const [showCfAdminPrompt, setShowCfAdminPrompt] = useState(false);
+  const [cfAdminPromptPw, setCfAdminPromptPw] = useState('');
+  const [cfAdminPromptErr, setCfAdminPromptErr] = useState<string | null>(null);
+  const [cfAdminPromptBusy, setCfAdminPromptBusy] = useState(false);
+  const [cfPendingRetryAction, setCfPendingRetryAction] = useState<(() => void) | null>(null);
+  // END_CENTRAL_CF_ADMIN_PROMPT_STATE_V1`;
+
+  if (next.includes('// CENTRAL_CF_ADMIN_PROMPT_STATE_V1') && next.includes('// END_CENTRAL_CF_ADMIN_PROMPT_STATE_V1')) {
+    next = next.replace(
+      /\/\/ CENTRAL_CF_ADMIN_PROMPT_STATE_V1[\s\S]*?\/\/ END_CENTRAL_CF_ADMIN_PROMPT_STATE_V1/,
+      cfPromptStateSnippet
+    );
+  } else {
+    next = next.replace(
+      /(export\s+(?:default\s+)?function\s+App\s*\([^)]*\)\s*\{)/,
+      `$1\n  ${cfPromptStateSnippet}`
+    );
+  }
+
+  const cfPromptModalJsx = `{/* CENTRAL_CF_ADMIN_PROMPT_MODAL_V1 */}
+      {showCfAdminPrompt && (
+        <div
+          className="fixed inset-0 z-[70] flex items-center justify-center p-4 bg-slate-950/85 backdrop-blur-sm print:hidden"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Авторизация ЕЦУЛ"
+        >
+          <div className="bg-slate-900 border border-slate-700 rounded-2xl max-w-md w-full p-5 space-y-3.5 shadow-2xl text-xs text-slate-100">
+            <h3 className="text-sm font-bold text-white">Подтверждение прав администратора ЕЦУЛ</h3>
+            <p className="text-slate-300 leading-relaxed">
+              Введите пароль администратора Cloudflare Worker ЕЦУЛ, чтобы сохранить расчёт пользователя напрямую в облако без Google-авторизации.
+            </p>
+            <input
+              type="password"
+              autoFocus
+              value={cfAdminPromptPw}
+              onChange={(e) => setCfAdminPromptPw(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' && cfAdminPromptPw.trim() && !cfAdminPromptBusy) {
+                  e.preventDefault();
+                  setCfAdminPromptBusy(true);
+                  setCfAdminPromptErr(null);
+                  void loginCentralCloudflareAdmin(cfAdminPromptPw)
+                    .then((res) => {
+                      if (res.success) {
+                        const retry = cfPendingRetryAction;
+                        setCfPendingRetryAction(null);
+                        setShowCfAdminPrompt(false);
+                        setCfAdminPromptPw('');
+                        retry?.();
+                      } else {
+                        setCfAdminPromptErr(res.message || 'Неверный пароль администратора ЕЦУЛ.');
+                      }
+                    })
+                    .finally(() => setCfAdminPromptBusy(false));
+                }
+              }}
+              placeholder="Пароль Worker ЕЦУЛ..."
+              className="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-white placeholder-slate-500 focus:outline-none focus:border-emerald-500"
+            />
+            {cfAdminPromptErr && (
+              <div className="text-rose-300 text-[11px]">{cfAdminPromptErr}</div>
+            )}
+            <div className="flex justify-end gap-2 pt-1">
+              <button
+                type="button"
+                disabled={cfAdminPromptBusy}
+                onClick={() => {
+                  setShowCfAdminPrompt(false);
+                  setCfPendingRetryAction(null);
+                  setCfAdminPromptErr(null);
+                }}
+                className="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 cursor-pointer"
+              >
+                Отмена
+              </button>
+              <button
+                type="button"
+                disabled={cfAdminPromptBusy || !cfAdminPromptPw.trim()}
+                onClick={() => {
+                  setCfAdminPromptBusy(true);
+                  setCfAdminPromptErr(null);
+                  void loginCentralCloudflareAdmin(cfAdminPromptPw)
+                    .then((res) => {
+                      if (res.success) {
+                        const retry = cfPendingRetryAction;
+                        setCfPendingRetryAction(null);
+                        setShowCfAdminPrompt(false);
+                        setCfAdminPromptPw('');
+                        retry?.();
+                      } else {
+                        setCfAdminPromptErr(res.message || 'Неверный пароль администратора ЕЦУЛ.');
+                      }
+                    })
+                    .finally(() => setCfAdminPromptBusy(false));
+                }}
+                className="px-3.5 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-bold cursor-pointer disabled:opacity-50"
+              >
+                {cfAdminPromptBusy ? 'Проверка...' : 'Войти и сохранить'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+      {/* END_CENTRAL_CF_ADMIN_PROMPT_MODAL_V1 */}`;
 
   if (appId === 'thermophysics' || appId === 'ecology') {
-    // Разрешаем сохранение через Cloudflare Worker (без Firebase Google Auth), или через Google Auth если используется только Firebase
-    next = next.replace(
-      /if \(req\.mode === 'cloud' && !isSignedInAdmin\(auth\?\.currentUser\)\) \{\s*\n\s*showToast\('Войдите в Google как администратор[^']*'\);\s*\n\s*return;\s*\n\s*\}/,
-      `if (req.mode === 'cloud' && !getCentralCloudflareConfig().workerUrl && auth?.app && !isSignedInAdmin(auth?.currentUser)) {
-      try {
-        const signedUser = await signInAdminWithGoogle();
-        if (!isSignedInAdmin(signedUser)) {
-          showToast('Выбранный аккаунт Google не имеет прав администратора.');
-          return;
-        }
-      } catch {
-        console.warn('Firebase Google Auth недоступен, сохраняем через Cloudflare D1.');
+    // Полностью исключаем Firebase Google Auth при сохранении расчёта, если подключён Cloudflare Worker ЕЦУЛ
+    const saveGuardV2 = `// CENTRAL_CF_ADMIN_SAVE_GUARD_V2
+    if (req.mode === 'cloud' && getCentralCloudflareConfig().workerUrl) {
+      if (!isCloudflareAdminSignedIn()) {
+        setCfAdminPromptErr(null);
+        setCfPendingRetryAction(() => () => { void handleSaveAdminWorkspaceEdit(req); });
+        setShowCfAdminPrompt(true);
+        return;
       }
-    }`
-    );
+    } else if (req.mode === 'cloud' && auth?.app && !isSignedInAdmin(auth?.currentUser)) {
+      showToast('Войдите в Google как администратор (или подключите Cloudflare Worker ЕЦУЛ).');
+      return;
+    }
+    // END_CENTRAL_CF_ADMIN_SAVE_GUARD_V2`;
+
+    if (next.includes('// CENTRAL_CF_ADMIN_SAVE_GUARD_V2') && next.includes('// END_CENTRAL_CF_ADMIN_SAVE_GUARD_V2')) {
+      next = next.replace(
+        /\/\/ CENTRAL_CF_ADMIN_SAVE_GUARD_V2[\s\S]*?\/\/ END_CENTRAL_CF_ADMIN_SAVE_GUARD_V2/,
+        saveGuardV2
+      );
+    } else if (/if \(req\.mode === 'cloud' && !getCentralCloudflareConfig\(\)\.workerUrl[\s\S]*?catch\s*\{[\s\S]*?\}\s*\n\s*\}/.test(next)) {
+      next = next.replace(
+        /if \(req\.mode === 'cloud' && !getCentralCloudflareConfig\(\)\.workerUrl[\s\S]*?catch\s*\{[\s\S]*?\}\s*\n\s*\}/,
+        saveGuardV2
+      );
+    } else {
+      next = next.replace(
+        /if \(req\.mode === 'cloud' && !isSignedInAdmin\(auth\?\.currentUser\)\) \{\s*\n\s*showToast\('Войдите в Google как администратор[^']*'\);\s*\n\s*return;\s*\n\s*\}/,
+        saveGuardV2
+      );
+    }
 
     if (!next.includes('CENTRAL_AUTO_KEY_EFFECT_V1')) {
       const targetLine = "  const handleCipherChange =";
@@ -4187,11 +5574,7 @@ export function patchClientAppTsxAutoKey(original: string, appId: string): strin
       );
     }
 
-    if (!next.includes('CENTRAL_AUTO_KEY_EFFECT_V1')) {
-      // Добавляем useEffect для ?autoKey=...&adminMode=true
-      next = next.replace(
-        /(const handleCalculate = useCallback\()/,
-        `// CENTRAL_AUTO_KEY_EFFECT_V1
+    const tguEffectAndSaveBlock = `// CENTRAL_AUTO_KEY_EFFECT_V1
   useEffect(() => {
     if (typeof window === 'undefined') return;
     const params = new URLSearchParams(window.location.search);
@@ -4210,7 +5593,12 @@ export function patchClientAppTsxAutoKey(original: string, appId: string): strin
         setTguBasementKeyHash(getActiveKeyHash('basement', 'tgu'));
         setIsTguMasterMode(isMasterLicenseActive('tgu') || Boolean(res.isMaster));
 
-        if (!isAdminLink) return;
+        if (!isAdminLink) {
+          if (typeof (res as any).locked === 'boolean' && !res.isMaster) {
+            setIsVariantLocked(Boolean((res as any).locked));
+          }
+          return;
+        }
         const loaded = await loadCentralLicenseByKeyForAdmin(autoKey);
         if (cancelled || !loaded) return;
 
@@ -4241,16 +5629,16 @@ export function patchClientAppTsxAutoKey(original: string, appId: string): strin
 
   const handleSaveCentralTguAdminEdit = async () => {
     if (!centralAdminEdit || centralAdminEdit.saving) return;
-    if (!getCentralCloudflareConfig().workerUrl && auth?.app && !isSignedInAdmin(auth?.currentUser)) {
-      try {
-        const u = await signInAdminWithGoogle();
-        if (!isSignedInAdmin(u)) {
-          showToast('Выбранный аккаунт не имеет прав администратора.');
-          return;
-        }
-      } catch {
-        console.warn('Firebase Google Auth пропущен: сохраняем через Cloudflare Workers + D1.');
+    if (getCentralCloudflareConfig().workerUrl) {
+      if (!isCloudflareAdminSignedIn()) {
+        setCfAdminPromptErr(null);
+        setCfPendingRetryAction(() => () => { void handleSaveCentralTguAdminEdit(); });
+        setShowCfAdminPrompt(true);
+        return;
       }
+    } else if (auth?.app && !isSignedInAdmin(auth?.currentUser)) {
+      showToast('Войдите в Google как администратор (или подключите Cloudflare Worker ЕЦУЛ).');
+      return;
     }
     setCentralAdminEdit((prev) => (prev ? { ...prev, saving: true } : null));
     try {
@@ -4262,6 +5650,7 @@ export function patchClientAppTsxAutoKey(original: string, appId: string): strin
         locked: centralAdminEdit.keepLocked,
         rawCipherPreview: preview,
       });
+      setIsVariantLocked(centralAdminEdit.keepLocked);
       setCentralAdminEdit(null);
       showToast(\`Параметры ТГУ сохранены пользователю (\${preview})!\`);
     } catch (err) {
@@ -4269,8 +5658,22 @@ export function patchClientAppTsxAutoKey(original: string, appId: string): strin
       showToast(err instanceof Error ? err.message : 'Ошибка сохранения параметров расчёта.');
     }
   };
+  // END_CENTRAL_AUTO_KEY_EFFECT_V1`;
 
-  $1`
+    if (next.includes('// CENTRAL_AUTO_KEY_EFFECT_V1') && next.includes('// END_CENTRAL_AUTO_KEY_EFFECT_V1')) {
+      next = next.replace(
+        /\/\/ CENTRAL_AUTO_KEY_EFFECT_V1[\s\S]*?\/\/ END_CENTRAL_AUTO_KEY_EFFECT_V1/,
+        tguEffectAndSaveBlock
+      );
+    } else if (next.includes('// CENTRAL_AUTO_KEY_EFFECT_V1')) {
+      next = next.replace(
+        /\/\/ CENTRAL_AUTO_KEY_EFFECT_V1[\s\S]*?(?=const handleCalculate = useCallback\()/,
+        `${tguEffectAndSaveBlock}\n\n  `
+      );
+    } else {
+      next = next.replace(
+        /(const handleCalculate = useCallback\()/,
+        `${tguEffectAndSaveBlock}\n\n  $1`
       );
     }
 
@@ -4323,6 +5726,18 @@ export function patchClientAppTsxAutoKey(original: string, appId: string): strin
       $1`
       );
     }
+  }
+
+  // Вставляем или обновляем встроенное модальное окно пароля ЕЦУЛ (для всех 3 приложений)
+  if (next.includes('{/* CENTRAL_CF_ADMIN_PROMPT_MODAL_V1 */}') && next.includes('{/* END_CENTRAL_CF_ADMIN_PROMPT_MODAL_V1 */}')) {
+    next = next.replace(
+      /\{\/\* CENTRAL_CF_ADMIN_PROMPT_MODAL_V1 \*\/\}[\s\S]*?\{\/\* END_CENTRAL_CF_ADMIN_PROMPT_MODAL_V1 \*\/\}/,
+      cfPromptModalJsx
+    );
+  } else if (next.includes('<LicenseModal')) {
+    next = next.replace(/(<LicenseModal\b)/, `${cfPromptModalJsx}\n\n      $1`);
+  } else if (next.includes('<main')) {
+    next = next.replace(/(<main\b)/, `${cfPromptModalJsx}\n\n      $1`);
   }
 
   return next;
@@ -4855,6 +6270,123 @@ export async function analyzeGitHubRepository(
         }
       }
 
+      // 5.1. ТГУ: снятие лимита на 3 мастер-лицензии в src/licensing/appConfig.ts
+      if (appId === 'tgu') {
+        for (const cfgPath of ['src/licensing/appConfig.ts', 'src/logic/appConfig.ts']) {
+          if (!treeAvailable || fileShaMap.has(cfgPath)) {
+            const cfg = await fetchRepoFileWithSha(target.repo, cfgPath, defaultBranch, token);
+            if (cfg.exists) {
+              const patchedCfg = patchTguAppConfigTs(cfg.content);
+              if (patchedCfg !== cfg.content) {
+                actions.push({
+                  id: `${target.repo}:tgu-app-cfg`,
+                  repo: target.repo,
+                  path: cfgPath,
+                  kind: 'update',
+                  reason: 'Снимает ограничение на количество мастер-лицензий ТГУ (безлимит)',
+                  selected: true,
+                  sha: cfg.sha,
+                  content: patchedCfg,
+                });
+              }
+            }
+          }
+        }
+      }
+
+      // 5.2. Авто-синхронизация контактов автора из ЕЦУЛ (creatorSettings.ts)
+      for (const csPath of ['src/logic/creatorSettings.ts', 'src/licensing/creatorSettings.ts']) {
+        if (!treeAvailable || fileShaMap.has(csPath)) {
+          const csFile = await fetchRepoFileWithSha(target.repo, csPath, defaultBranch, token);
+          if (csFile.exists) {
+            const patchedCs = patchClientCreatorSettingsTs(csFile.content);
+            if (patchedCs !== csFile.content) {
+              actions.push({
+                id: `${target.repo}:creator-settings`,
+                repo: target.repo,
+                path: csPath,
+                kind: 'update',
+                reason: 'Включает авто-синхронизацию контактов автора из Единого Центра (Cloudflare D1)',
+                selected: true,
+                sha: csFile.sha,
+                content: patchedCs,
+              });
+            }
+          }
+        }
+      }
+
+      // 5.3. Вкладка администрирования внутри приложения (AdminLicensesTab.tsx): ЕЦУЛ + безлимит мастер-ключей
+      for (const adminTabPath of ['src/components/AdminLicensesTab.tsx', 'src/licensing/AdminLicensesTab.tsx']) {
+        if (!treeAvailable || fileShaMap.has(adminTabPath)) {
+          const tabFile = await fetchRepoFileWithSha(target.repo, adminTabPath, defaultBranch, token);
+          if (tabFile.exists) {
+            const patchedTab = patchClientAdminLicensesTabTsx(tabFile.content, appId);
+            if (patchedTab !== tabFile.content) {
+              actions.push({
+                id: `${target.repo}:admin-tab`,
+                repo: target.repo,
+                path: adminTabPath,
+                kind: 'update',
+                reason: 'Подключает админ-панель приложения к ЕЦУЛ (Cloudflare D1) и снимает лимит мастер-ключей',
+                selected: true,
+                sha: tabFile.sha,
+                content: patchedTab,
+              });
+            }
+          }
+        }
+      }
+
+      // 5.4. Выпадающие списки + «Предложить своё изменение...» в ChangeRequestModal.tsx (Теплофизика и ТГУ)
+      if (appId === 'thermophysics' && (!treeAvailable || fileShaMap.has('src/components/ChangeRequestModal.tsx'))) {
+        const crmFile = await fetchRepoFileWithSha(
+          target.repo,
+          'src/components/ChangeRequestModal.tsx',
+          defaultBranch,
+          token
+        );
+        if (crmFile.exists) {
+          const patchedCrm = patchTeplofizChangeRequestModalTsx(crmFile.content);
+          if (patchedCrm !== crmFile.content) {
+            actions.push({
+              id: `${target.repo}:teplo-crm`,
+              repo: target.repo,
+              path: 'src/components/ChangeRequestModal.tsx',
+              kind: 'update',
+              reason: 'Добавляет выбор вариантов из списка и пункт «Предложить своё изменение...»',
+              selected: true,
+              sha: crmFile.sha,
+              content: patchedCrm,
+            });
+          }
+        }
+      }
+
+      if (appId === 'tgu' && (!treeAvailable || fileShaMap.has('src/components/ChangeRequestModal.tsx'))) {
+        const crmFile = await fetchRepoFileWithSha(
+          target.repo,
+          'src/components/ChangeRequestModal.tsx',
+          defaultBranch,
+          token
+        );
+        if (crmFile.exists) {
+          const patchedCrm = patchTguChangeRequestModalTsx(crmFile.content);
+          if (patchedCrm !== crmFile.content) {
+            actions.push({
+              id: `${target.repo}:tgu-crm`,
+              repo: target.repo,
+              path: 'src/components/ChangeRequestModal.tsx',
+              kind: 'update',
+              reason: 'Добавляет выпадающие списки вариантов и пункт «Предложить своё изменение...» для ТГУ',
+              selected: true,
+              sha: crmFile.sha,
+              content: patchedCrm,
+            });
+          }
+        }
+      }
+
       // 6. Прямой переход ?autoKey=...&adminMode=true (+ ChangeRequestModal в Экологии) в src/App.tsx
       if (!treeAvailable || fileShaMap.has('src/App.tsx')) {
         const appFile = await fetchRepoFileWithSha(target.repo, 'src/App.tsx', defaultBranch, token);
@@ -4868,8 +6400,8 @@ export async function analyzeGitHubRepository(
               kind: 'update',
               reason:
                 appId === 'ecology'
-                  ? 'Подключает «Запрос на изменение» и прямой переход по ?autoKey=...&adminMode=true'
-                  : 'Подключает прямой переход к расчёту пользователя по ?autoKey=...&adminMode=true',
+                  ? 'Подключает «Запрос на изменение», авто-синхронизацию контактов и вход ЕЦУЛ по ?autoKey=...&adminMode=true'
+                  : 'Подключает авто-синхронизацию контактов и сохранение расчёта через ЕЦУЛ по ?autoKey=...&adminMode=true',
               selected: true,
               sha: appFile.sha,
               content: patchedApp,

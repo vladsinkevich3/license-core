@@ -261,13 +261,21 @@ export async function cfPublicFetch<T>(
     throw new Error('URL Cloudflare Worker не настроен.');
   }
   const cleanPath = path.startsWith('/') ? path : `/${path}`;
-  const res = await fetch(`${baseUrl}${cleanPath}`, {
-    ...init,
-    headers: {
-      ...(init?.body ? { 'Content-Type': 'application/json' } : {}),
-      ...(init?.headers as Record<string, string> | undefined),
-    },
-  });
+  let res: Response;
+  try {
+    res = await fetch(`${baseUrl}${cleanPath}`, {
+      ...init,
+      headers: {
+        ...(init?.body ? { 'Content-Type': 'application/json' } : {}),
+        ...(init?.headers as Record<string, string> | undefined),
+      },
+    });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err || '');
+    throw new Error(
+      `Сервер ЕЦУЛ (${baseUrl}) временно недоступен или заблокирован (CORS/сеть): ${msg || 'ошибка соединения'}`
+    );
+  }
   const data = (await res.json().catch(() => ({}))) as { error?: string } & T;
   if (!res.ok) {
     throw new Error(data.error || `Ошибка Cloudflare Worker (HTTP ${res.status})`);
@@ -285,14 +293,22 @@ export async function cfAdminFetch<T>(path: string, init?: RequestInit): Promise
     throw new Error('Требуется вход администратора по паролю.');
   }
   const cleanPath = path.startsWith('/') ? path : `/${path}`;
-  const res = await fetch(`${baseUrl}${cleanPath}`, {
-    ...init,
-    headers: {
-      ...(init?.body ? { 'Content-Type': 'application/json' } : {}),
-      Authorization: `Bearer ${session.token}`,
-      ...(init?.headers as Record<string, string> | undefined),
-    },
-  });
+  let res: Response;
+  try {
+    res = await fetch(`${baseUrl}${cleanPath}`, {
+      ...init,
+      headers: {
+        ...(init?.body ? { 'Content-Type': 'application/json' } : {}),
+        Authorization: `Bearer ${session.token}`,
+        ...(init?.headers as Record<string, string> | undefined),
+      },
+    });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err || '');
+    throw new Error(
+      `Сервер ЕЦУЛ (${baseUrl}) временно недоступен или заблокирован (CORS/сеть): ${msg || 'ошибка соединения'}`
+    );
+  }
   if (res.status === 401) {
     memorySession = null;
     dispatchCfEvent(CF_AUTH_EVENT);

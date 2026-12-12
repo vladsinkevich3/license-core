@@ -141,6 +141,25 @@ function buildUpdatedPreview(
     return snapshot.rawCipher.trim().slice(0, 200);
   }
 
+  if (
+    appId === 'ecology' ||
+    'fuelId' in snapshot ||
+    'furnaceId' in snapshot ||
+    'collectorId' in snapshot
+  ) {
+    const ecoParts = [
+      snapshot.cityId ?? snapshot.cityCode ?? snapshot.city,
+      snapshot.fuelId ?? snapshot.fuel,
+      snapshot.furnaceId ?? snapshot.furnace,
+      snapshot.collectorId ?? snapshot.collector,
+    ]
+      .map((v) => (v !== undefined && v !== null && String(v).trim() !== '' ? String(v).trim() : ''))
+      .filter(Boolean);
+    if (ecoParts.length >= 2) {
+      return ecoParts.join(' - ').slice(0, 200);
+    }
+  }
+
   const parts = [
     snapshot.buildingType,
     snapshot.cityCode,
@@ -287,6 +306,82 @@ export function applyChangeRequestToLicense(
         appliedDetails.push(`${item.fieldLabel || fk}: ${numVal}`);
         continue;
       }
+    }
+
+    const isEcoApp =
+      req.appId === 'ecology' ||
+      license.subject === 'ecology' ||
+      'cityId' in workingSnapshot ||
+      'fuelId' in workingSnapshot ||
+      'furnaceId' in workingSnapshot ||
+      'collectorId' in workingSnapshot;
+
+    if (fk === 'city' || fk === 'cityId') {
+      const cleanCity = extractCodePrefix(targetVal) || targetVal;
+      if (isEcoApp) {
+        workingSnapshot.cityId = cleanCity;
+        if ('city' in workingSnapshot) workingSnapshot.city = cleanCity;
+        if ('cityCode' in workingSnapshot) workingSnapshot.cityCode = cleanCity;
+      } else {
+        workingSnapshot.cityCode = cleanCity;
+        if ('city' in workingSnapshot) workingSnapshot.city = cleanCity;
+      }
+      if (typeof workingSnapshot.rawCipher === 'string' && workingSnapshot.rawCipher.trim()) {
+        delete workingSnapshot.rawCipher;
+      }
+      snapshotTouched = true;
+      appliedDetails.push(`${item.fieldLabel || 'Город'}: ${cleanCity}`);
+      continue;
+    }
+
+    if (fk === 'fuel' || fk === 'fuelId') {
+      const cleanFuel = extractCodePrefix(targetVal) || targetVal;
+      workingSnapshot.fuelId = cleanFuel;
+      if ('fuel' in workingSnapshot) workingSnapshot.fuel = cleanFuel;
+      if ('wallCode' in workingSnapshot && !isEcoApp) workingSnapshot.wallCode = cleanFuel;
+      if (typeof workingSnapshot.rawCipher === 'string' && workingSnapshot.rawCipher.trim()) {
+        delete workingSnapshot.rawCipher;
+      }
+      snapshotTouched = true;
+      appliedDetails.push(`${item.fieldLabel || 'Топливо'}: ${cleanFuel}`);
+      continue;
+    }
+
+    if (fk === 'furnace' || fk === 'furnaceId') {
+      const cleanFurnace = extractCodePrefix(targetVal) || targetVal;
+      workingSnapshot.furnaceId = cleanFurnace;
+      if ('furnace' in workingSnapshot) workingSnapshot.furnace = cleanFurnace;
+      if ('roofCode' in workingSnapshot && !isEcoApp) workingSnapshot.roofCode = cleanFurnace;
+      if (typeof workingSnapshot.rawCipher === 'string' && workingSnapshot.rawCipher.trim()) {
+        delete workingSnapshot.rawCipher;
+      }
+      snapshotTouched = true;
+      appliedDetails.push(`${item.fieldLabel || 'Топка'}: ${cleanFurnace}`);
+      continue;
+    }
+
+    if (fk === 'collector' || fk === 'collectorId') {
+      const cleanCollector = extractCodePrefix(targetVal) || targetVal;
+      workingSnapshot.collectorId = cleanCollector;
+      if ('collector' in workingSnapshot) workingSnapshot.collector = cleanCollector;
+      if ('basementCode' in workingSnapshot && !isEcoApp) workingSnapshot.basementCode = cleanCollector;
+      if (typeof workingSnapshot.rawCipher === 'string' && workingSnapshot.rawCipher.trim()) {
+        delete workingSnapshot.rawCipher;
+      }
+      snapshotTouched = true;
+      appliedDetails.push(`${item.fieldLabel || 'Золоуловитель'}: ${cleanCollector}`);
+      continue;
+    }
+
+    if (fk === 'buildingTypeId') {
+      const cleanType = extractCodePrefix(targetVal);
+      workingSnapshot.buildingType = cleanType || targetVal;
+      if (typeof workingSnapshot.rawCipher === 'string' && workingSnapshot.rawCipher.trim()) {
+        delete workingSnapshot.rawCipher;
+      }
+      snapshotTouched = true;
+      appliedDetails.push(`${item.fieldLabel || 'Тип здания'}: ${workingSnapshot.buildingType}`);
+      continue;
     }
 
     if (

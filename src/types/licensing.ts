@@ -71,6 +71,7 @@ export interface ManagedLicenseRecord {
   rawCipherPreview?: string;
   cipherSnapshot?: Record<string, unknown> | null;
   basementOverrides?: Record<string, unknown> | null;
+  lastAppId?: string | null;
   notes?: string;
   isBuiltIn?: boolean;
   archived?: boolean;
@@ -98,6 +99,7 @@ export interface ChangeRequestItem {
   fieldLabel: string;
   currentValue?: string;
   targetValue: string;
+  isCustomProposal?: boolean;
 }
 
 export interface ChangeRequestRecord {
