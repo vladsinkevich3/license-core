@@ -1144,4 +1144,80 @@ export default function App() {
   assert.ok(appEco1.includes('showCfAdminPrompt'));
 });
 
+test('Self-heals duplicate React imports (default+named) and corrupted Promise<{...}> hooks', () => {
+  const brokenEcoApp = `import React, { useState, useMemo, useEffect, useRef, useCallback } from "react";
+import { LicenseModal } from './components/LicenseModal';
+import { useEffect, useRef, useState } from "react";
+export default function App() {
+  const [cipher, setCipher] = useState<any>({});
+  return <div>App</div>;
+}`;
+  const fixedApp1 = patchClientAppTsxAutoKey(brokenEcoApp, 'ecology');
+  const fixedApp2 = patchClientAppTsxAutoKey(fixedApp1, 'ecology');
+  assert.equal(fixedApp1, fixedApp2);
+  assert.equal((fixedApp1.match(/from\s+['"]react['"]/g) || []).length, 1);
+  assert.ok(fixedApp1.includes('import React, { useState, useMemo, useEffect, useRef, useCallback }'));
+
+  const brokenAdminTab = `import React, { useEffect, useMemo, useState } from 'react';
+import { isSignedInAdmin } from '../firebase';
+import { useEffect, useState } from 'react';
+export const AdminLicensesTab: React.FC = () => {
+  const [fbUser] = useState<any>(null);
+  const isCloudAdmin = isSignedInAdmin(fbUser);
+  return <div>{String(isCloudAdmin)}</div>;
+};`;
+  const fixedAdm1 = patchClientAdminLicensesTabTsx(brokenAdminTab, 'ecology');
+  const fixedAdm2 = patchClientAdminLicensesTabTsx(fixedAdm1, 'ecology');
+  assert.equal(fixedAdm1, fixedAdm2);
+  assert.equal((fixedAdm1.match(/from\s+['"]react['"]/g) || []).length, 1);
+
+  const corruptedFbLicense = `
+import { doc, getDoc, updateDoc } from 'firebase/firestore';
+import { db } from '../firebase';
+const LICENSES_COL = 'licenses';
+export async function activateLicenseWithCloud(scope: any, rawKey: string) {
+  const trimmed = rawKey.trim().toUpperCase();
+  const keyHash = await hashLicenseKey(trimmed);
+  if (!db) return activateLicenseLocal(scope, trimmed);
+  const snap = await getDoc(doc(db, LICENSES_COL, keyHash));
+  if (snap.exists()) {
+    await updateDoc(doc(db, LICENSES_COL, keyHash), { activated: true });
+    return { success: true };
+  }
+  return activateLicenseLocal(scope, trimmed);
+}
+export async function syncLockToCloud(keyHash: string, locked: boolean) {
+  if (!db) return;
+}
+export function subscribeToActiveLicenseCloud(scope: any, keyHash: string, callbacks: any) {
+  if (!db || !keyHash) return () => {};
+  return () => {};
+}
+export async function createLicensePairCloud(
+  ownerName: string,
+  notes = ''
+): Promise<{
+  // CENTRAL_CF_ADMIN_CREATE_V2
+  if (getCentralCloudflareConfig().workerUrl && isCloudflareAdminSignedIn()) {
+    return { cipherCode: 'A', basementCode: 'B', pairId: 'C' };
+  }
+  // END_CENTRAL_CF_ADMIN_CREATE_V2
+  cipherCode: string; basementCode: string; pairId: string }> {
+  return { cipherCode: '', basementCode: '', pairId: '' };
+}
+`;
+  const fixedFl1 = patchFirebaseLicenseTsStrictCentral(corruptedFbLicense, 'ecology', {
+    workerUrl: 'https://hub.example.workers.dev',
+    hybridLegacySupport: true,
+  });
+  const fixedFl2 = patchFirebaseLicenseTsStrictCentral(fixedFl1, 'ecology', {
+    workerUrl: 'https://hub.example.workers.dev',
+    hybridLegacySupport: true,
+  });
+  assert.equal(fixedFl1, fixedFl2);
+  assert.ok(/:\s*Promise<\{\s*cipherCode: string; basementCode: string; pairId: string \}> \{/.test(fixedFl1));
+  assert.ok(fixedFl1.includes('}>\s*{'.replace('\\s*', ' ')) || fixedFl1.includes('}> {\n  // CENTRAL_CF_ADMIN_CREATE_V2'));
+});
+
+
 

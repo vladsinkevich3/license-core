@@ -65,6 +65,7 @@ export const GitHubRepoSyncModal: React.FC<GitHubRepoSyncModalProps> = ({
   const [customDeleteByRepo, setCustomDeleteByRepo] = useState<Record<string, string>>({});
   const [workerUrlInput, setWorkerUrlInput] = useState(() => getConfiguredWorkerUrl());
   const [hybridLegacySupport, setHybridLegacySupport] = useState(true);
+  const [includeCleanup, setIncludeCleanup] = useState(true);
 
   useEffect(() => {
     if (!isOpen) return;
@@ -127,6 +128,7 @@ export const GitHubRepoSyncModal: React.FC<GitHubRepoSyncModalProps> = ({
               workerUrl: workerUrlInput.trim(),
               firebaseConfig: hubConfig,
               hybridLegacySupport,
+              includeCleanup,
             },
             githubToken || undefined
           )
@@ -147,6 +149,15 @@ export const GitHubRepoSyncModal: React.FC<GitHubRepoSyncModalProps> = ({
         actions: repoRes.actions.map((act) =>
           act.id === actionId ? { ...act, selected: !act.selected } : act
         ),
+      }))
+    );
+  };
+
+  const handleToggleAllActions = (selected: boolean) => {
+    setAnalyses((prev) =>
+      prev.map((repoRes) => ({
+        ...repoRes,
+        actions: repoRes.actions.map((act) => ({ ...act, selected })),
       }))
     );
   };
@@ -345,6 +356,24 @@ export const GitHubRepoSyncModal: React.FC<GitHubRepoSyncModalProps> = ({
                 </div>
               </div>
             </label>
+            <label className="flex items-start gap-2.5 p-2.5 rounded-xl bg-slate-900/70 border border-slate-800 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={includeCleanup}
+                onChange={(e) => setIncludeCleanup(e.target.checked)}
+                className="mt-0.5 rounded border-slate-700 bg-slate-950 text-rose-500"
+              />
+              <div className="text-[11px] leading-snug">
+                <div className="font-semibold text-rose-300">
+                  Разрешить автоматическое удаление ненужных и устаревших файлов
+                </div>
+                <div className="text-[10px] text-slate-400 mt-0.5">
+                  При анализе автоматически помечаются к удалению мешающие сборке или временные файлы (например,{' '}
+                  <code className="text-slate-300">.github/workflows/deno.yml</code>, <code className="text-slate-300">server.js</code>,{' '}
+                  <code className="text-slate-300">*.bak</code>, <code className="text-slate-300">dist/</code>), а также можно выбрать любые лишние файлы вручную ниже.
+                </div>
+              </div>
+            </label>
           </div>
         </div>
 
@@ -355,9 +384,30 @@ export const GitHubRepoSyncModal: React.FC<GitHubRepoSyncModalProps> = ({
               <span className="font-bold text-white">
                 2. План изменения и удаления файлов ({selectedActionsCount} выбрано):
               </span>
-              <span className="text-slate-400 font-mono text-[10px]">
-                Worker: <code className="text-emerald-300">{workerUrlInput.trim() || 'не задан'}</code>
-              </span>
+              <div className="flex items-center gap-2">
+                {allPlannedActions.length > 0 && (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => handleToggleAllActions(true)}
+                      className="text-[10px] text-sky-400 hover:underline cursor-pointer"
+                    >
+                      Выбрать все
+                    </button>
+                    <span className="text-slate-600">•</span>
+                    <button
+                      type="button"
+                      onClick={() => handleToggleAllActions(false)}
+                      className="text-[10px] text-slate-400 hover:underline cursor-pointer"
+                    >
+                      Снять все
+                    </button>
+                  </>
+                )}
+                <span className="text-slate-400 font-mono text-[10px] ml-2">
+                  Worker: <code className="text-emerald-300">{workerUrlInput.trim() || 'не задан'}</code>
+                </span>
+              </div>
             </div>
 
             {analyses.map((res) => (

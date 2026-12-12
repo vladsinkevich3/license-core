@@ -20,6 +20,7 @@ export interface HubSyncOptions {
   workerUrl?: string;
   firebaseConfig?: FirebaseAppletConfig | null;
   hybridLegacySupport?: boolean;
+  includeCleanup?: boolean;
 }
 
 export interface RepoTargetSpec {
@@ -456,40 +457,71 @@ function ensureNamedImports(
   names: string[]
 ): string {
   const escaped = modulePath.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  const importRegex = new RegExp(
-    `(^|\\n)(import\\s*\\{)([^}]*)(\\}\\s*from\\s*['"]${escaped}['"];?)`
+  const importStmtRegex = new RegExp(
+    `^[ \\t]*import[ \\t]+(?!type\\b)(?:([A-Za-z_$][\\w$]*)[ \\t]*(?:,[ \\t]*\\{([^}]*)\\})?|\\{([^}]*)\\})[ \\t]*from[ \\t]*['"]${escaped}['"];?[ \\t]*\\r?\\n?`,
+    'gm'
   );
-  const match = source.match(importRegex);
-  if (match && match.index !== undefined) {
-    const leadingNewline = match[1];
-    const existingBody = match[3];
-    const rawTokens = existingBody
-      .split(',')
-      .map((s) => s.trim())
-      .filter(Boolean);
+  const matches = [...source.matchAll(importStmtRegex)];
+
+  if (matches.length > 0) {
+    let defaultIdent = '';
+    let wasMultiLine = false;
+    const rawTokens: string[] = [];
+
+    for (const m of matches) {
+      if (!defaultIdent && m[1]) defaultIdent = m[1].trim();
+      const namedBody = m[2] ?? m[3] ?? '';
+      if (namedBody.includes('\n')) wasMultiLine = true;
+      for (const piece of namedBody.split(',')) {
+        const cleaned = piece.trim();
+        if (cleaned) rawTokens.push(cleaned);
+      }
+    }
 
     const seenKeys = new Set<string>();
     const dedupedTokens: string[] = [];
     for (const token of rawTokens) {
-      const localKey = token.replace(/^type\s+/, '').split(/\s+as\s+/)[0].trim();
+      const withoutType = token.replace(/^type\s+/, '');
+      const asParts = withoutType.split(/\s+as\s+/);
+      const localKey = (asParts[asParts.length - 1] || '').trim();
       if (!localKey || seenKeys.has(localKey)) continue;
       seenKeys.add(localKey);
       dedupedTokens.push(token);
     }
 
-    const hadDuplicates = dedupedTokens.length !== rawTokens.length;
+    const hadDuplicates = matches.length > 1 || dedupedTokens.length !== rawTokens.length;
     const missing = names.filter((n) => !seenKeys.has(n));
     if (!hadDuplicates && missing.length === 0) {
       return source;
     }
 
     const finalTokens = [...dedupedTokens, ...missing];
-    const isMultiLine = existingBody.includes('\n');
-    const replacement = isMultiLine
-      ? `${leadingNewline}import {\n  ${finalTokens.join(',\n  ')},\n} from '${modulePath}';`
-      : `${leadingNewline}import { ${finalTokens.join(', ')} } from '${modulePath}';`;
+    let mergedImport: string;
+    if (finalTokens.length === 0 && defaultIdent) {
+      mergedImport = `import ${defaultIdent} from '${modulePath}';\n`;
+    } else if (defaultIdent) {
+      mergedImport = wasMultiLine
+        ? `import ${defaultIdent}, {\n  ${finalTokens.join(',\n  ')},\n} from '${modulePath}';\n`
+        : `import ${defaultIdent}, { ${finalTokens.join(', ')} } from '${modulePath}';\n`;
+    } else {
+      mergedImport = wasMultiLine
+        ? `import {\n  ${finalTokens.join(',\n  ')},\n} from '${modulePath}';\n`
+        : `import { ${finalTokens.join(', ')} } from '${modulePath}';\n`;
+    }
 
-    return source.replace(importRegex, replacement);
+    let result = '';
+    let cursor = 0;
+    matches.forEach((m, idx) => {
+      const start = m.index ?? 0;
+      const end = start + m[0].length;
+      result += source.slice(cursor, start);
+      if (idx === 0) {
+        result += mergedImport;
+      }
+      cursor = end;
+    });
+    result += source.slice(cursor);
+    return result;
   }
 
   // Insert right after last top-level import
@@ -547,29 +579,57 @@ function injectOrReplaceFunctionHook(
   marker: string,
   buildHook: (params: string[], body: string) => string
 ): string {
+  // Самолечение: удаляем ошибочно вставленный ранее блок CENTRAL_CF_ADMIN_* из return-типа Promise<{ ... }>
+  let cleanSource = source.replace(
+    /(\):\s*Promise<\{[ \t]*\r?\n)[ \t]*\/\/\s*CENTRAL_CF_ADMIN_[A-Z0-9_]+[\s\S]*?\/\/\s*END_CENTRAL_CF_ADMIN_[A-Z0-9_]+[ \t]*\r?\n/g,
+    '$1'
+  );
+
   const sigRegex = new RegExp(`export\\s+(?:async\\s+)?function\\s+${fnName}\\s*\\(`);
-  const match = source.match(sigRegex);
-  if (!match || match.index === undefined) return source;
+  const match = cleanSource.match(sigRegex);
+  if (!match || match.index === undefined) return cleanSource;
 
   const startIdx = match.index;
-  const openParenIdx = source.indexOf('(', startIdx);
-  const closeParenIdx = openParenIdx !== -1 ? findMatchingParen(source, openParenIdx) : -1;
-  if (closeParenIdx === -1) return source;
+  const openParenIdx = cleanSource.indexOf('(', startIdx);
+  const closeParenIdx = openParenIdx !== -1 ? findMatchingParen(cleanSource, openParenIdx) : -1;
+  if (closeParenIdx === -1) return cleanSource;
 
-  const paramsText = source.slice(openParenIdx + 1, closeParenIdx);
+  const paramsText = cleanSource.slice(openParenIdx + 1, closeParenIdx);
   const params = extractFunctionParamNames(paramsText);
 
   let braceStart = -1;
   let angleDepth = 0;
-  for (let i = closeParenIdx + 1; i < source.length; i++) {
-    const ch = source[i];
-    if (ch === '<') angleDepth++;
-    else if (ch === '>' && angleDepth > 0) angleDepth--;
-    else if (ch === '{') {
+  for (let i = closeParenIdx + 1; i < cleanSource.length; i++) {
+    const ch = cleanSource[i];
+    if (ch === "'" || ch === '"' || ch === '`') {
+      const quote = ch;
+      i++;
+      while (i < cleanSource.length) {
+        if (cleanSource[i] === '\\') {
+          i += 2;
+          continue;
+        }
+        if (cleanSource[i] === quote) break;
+        i++;
+      }
+      continue;
+    }
+    if (ch === '<') {
+      angleDepth++;
+    } else if (ch === '>' && cleanSource[i - 1] !== '=' && angleDepth > 0) {
+      angleDepth--;
+    } else if (ch === '{') {
       let j = i - 1;
-      while (j > closeParenIdx && /\s/.test(source[j])) j--;
-      if (source[j] === ':' || source[j] === '|') {
-        const typeEnd = findMatchingDelim(source, i, '{', '}');
+      while (j > closeParenIdx && /\s/.test(cleanSource[j])) j--;
+      if (
+        angleDepth > 0 ||
+        cleanSource[j] === ':' ||
+        cleanSource[j] === '|' ||
+        cleanSource[j] === '&' ||
+        cleanSource[j] === '<' ||
+        cleanSource[j] === ','
+      ) {
+        const typeEnd = findMatchingDelim(cleanSource, i, '{', '}');
         if (typeEnd !== -1) {
           i = typeEnd;
           continue;
@@ -579,15 +639,15 @@ function injectOrReplaceFunctionHook(
       break;
     }
   }
-  if (braceStart === -1) return source;
-  const braceEnd = findMatchingDelim(source, braceStart, '{', '}');
-  if (braceEnd === -1) return source;
+  if (braceStart === -1) return cleanSource;
+  const braceEnd = findMatchingDelim(cleanSource, braceStart, '{', '}');
+  if (braceEnd === -1) return cleanSource;
 
-  const body = source.slice(braceStart + 1, braceEnd);
+  const body = cleanSource.slice(braceStart + 1, braceEnd);
   const startMarker = `// ${marker}`;
   const endMarker = `// END_${marker}`;
   const hookCode = buildHook(params, body).trim();
-  if (!hookCode) return source;
+  if (!hookCode) return cleanSource;
 
   const wrappedHook = `\n  ${startMarker}\n  ${hookCode.replace(/\n/g, '\n  ')}\n  ${endMarker}\n`;
 
@@ -603,7 +663,7 @@ function injectOrReplaceFunctionHook(
     nextBody = `${wrappedHook}${body.replace(/^\n/, '')}`;
   }
 
-  return `${source.slice(0, braceStart + 1)}${nextBody}${source.slice(braceEnd)}`;
+  return `${cleanSource.slice(0, braceStart + 1)}${nextBody}${cleanSource.slice(braceEnd)}`;
 }
 
 // ============================================================================
@@ -1886,11 +1946,17 @@ export function patchFirebaseLicenseTsStrictCentral(
       _cfError = cfErr instanceof Error ? cfErr.message : 'Ошибка сети';
       console.warn('[Cloudflare D1] Ошибка сети при проверке ключа:', cfErr);
     }
-  }`;
+  }
+  // END_CENTRAL_CF_ACTIVATE_PROBE_V1`;
 
-      if (actBody.includes('// CENTRAL_CF_ACTIVATE_PROBE_V1')) {
+      if (actBody.includes('// CENTRAL_CF_ACTIVATE_PROBE_V1') && actBody.includes('// END_CENTRAL_CF_ACTIVATE_PROBE_V1')) {
         actBody = actBody.replace(
-          /\/\/\s*CENTRAL_CF_ACTIVATE_PROBE_V1[\s\S]*?(?=\n\s*(?:if\s*\(|const\s+|return\s+|try\s*\{))/,
+          /\/\/\s*CENTRAL_CF_ACTIVATE_PROBE_V1[\s\S]*?\/\/\s*END_CENTRAL_CF_ACTIVATE_PROBE_V1/,
+          unifiedCfProbe
+        );
+      } else if (actBody.includes('// CENTRAL_CF_ACTIVATE_PROBE_V1')) {
+        actBody = actBody.replace(
+          /\/\/\s*CENTRAL_CF_ACTIVATE_PROBE_V1[\s\S]*?\n\s*console\.warn\('\[Cloudflare D1\][^']*', cfErr\);\s*\n\s*\}\s*\n\s*\}/,
           unifiedCfProbe
         );
       } else {
@@ -1928,19 +1994,21 @@ export function patchFirebaseLicenseTsStrictCentral(
       );
 
       // Обновление activated: при наличии _cfOnline отправляем в Cloudflare D1
-      actBody = actBody.replace(
-        /await updateDoc\(doc\(db,\s*LICENSES_COL,\s*keyHash\),\s*\{([\s\S]*?activated:\s*true[\s\S]*?)\}\);/,
-        `if (_cfOnline) {
+      if (!actBody.includes('postCloudflareClientUpdate(keyHash, { activated: true')) {
+        actBody = actBody.replace(
+          /await updateDoc\(doc\(db,\s*LICENSES_COL,\s*keyHash\),\s*\{([\s\S]*?activated:\s*true[\s\S]*?)\}\);/,
+          `if (_cfOnline) {
           await postCloudflareClientUpdate(keyHash, { activated: true, lastAppId: '${safeAppId}' });
         } else if (db) {
           await updateDoc(doc(db, LICENSES_COL, keyHash), {$1});
         }`
-      );
+        );
 
-      actBody = actBody.replace(
-        /await updateDoc\(docRef,\s*\{(\s*activated:\s*true[\s\S]*?)\}\);/,
-        `if (_cfOnline) {\n        await postCloudflareClientUpdate(keyHash, { activated: true, lastAppId: '${safeAppId}' });\n      } else if (docRef) {\n        await updateDoc(docRef, {$1});\n      }`
-      );
+        actBody = actBody.replace(
+          /await updateDoc\(docRef,\s*\{(\s*activated:\s*true[\s\S]*?)\}\);/,
+          `if (_cfOnline) {\n        await postCloudflareClientUpdate(keyHash, { activated: true, lastAppId: '${safeAppId}' });\n      } else if (docRef) {\n        await updateDoc(docRef, {$1});\n      }`
+        );
+      }
 
       // Предотвращаем ложные сообщения «Подключитесь к интернету» при работе через Cloudflare Worker
       if (!actBody.includes('if (_cfCfg.workerUrl && !_cfSnap)')) {
@@ -2234,14 +2302,16 @@ $1`
         /const snap = await getDoc\(doc\(db,\s*LICENSES_COL,\s*keyHash\)\);/,
         `const snap = _cfSnap ?? (db ? await getDoc(doc(db, LICENSES_COL, keyHash)) : { exists: () => false, data: () => ({} as CloudLicenseStateDoc) });`
       );
-      actBody = actBody.replace(
-        /await updateDoc\(docRef,\s*\{([\s\S]*?)\}\);/,
-        `if (_cfOnline) {\n        await postCloudflareClientUpdate(keyHash, { activated: true, lastAppId: '${safeAppId}' });\n      } else if (docRef) {\n        await updateDoc(docRef, {$1});\n      }`
-      );
-      actBody = actBody.replace(
-        /await updateDoc\(doc\(db,\s*LICENSES_COL,\s*keyHash\),\s*\{([\s\S]*?)\}\);/,
-        `if (_cfOnline) {\n        await postCloudflareClientUpdate(keyHash, { activated: true, lastAppId: '${safeAppId}' });\n      } else if (db) {\n        await updateDoc(doc(db, LICENSES_COL, keyHash), {$1});\n      }`
-      );
+      if (!actBody.includes('postCloudflareClientUpdate(keyHash, { activated: true')) {
+        actBody = actBody.replace(
+          /await updateDoc\(docRef,\s*\{([\s\S]*?)\}\);/,
+          `if (_cfOnline) {\n        await postCloudflareClientUpdate(keyHash, { activated: true, lastAppId: '${safeAppId}' });\n      } else if (docRef) {\n        await updateDoc(docRef, {$1});\n      }`
+        );
+        actBody = actBody.replace(
+          /await updateDoc\(doc\(db,\s*LICENSES_COL,\s*keyHash\),\s*\{([\s\S]*?)\}\);/,
+          `if (_cfOnline) {\n        await postCloudflareClientUpdate(keyHash, { activated: true, lastAppId: '${safeAppId}' });\n      } else if (db) {\n        await updateDoc(doc(db, LICENSES_COL, keyHash), {$1});\n      }`
+        );
+      }
 
       // Предотвращаем ложный сброс в catch "Подключитесь к интернету" при работе через Cloudflare Worker
       if (!actBody.includes('if (_cfCfg.workerUrl && !_cfSnap)')) {
@@ -2572,14 +2642,14 @@ $1`
     ? { subject: '${safeAppId === 'ecology' ? 'ecology' : safeAppId === 'tgu' ? 'tgu' : 'teplofiz'}', ...${p0} }
     : { ownerName: String(${p0} || 'Пользователь'), ${p1 ? `scope: ${p1},` : ''} ${p2 ? `notes: ${p2},` : ''} subject: '${safeAppId === 'ecology' ? 'ecology' : safeAppId === 'tgu' ? 'tgu' : 'teplofiz'}' };
   const res = await postAdminCloudflareCreateLicense(payload);
-  return {
+  return ({
     ...res,
     cipherCode: res?.keyCode,
     basementCode: res?.keyCode,
     keyCode: res?.keyCode,
     keyHash: res?.keyHash,
     pairId: res?.pairId,
-  };
+  }) as any;
 }`;
     });
   }
@@ -5885,6 +5955,7 @@ export async function analyzeGitHubRepository(
   const hubConfig = syncOpts.firebaseConfig ?? null;
   const workerUrl = (syncOpts.workerUrl || '').trim().replace(/\/+$/, '');
   const hybridLegacySupport = syncOpts.hybridLegacySupport !== false;
+  const includeCleanup = syncOpts.includeCleanup !== false;
 
   try {
     let defaultBranch = 'main';
@@ -5932,6 +6003,42 @@ export async function analyzeGitHubRepository(
         selected: true,
         sha: denoCheck.sha,
       });
+    }
+
+    if (includeCleanup && treeAvailable) {
+      const obsoletePatterns: Array<{ test: (p: string) => boolean; reason: string; autoSelect: boolean }> = [
+        {
+          test: (p) => p === 'server.js' || p === '.DS_Store' || p === 'Thumbs.db',
+          reason: 'Лишний служебный/временный файл, неиспользуемый при статической сборке Vite',
+          autoSelect: true,
+        },
+        {
+          test: (p) => /\.(?:bak|orig|tmp)$/i.test(p) || p.endsWith('~'),
+          reason: 'Резервная копия или временный файл, оставшийся после правок',
+          autoSelect: true,
+        },
+        {
+          test: (p) => p.startsWith('dist/'),
+          reason: 'Собранная папка dist/ не должна храниться в репозитории (генерируется в GitHub Actions)',
+          autoSelect: true,
+        },
+      ];
+      for (const filePath of allFiles) {
+        if (actions.some((a) => a.path === filePath && a.kind === 'delete')) continue;
+        const matchedRule = obsoletePatterns.find((rule) => rule.test(filePath));
+        if (matchedRule) {
+          actions.push({
+            id: `${target.repo}:cleanup:${filePath}`,
+            repo: target.repo,
+            path: filePath,
+            kind: 'delete',
+            reason: matchedRule.reason,
+            selected: matchedRule.autoSelect,
+            sha: fileShaMap.get(filePath),
+            dangerous: !matchedRule.autoSelect,
+          });
+        }
+      }
     }
 
     // Общий конфиг подключения к Cloudflare Workers + D1 для центра и всех клиентских приложений
