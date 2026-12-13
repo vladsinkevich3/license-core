@@ -34,6 +34,7 @@ interface NavbarProps {
   onFocusLogin: () => void;
   onSignOut: () => void;
   onOpenCloudConfig: () => void;
+  onExitEcul?: () => void;
 }
 
 export const Navbar: React.FC<NavbarProps> = ({
@@ -48,6 +49,7 @@ export const Navbar: React.FC<NavbarProps> = ({
   onFocusLogin,
   onSignOut,
   onOpenCloudConfig,
+  onExitEcul,
 }) => {
   const tabs = [
     {
@@ -206,6 +208,17 @@ export const Navbar: React.FC<NavbarProps> = ({
             >
               <LogIn className="w-3.5 h-3.5" />
               <span>Войти по паролю</span>
+            </button>
+          )}
+          {onExitEcul && (
+            <button
+              type="button"
+              onClick={onExitEcul}
+              data-testid="ecul-exit-btn"
+              title="Вернуться к калькуляторам"
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 text-xs font-semibold transition cursor-pointer whitespace-nowrap shrink-0"
+            >
+              <span>К калькуляторам</span>
             </button>
           )}
         </div>

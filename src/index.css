@@ -1,20 +1,34 @@
 @import "tailwindcss";
 
+@theme {
+  --font-display: "Plus Jakarta Sans", "DM Sans", system-ui, sans-serif;
+  --font-sans: "DM Sans", system-ui, -apple-system, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
 @layer base {
   body {
-    @apply bg-slate-950 text-slate-100 font-sans antialiased;
+    @apply bg-[#070B14] text-slate-100 font-sans antialiased;
     color-scheme: dark;
+  }
+
+  h1, h2, h3, h4 {
+    font-family: var(--font-display);
   }
 }
 
-/* Кастомный скроллбар */
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Аккуратный тонкий скроллбар */
 ::-webkit-scrollbar {
   width: 8px;
   height: 8px;
 }
 
 ::-webkit-scrollbar-track {
-  background: #090d16;
+  background: #070b14;
 }
 
 ::-webkit-scrollbar-thumb {
@@ -24,4 +38,10 @@
 
 ::-webkit-scrollbar-thumb:hover {
   background: #334155;
+}
+
+@media print {
+  .print\:hidden {
+    display: none !important;
+  }
 }

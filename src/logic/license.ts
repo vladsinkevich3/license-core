@@ -14,5 +14,5 @@ export * from './contacts';
 export * from './licenseCore';
 export * from './creatorSettings';
 export * from './changeRequestsService';
-export * from './firebaseLicense';
+export * from './cloudflareLicense';
 export * from '../export/excelExport';

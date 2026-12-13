@@ -1,13 +1,13 @@
 /**
  * @license
  * SPDX-License-Identifier: Apache-2.0
- * Модальное окно управления лицензиями и активации ключей (Шифр и Подвал)
+ * Модальное окно управления лицензиями и активации ключей (Cloudflare D1)
+ * с отображением статуса фиксации расчёта и закреплённого шифра/параметров.
  */
 
 import React, { useEffect, useRef, useState } from 'react';
 import {
   KeyRound,
-  ShieldCheck,
   CheckCircle2,
   AlertTriangle,
   X,
@@ -28,7 +28,6 @@ import {
   LicenseScope,
   LicenseStatus,
   LicenseSubject,
-  SCOPES_INFO,
   SUBJECTS_INFO,
   StandardCalculationKey,
   clearAllLicenses,
@@ -36,6 +35,7 @@ import {
   getAnyActiveSessionForSubject,
   getAppById,
   getLicenseStatus,
+  getLockedStateForSubject,
   isMasterLicenseActive,
   subjectToAppId,
   subscribeLicenseChanges,
@@ -43,7 +43,7 @@ import {
 import {
   activateLicenseWithCloud,
   subscribeActiveLicenseCloud,
-} from '../logic/firebaseLicense';
+} from '../logic/cloudflareLicense';
 
 interface LicenseModalProps {
   isOpen: boolean;
@@ -52,6 +52,139 @@ interface LicenseModalProps {
   onClose: () => void;
   onSuccess?: (scope: LicenseScope, result: ActivationResult) => void;
   onOpenChangeRequest?: () => void;
+}
+
+function getAppSpecificCopy(subject: LicenseSubject, scope: LicenseScope) {
+  if (subject === 'tgu') {
+    return {
+      tab1: 'Расчёт ТГУ',
+      tab2: '',
+      masterTitle: 'Мастер-лицензия ТГУ активна (без ограничений)',
+      masterDesc:
+        'Открыты все 47 вариантов топлива (00–46), все котлы, расчёт, векторные чертежи, печать и экспорт Word (.docx) без фиксации варианта.',
+      activeTitle: 'Единый ключ ТГУ активен',
+      activeDesc:
+        'Один ключ открывает расчёты котлоагрегата, чертежи и отчёт Word (.docx). После нажатия «Рассчитать» выбранный вариант закрепляется за этим ключом.',
+      demoTitle: 'Демо-режим ТГУ (ознакомительный вариант)',
+      demoDesc:
+        'Для полного доступа к выбору любого из 47 вариантов (00–46), расчётам, чертежам и отчётам введите лицензионный ключ, выданный администратором.',
+      rightBannerNeedKey: 'Нужен ключ ТГУ',
+      features: [
+        'Все 47 вариантов топлив (угли, мазуты, природные газы)',
+        'Полный каталог котлов (ДКВР, Е/ГМ, КЕ, ДЕ, КВ-ГМ, КВ-ТС)',
+        'Подробный тепловой расчёт, экономайзер ВЭ ВТИ, ТДМ, ВПУ и ТЭП',
+        'Чертежи, печать пояснительной записки (PDF) и отчёт Word (.docx)',
+      ],
+      placeholder: 'Например: UNI-XXXX-XXXX-XXXX или TGU-XXXX-XXXX-XXXX',
+    };
+  }
+
+  if (subject === 'ecology') {
+    return {
+      tab1: '1. Выбросы',
+      tab2: '2. Рассеивание / Экономика',
+      masterTitle: 'Мастер-лицензия Экологии активна (без ограничений)',
+      masterDesc:
+        'Открыты расчёты выбросов, рассеивания и экономики без фиксации исходного шифра.',
+      activeTitle:
+        scope === 'basement'
+          ? 'Лицензия активна: 2. Рассеивание / Экономика'
+          : 'Лицензия активна: 1. Выбросы',
+      activeDesc:
+        'После нажатия кнопки расчёта выбранные параметры закрепляются за вашим ключом. Изменить их можно только через заявку администратору.',
+      demoTitle: scope === 'basement' ? 'Раздел закрыт (Экономика / Рассеивание)' : 'Демо-режим Экологии',
+      demoDesc:
+        scope === 'basement'
+          ? 'Дополнительный модуль открывается ключом с правом «ЭКО: Рассеивание» или единым ключом (UNI-...).'
+          : 'Для снятия ограничений демо-режима и экспорта полных расчётов введите лицензионный ключ.',
+      rightBannerNeedKey: 'Нужен ключ Экологии',
+      features: [
+        'Инвентаризация выбросов котельных (SO₂, NOx, CO, зола/сажа)',
+        'Моделирование рассеивания, нормативы ПДВ и экономика ущерба',
+        'Автоматическая облачная синхронизация прав доступа и фиксации расчёта',
+      ],
+      placeholder:
+        scope === 'basement'
+          ? 'Например: UNI-XXXX-XXXX-XXXX или ECO-B-XXXX-XXXX-XXXX'
+          : 'Например: UNI-XXXX-XXXX-XXXX или ECO-C-XXXX-XXXX-XXXX',
+    };
+  }
+
+  return {
+    tab1: '1. Шифр (Ограждения)',
+    tab2: '2. Подвал / Полы',
+    masterTitle: 'Мастер-лицензия Теплофизики активна (без ограничений)',
+    masterDesc:
+      'Открыты все конструкции, шифры, модуль подвала и полов, печать и отчёты Excel/Word без фиксации варианта.',
+    activeTitle:
+      scope === 'basement'
+        ? 'Лицензия активна: 2. Подвал и полы по грунту'
+        : 'Лицензия активна: 1. Основной расчёт (Шифр)',
+    activeDesc:
+      'После нажатия «Рассчитать» шифр или параметры подвала фиксируются за вашим ключом. Повторный ввод ключа восстанавливает этот расчёт.',
+    demoTitle: scope === 'basement' ? 'Раздел «Подвал» закрыт' : 'Демо-режим Теплофизики',
+    demoDesc:
+      scope === 'basement'
+        ? 'Для доступа к расчёту подвала и полов по грунту введите ключ с правом «ТФ: Подвал/Полы» или единый ключ.'
+        : 'Для работы со своим шифром, расчёта и полного экспорта введите лицензионный ключ.',
+    rightBannerNeedKey: 'Нужен ключ Теплофизики',
+    features: [
+      'Теплотехнический расчёт наружных стен, покрытий, перекрытий и окон',
+      'Расчёт теплопотерь подвала и полов по грунту по зонам',
+      'Формирование ведомостей, графиков, PDF, Word (.docx) и Excel (.xlsx)',
+    ],
+    placeholder:
+      scope === 'basement'
+        ? 'Например: UNI-XXXX-XXXX-XXXX или B-XXXX-XXXX-XXXX'
+        : 'Например: UNI-XXXX-XXXX-XXXX или C-XXXX-XXXX-XXXX',
+  };
+}
+
+function formatSnapshotSummary(
+  snapshot?: Record<string, unknown> | null,
+  basementOverrides?: Record<string, unknown> | null
+): string[] {
+  const rows: string[] = [];
+  if (snapshot && typeof snapshot === 'object') {
+    const labelMap: Array<[string, string]> = [
+      ['rawCipher', 'Шифр'],
+      ['buildingType', 'Тип здания'],
+      ['cityCode', 'Город'],
+      ['cityId', 'Город'],
+      ['floors', 'Этажность'],
+      ['floorsCount', 'Этажность'],
+      ['wallCode', 'Стена'],
+      ['roofCode', 'Покрытие'],
+      ['basementCode', 'Подвал'],
+      ['insulationCode', 'Утеплитель'],
+      ['windowCode', 'Окна'],
+      ['fuelCode', 'Вариант топлива'],
+      ['boilerId', 'Котлоагрегат'],
+      ['fuelId', 'Топливо'],
+      ['furnaceId', 'Топка'],
+      ['collectorId', 'Золоуловитель'],
+      ['loadRatio', 'Нагрузка β'],
+      ['exitGasTempC', 'θух (°C)'],
+      ['studentName', 'Студент'],
+      ['groupName', 'Группа'],
+    ];
+    for (const [key, label] of labelMap) {
+      const val = snapshot[key];
+      if (val !== undefined && val !== null && String(val).trim() !== '') {
+        rows.push(`${label}: ${String(val)}`);
+      }
+      if (rows.length >= 6) break;
+    }
+  }
+  if (basementOverrides && typeof basementOverrides === 'object') {
+    const keys = Object.keys(basementOverrides).filter(
+      (k) => basementOverrides[k] !== undefined && basementOverrides[k] !== null && String(basementOverrides[k]).trim() !== ''
+    );
+    if (keys.length > 0) {
+      rows.push(`Доп. раздел (Подвал/Экономика): ${keys.length} парам. зафиксировано`);
+    }
+  }
+  return rows;
 }
 
 export const LicenseModal: React.FC<LicenseModalProps> = ({
@@ -67,6 +200,7 @@ export const LicenseModal: React.FC<LicenseModalProps> = ({
     getLicenseStatus(subject)
   );
   const [isMaster, setIsMaster] = useState<boolean>(() => isMasterLicenseActive(subject));
+  const [lockedState, setLockedState] = useState(() => getLockedStateForSubject(subject));
   const [keyInput, setKeyInput] = useState('');
   const [showKey, setShowKey] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
@@ -74,26 +208,22 @@ export const LicenseModal: React.FC<LicenseModalProps> = ({
   const [isSubmitting, setIsSubmitting] = useState(false);
   const inputRef = useRef<HTMLInputElement>(null);
 
-  const subjectInfo = SUBJECTS_INFO[subject];
+  const subjectInfo = SUBJECTS_INFO[subject] || SUBJECTS_INFO.teplofiz;
 
-  // Синхронизация статусов лицензий (локальная + живая подписка Firestore onSnapshot)
   useEffect(() => {
-    setLicenseStatus(getLicenseStatus(subject));
-    setIsMaster(isMasterLicenseActive(subject));
-    const unsubscribeLocal = subscribeLicenseChanges(() => {
+    const syncLocal = () => {
       setLicenseStatus(getLicenseStatus(subject));
       setIsMaster(isMasterLicenseActive(subject));
-    });
+      setLockedState(getLockedStateForSubject(subject));
+    };
+    syncLocal();
+    const unsubscribeLocal = subscribeLicenseChanges(syncLocal);
     const unsubscribeCloud = subscribeActiveLicenseCloud(
       subject,
-      () => {
-        setLicenseStatus(getLicenseStatus(subject));
-        setIsMaster(isMasterLicenseActive(subject));
-      },
+      () => syncLocal(),
       (reason) => {
         setErrorMessage(reason);
-        setLicenseStatus(getLicenseStatus(subject));
-        setIsMaster(isMasterLicenseActive(subject));
+        syncLocal();
       }
     );
     return () => {
@@ -102,22 +232,23 @@ export const LicenseModal: React.FC<LicenseModalProps> = ({
     };
   }, [subject]);
 
-  // Сброс состояния только при открытии модалки
   useEffect(() => {
     if (!isOpen) return;
     setActiveScope(initialScope);
     setKeyInput('');
     setErrorMessage(null);
     setSuccessMessage(null);
+    setLicenseStatus(getLicenseStatus(subject));
+    setIsMaster(isMasterLicenseActive(subject));
+    setLockedState(getLockedStateForSubject(subject));
     const timer = window.setTimeout(() => {
       inputRef.current?.focus();
     }, 50);
     return () => {
       window.clearTimeout(timer);
     };
-  }, [isOpen, initialScope]);
+  }, [isOpen, initialScope, subject]);
 
-  // Обработчик Escape без сброса сообщений результата
   useEffect(() => {
     if (!isOpen) return;
     const handleKeyDown = (e: KeyboardEvent) => {
@@ -141,11 +272,15 @@ export const LicenseModal: React.FC<LicenseModalProps> = ({
   if (!isOpen) return null;
 
   const isSingleKey = subject === 'tgu';
-  const currentScopeInfo = SCOPES_INFO[activeScope];
+  const copy = getAppSpecificCopy(subject, activeScope);
   const isCurrentActive = isSingleKey ? licenseStatus.cipher || licenseStatus.basement : licenseStatus[activeScope];
   const appId = subjectToAppId(subject);
   const activeSession = getAnyActiveSessionForSubject(subject);
   const appCalcKeys = getAppById(appId).calculationKeys;
+  const snapshotLines = formatSnapshotSummary(
+    lockedState.cipherSnapshot,
+    lockedState.basementOverrides
+  );
 
   const handleActivate = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -162,11 +297,13 @@ export const LicenseModal: React.FC<LicenseModalProps> = ({
     setIsSubmitting(true);
     try {
       const targetScope = isSingleKey ? 'cipher' : activeScope;
-      const res = await activateLicenseWithCloud(targetScope, keyInput, subject);
+      const res = await activateLicenseWithCloud(targetScope, keyInput, subject, appId);
       if (res.success) {
         setSuccessMessage(res.message);
         setKeyInput('');
         setLicenseStatus(getLicenseStatus(subject));
+        setIsMaster(isMasterLicenseActive(subject));
+        setLockedState(getLockedStateForSubject(subject));
         if (onSuccess) {
           onSuccess(targetScope, res);
         }
@@ -175,7 +312,7 @@ export const LicenseModal: React.FC<LicenseModalProps> = ({
       }
     } catch (err) {
       console.error('Ошибка активации:', err);
-      setErrorMessage('Произошла ошибка при проверке ключа. Попробуйте еще раз.');
+      setErrorMessage('Произошла ошибка при проверке ключа. Попробуйте ещё раз.');
     } finally {
       setIsSubmitting(false);
     }
@@ -186,18 +323,20 @@ export const LicenseModal: React.FC<LicenseModalProps> = ({
       clearAllLicenses(subject);
       setLicenseStatus(getLicenseStatus(subject));
       setIsMaster(isMasterLicenseActive(subject));
+      setLockedState(getLockedStateForSubject(subject));
       setSuccessMessage(
         isMaster
           ? 'Вы вышли из мастер-лицензии. Ограничения обычного режима восстановлены.'
-          : 'Вы вышли из ключа ТГУ. Ранее зафиксированный вариант расчёта остался привязан к этому ключу и восстановится при повторном вводе.'
+          : 'Вы вышли из ключа. Ранее зафиксированный вариант расчёта остался привязан к этому ключу и восстановится при повторном вводе.'
       );
       setErrorMessage(null);
       return;
     }
     clearLicense(activeScope, subject);
     setLicenseStatus(getLicenseStatus(subject));
+    setLockedState(getLockedStateForSubject(subject));
     setSuccessMessage(
-      `Вы вышли из ключа «${currentScopeInfo.title}». Ранее зафиксированный расчёт остался привязан к этому ключу и восстановится при повторном вводе.`
+      `Вы вышли из ключа «${activeScope === 'basement' ? copy.tab2 : copy.tab1}». Ранее зафиксированный расчёт остался привязан к этому ключу и восстановится при повторном вводе.`
     );
     setErrorMessage(null);
   };
@@ -210,7 +349,6 @@ export const LicenseModal: React.FC<LicenseModalProps> = ({
       aria-labelledby="license-modal-title"
       data-testid="license-modal"
     >
-      {/* Затемненный оверлей */}
       <div
         className="fixed inset-0"
         onClick={() => {
@@ -219,9 +357,7 @@ export const LicenseModal: React.FC<LicenseModalProps> = ({
         aria-hidden="true"
       />
 
-      {/* Окно модалки */}
       <div className="relative z-10 w-full max-w-lg bg-slate-900 border border-slate-700/80 rounded-2xl shadow-2xl overflow-hidden flex flex-col max-h-[92vh]">
-        {/* Шапка модалки */}
         <div className="flex items-center justify-between px-5 py-4 border-b border-slate-800 bg-slate-900/95">
           <div className="flex items-center gap-3">
             <div className="w-9 h-9 rounded-xl bg-blue-600/20 border border-blue-500/40 flex items-center justify-center text-blue-400 shrink-0">
@@ -235,7 +371,7 @@ export const LicenseModal: React.FC<LicenseModalProps> = ({
                 {subject === 'tgu'
                   ? 'Подходит единый ключ (UNI-...) или ключ ТГУ (TGU-...)'
                   : subject === 'ecology'
-                  ? 'Подходит единый ключ (UNI-...) или ключ Экологии (E...)'
+                  ? 'Подходит единый ключ (UNI-...) или ключ Экологии (ECO-... / E...)'
                   : 'Подходит единый ключ (UNI-...) или ключи Теплофизики (C... / B...)'}
               </p>
             </div>
@@ -252,7 +388,6 @@ export const LicenseModal: React.FC<LicenseModalProps> = ({
           </button>
         </div>
 
-        {/* Табы выбора области доступа (скрыты для единого ключа ТГУ) */}
         {!isSingleKey && (
           <div className="flex border-b border-slate-800 bg-slate-950/50 p-1.5 gap-1.5">
             <button
@@ -265,11 +400,11 @@ export const LicenseModal: React.FC<LicenseModalProps> = ({
               }`}
             >
               <Building className="w-3.5 h-3.5 shrink-0" />
-              <span>1. Шифр</span>
+              <span>{copy.tab1}</span>
               {licenseStatus.cipher ? (
-                <span className="w-2 h-2 rounded-full bg-emerald-400" title="Активно" />
+                <CheckCircle2 className="w-3.5 h-3.5 text-emerald-300 shrink-0" />
               ) : (
-                <span className="w-2 h-2 rounded-full bg-amber-400" title="Демо" />
+                <Lock className="w-3.5 h-3.5 text-amber-300 shrink-0" />
               )}
             </button>
 
@@ -283,19 +418,17 @@ export const LicenseModal: React.FC<LicenseModalProps> = ({
               }`}
             >
               <Layers className="w-3.5 h-3.5 shrink-0" />
-              <span>2. Подвал</span>
+              <span>{copy.tab2}</span>
               {licenseStatus.basement ? (
-                <span className="w-2 h-2 rounded-full bg-emerald-400" title="Активно" />
+                <CheckCircle2 className="w-3.5 h-3.5 text-emerald-300 shrink-0" />
               ) : (
-                <span className="w-2 h-2 rounded-full bg-rose-400" title="Закрыто" />
+                <Lock className="w-3.5 h-3.5 text-rose-300 shrink-0" />
               )}
             </button>
           </div>
         )}
 
-        {/* Контент модалки со скроллом при необходимости */}
         <div className="flex-1 overflow-y-auto p-5 space-y-4">
-          {/* Плашка текущего статуса */}
           <div
             className={`flex items-start gap-3 p-3.5 rounded-xl border text-xs ${
               isMaster
@@ -316,31 +449,14 @@ export const LicenseModal: React.FC<LicenseModalProps> = ({
             )}
             <div className="space-y-1">
               <div className="font-bold text-sm">
-                {isMaster
-                  ? 'Мастер-лицензия ТГУ активна (без ограничений)'
-                  : isCurrentActive
-                  ? isSingleKey
-                    ? 'Единый ключ ТГУ активен'
-                    : `Лицензия активна: ${currentScopeInfo.title}`
-                  : !isSingleKey && activeScope === 'basement'
-                  ? 'Раздел закрыт'
-                  : 'Демо-режим (Вариант 31 · ДКВР-10-13)'}
+                {isMaster ? copy.masterTitle : isCurrentActive ? copy.activeTitle : copy.demoTitle}
               </div>
               <p className="text-[11px] opacity-90 leading-relaxed">
-                {isMaster
-                  ? 'Открыты все 47 вариантов топлива (00–46), все котлы, расчёт, чертежи, Word (.docx) и печать без фиксации варианта.'
-                  : isCurrentActive
-                  ? isSingleKey
-                    ? 'Один ключ открывает все расчёты, чертежи и отчёт Word (.docx). После нажатия кнопки «Рассчитать» выбранный вариант закрепляется за этим ключом.'
-                    : 'Лицензия активна. При повторном вводе ключа доступ и настройки восстанавливаются автоматически.'
-                  : isSingleKey
-                  ? 'Один ключ открывает выбор любого из 47 вариантов (00–46), все расчёты котлоагрегата, ВЭ ВТИ, ТДМ, ВПУ, чертежи, печать и отчёт Word (.docx). Выгрузка Excel (.xlsm) защищена отдельным паролем.'
-                  : currentScopeInfo.description}
+                {isMaster ? copy.masterDesc : isCurrentActive ? copy.activeDesc : copy.demoDesc}
               </p>
             </div>
           </div>
 
-          {/* Статус отчётности и открытых расчётов */}
           <div
             className={`flex items-center justify-between gap-2 px-3.5 py-2.5 rounded-xl border text-[11px] ${
               isMaster || isCurrentActive
@@ -354,59 +470,105 @@ export const LicenseModal: React.FC<LicenseModalProps> = ({
               ) : (
                 <Lock className="w-3.5 h-3.5 text-slate-500 shrink-0" />
               )}
-              <span>Все расчёты, чертежи, печать и отчёт Word (.docx):</span>
+              <span>Расчёты, чертежи, печать и экспорт ({subjectInfo.label}):</span>
             </span>
             <span
               className={`font-semibold shrink-0 ${
                 isMaster ? 'text-amber-200' : isCurrentActive ? 'text-emerald-300' : 'text-amber-300'
               }`}
             >
-              {isMaster ? 'ОТКРЫТО (мастер)' : isCurrentActive ? 'ОТКРЫТО' : 'Нужен ключ ТГУ'}
+              {isMaster ? 'ОТКРЫТО (мастер)' : isCurrentActive ? 'ОТКРЫТО' : copy.rightBannerNeedKey}
             </span>
           </div>
+
+          {/* Панель фиксации шифра и сохранённых значений */}
+          {isCurrentActive && !isMaster && (
+            <div
+              data-testid="license-lock-status-panel"
+              className={`rounded-xl border p-3.5 space-y-2 text-xs ${
+                lockedState.locked
+                  ? 'bg-amber-950/35 border-amber-500/45 text-amber-100'
+                  : 'bg-slate-950/70 border-slate-800 text-slate-300'
+              }`}
+            >
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-bold flex items-center gap-1.5">
+                  {lockedState.locked ? (
+                    <Lock className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                  ) : (
+                    <Unlock className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                  )}
+                  <span>
+                    Фиксация расчёта:{' '}
+                    {lockedState.locked ? 'ЗАФИКСИРОВАН ЗА КЛЮЧОМ' : 'Ещё не зафиксирован'}
+                  </span>
+                </span>
+              </div>
+
+              {lockedState.rawCipherPreview && (
+                <div className="bg-slate-900/90 border border-slate-800 rounded-lg px-2.5 py-1.5 font-mono text-[11px] text-amber-200 break-words">
+                  Введённый шифр / вариант: {lockedState.rawCipherPreview}
+                </div>
+              )}
+
+              {snapshotLines.length > 0 && (
+                <div className="space-y-1 text-[11px] text-slate-300">
+                  <div className="text-slate-400 font-medium">Закреплённые значения:</div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-1">
+                    {snapshotLines.map((line, i) => (
+                      <div
+                        key={i}
+                        className="bg-slate-900/70 border border-slate-800/80 rounded px-2 py-1 text-[11px] truncate"
+                        title={line}
+                      >
+                        {line}
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              <p className="text-[11px] text-slate-400 leading-relaxed">
+                {lockedState.locked
+                  ? 'После нажатия кнопки расчёта этот шифр и параметры закреплены за вашим ключом. Для изменения подайте заявку администратору.'
+                  : 'Вы можете один раз ввести нужные параметры и нажать кнопку расчёта — после этого расчёт зафиксируется за этим ключом.'}
+              </p>
+            </div>
+          )}
 
           {activeSession?.enabledCalculations && (
             <div className="bg-slate-950/60 border border-slate-800 rounded-xl p-3 space-y-2">
               <div className="text-[11px] font-semibold text-slate-400">
                 Права активного ключа в «{subjectInfo.label}»:
               </div>
-              <div className="flex flex-wrap gap-1.5">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
                 {appCalcKeys.map((ck) => {
                   const enabled = isMaster || Boolean(activeSession.enabledCalculations?.[ck]);
                   const calcDef = CALCULATION_DEFINITIONS[ck as StandardCalculationKey];
                   return (
-                    <span
+                    <div
                       key={ck}
-                      className={`text-[10px] font-semibold px-2 py-0.5 rounded border ${
+                      className={`text-[11px] font-semibold px-2.5 py-1.5 rounded-lg border flex items-center justify-between gap-2 ${
                         enabled
                           ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/35'
                           : 'bg-slate-900 text-slate-500 border-slate-800'
                       }`}
                     >
-                      {calcDef ? calcDef.shortLabel : ck}: {enabled ? 'Открыт' : 'Закрыт'}
-                    </span>
+                      <span className="truncate">{calcDef ? calcDef.shortLabel : ck}</span>
+                      <span>{enabled ? 'Открыт' : 'Закрыт'}</span>
+                    </div>
                   );
                 })}
               </div>
             </div>
           )}
 
-          {/* Список возможностей */}
           <div className="bg-slate-950/60 border border-slate-800 rounded-xl p-3.5 space-y-2">
             <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">
-              {isSingleKey ? 'Что открывает единый ключ ТГУ:' : 'Возможности ключа:'}
+              Возможности лицензии:
             </div>
             <ul className="space-y-1.5 text-xs text-slate-300">
-              {(isSingleKey
-                ? [
-                    'Все 47 вариантов топлив (Табл. 1–2: угли, мазуты, природные газы)',
-                    'Полный каталог котлов (ДКВР, Е/ГМ, КЕ, ДЕ, КВ-ГМ, КВ-ТС)',
-                    'Подробный расчёт с формулами: объёмы, баланс, топка, пучки, ВЭ ВТИ, ТДМ, теплосхема, ВПУ и ТЭП',
-                    'Векторные ГОСТ-чертежи, печать пояснительной записки (PDF) и экспорт в Word (.docx)',
-                    'Примечание: экспорт расчётной книги Excel (.xlsm) дополнительно защищён паролем',
-                  ]
-                : currentScopeInfo.features
-              ).map((feat: string, idx: number) => (
+              {copy.features.map((feat: string, idx: number) => (
                 <li key={idx} className="flex items-center gap-2">
                   <span className="text-blue-400 font-bold shrink-0">•</span>
                   <span>{feat}</span>
@@ -415,14 +577,15 @@ export const LicenseModal: React.FC<LicenseModalProps> = ({
             </ul>
           </div>
 
-          {/* Форма ввода ключа */}
           <form onSubmit={handleActivate} className="space-y-3 pt-1">
             <div className="space-y-1.5">
               <label
                 htmlFor="license-key-field"
                 className="block text-xs font-medium text-slate-300"
               >
-                {isSingleKey ? 'Ключ активации ТГУ' : `Ключ активации (${currentScopeInfo.title})`}
+                {isSingleKey
+                  ? 'Ключ активации ТГУ'
+                  : `Ключ активации (${activeScope === 'basement' ? copy.tab2 : copy.tab1})`}
               </label>
               <div className="relative">
                 <input
@@ -436,15 +599,7 @@ export const LicenseModal: React.FC<LicenseModalProps> = ({
                     if (errorMessage) setErrorMessage(null);
                   }}
                   autoComplete="off"
-                  placeholder={
-                    subject === 'tgu'
-                      ? 'Например: UNI-XXXX-XXXX-XXXX или TGU-XXXX-XXXX-XXXX'
-                      : subject === 'ecology'
-                      ? 'Например: UNI-XXXX-XXXX-XXXX или ECO-C-XXXX-XXXX-XXXX'
-                      : activeScope === 'cipher'
-                      ? 'Например: UNI-XXXX-XXXX-XXXX или C-XXXX-XXXX-XXXX'
-                      : 'Например: UNI-XXXX-XXXX-XXXX или B-XXXX-XXXX-XXXX'
-                  }
+                  placeholder={copy.placeholder}
                   disabled={isSubmitting}
                   className="w-full rounded-xl bg-slate-950 border border-slate-700 px-3.5 py-2.5 pr-10 text-sm font-mono text-white placeholder-slate-600 outline-none focus:border-blue-500 focus:ring-2 focus:ring-blue-500/20 transition"
                 />
@@ -459,7 +614,6 @@ export const LicenseModal: React.FC<LicenseModalProps> = ({
               </div>
             </div>
 
-            {/* Ошибки и успешные сообщения */}
             {errorMessage && (
               <div
                 data-testid="license-error-banner"
@@ -482,7 +636,6 @@ export const LicenseModal: React.FC<LicenseModalProps> = ({
               </div>
             )}
 
-            {/* Кнопки формы */}
             <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-800">
               {isCurrentActive ? (
                 <button
@@ -490,14 +643,14 @@ export const LicenseModal: React.FC<LicenseModalProps> = ({
                   onClick={handleResetCurrent}
                   disabled={isSubmitting}
                   className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-medium bg-slate-800 hover:bg-rose-900/40 text-slate-300 hover:text-rose-200 border border-slate-700 hover:border-rose-700/50 transition cursor-pointer disabled:opacity-50"
-                  title="Выйти из текущего ключа (при повторном вводе прежний шифр восстановится)"
+                  title="Выйти из текущего ключа (при повторном вводе прежний расчёт восстановится)"
                 >
                   <RotateCcw className="w-3.5 h-3.5" />
                   <span>{isMaster ? 'Выйти из мастер-ключа' : 'Выйти из ключа'}</span>
                 </button>
               ) : (
                 <div className="text-[11px] text-slate-500">
-                  Ключ сохраняется в памяти браузера
+                  Проверка ключа выполняется онлайн
                 </div>
               )}
 
@@ -526,7 +679,7 @@ export const LicenseModal: React.FC<LicenseModalProps> = ({
           {onOpenChangeRequest && (
             <div className="pt-2 border-t border-slate-800/80 flex items-center justify-between gap-2">
               <span className="text-[11px] text-slate-400">
-                Нужно открыть расчёт или сменить вариант?
+                Нужно открыть расчёт или сменить зафиксированный вариант?
               </span>
               <button
                 type="button"

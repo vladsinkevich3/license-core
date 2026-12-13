@@ -30,6 +30,7 @@ import {
   Zap,
 } from 'lucide-react';
 import {
+  BuiltInAppId,
   ChangeRequestItem,
   ChangeRequestRecord,
   ChangeRequestStatus,
@@ -38,6 +39,43 @@ import {
 import { getAllRegisteredApps } from '../logic/appRegistry';
 import { getSafeLicenseTelegramUrl, getSafeTelHref } from '../logic/contacts';
 import { FIELD_VALUE_OPTIONS, KNOWN_SNAPSHOT_FIELDS } from '../logic/fieldOptions';
+import type { LicenseInspectTarget } from './LicensesView';
+
+function resolveInspectTargetFromRequest(
+  req: ChangeRequestRecord,
+  licenses: ManagedLicenseRecord[]
+): LicenseInspectTarget | null {
+  const matchedLic =
+    (req.keyHash ? licenses.find((l) => l.keyHash === req.keyHash) : undefined) ||
+    (req.keyPreview
+      ? licenses.find(
+          (l) =>
+            l.keyCode.toLowerCase() === req.keyPreview!.trim().toLowerCase() ||
+            l.keyHash.slice(0, 8).toLowerCase() === req.keyPreview!.trim().toLowerCase()
+        )
+      : undefined);
+  if (!matchedLic) return null;
+
+  const appId: BuiltInAppId =
+    req.appId === 'ecology' || req.appId === 'tgu' ? req.appId : 'thermophysics';
+
+  const changes = Array.isArray(req.requestedChanges) ? req.requestedChanges : [];
+  const msg = (req.message || '').toLowerCase();
+
+  let section: 'cipher' | 'basement' | 'economics' = 'cipher';
+  if (appId === 'thermophysics') {
+    const touchesBasement =
+      changes.some((c) => c.fieldKey.startsWith('basement')) || msg.includes('подвал');
+    section = touchesBasement ? 'basement' : 'cipher';
+  } else if (appId === 'ecology') {
+    const touchesEcon =
+      changes.some((c) => ['zoneId', 'currencyUnit'].includes(c.fieldKey) || c.fieldKey.startsWith('econ')) ||
+      msg.includes('экономик');
+    section = touchesEcon ? 'economics' : 'cipher';
+  }
+
+  return { appId, section, license: matchedLic };
+}
 
 interface ChangeRequestsViewProps {
   requests: ChangeRequestRecord[];
@@ -52,6 +90,7 @@ interface ChangeRequestsViewProps {
     }
   ) => void;
   onDeleteRequest: (requestId: string) => void;
+  onLoadUserCalculation?: (target: LicenseInspectTarget) => void;
 }
 
 export const ChangeRequestsView: React.FC<ChangeRequestsViewProps> = ({
@@ -59,6 +98,7 @@ export const ChangeRequestsView: React.FC<ChangeRequestsViewProps> = ({
   licenses = [],
   onUpdateStatus,
   onDeleteRequest,
+  onLoadUserCalculation,
 }) => {
   const [selectedAppFilter, setSelectedAppFilter] = useState<string>('all');
   const [statusFilter, setStatusFilter] = useState<'all' | 'pending' | 'approved' | 'rejected'>('pending');
@@ -399,9 +439,35 @@ export const ChangeRequestsView: React.FC<ChangeRequestsViewProps> = ({
                   </div>
                 )}
 
-                {/* Кнопки действий: Одобрить, Отклонить, Удалить */}
+                {/* Кнопки действий: Перейти к расчёту, Одобрить, Отклонить, Удалить */}
                 <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-800/80">
-                  <div className="flex items-center gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
+                    {(() => {
+                      const inspectTarget = onLoadUserCalculation
+                        ? resolveInspectTargetFromRequest(req, licenses)
+                        : null;
+                      if (!inspectTarget || !onLoadUserCalculation) return null;
+                      const sectionHint =
+                        inspectTarget.section === 'basement'
+                          ? 'Подвал'
+                          : inspectTarget.section === 'economics'
+                          ? 'Экономика'
+                          : 'Исходные данные';
+                      return (
+                        <button
+                          type="button"
+                          onClick={() => onLoadUserCalculation(inspectTarget)}
+                          data-testid={`request-load-self-${req.id}`}
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-sky-600/25 hover:bg-sky-600/40 text-sky-200 border border-sky-500/45 text-xs font-bold transition cursor-pointer"
+                        >
+                          <ExternalLink className="w-3.5 h-3.5" />
+                          <span>
+                            Загрузить себе ({appTitle} · {sectionHint})
+                          </span>
+                        </button>
+                      );
+                    })()}
+
                     {req.status === 'pending' ? (
                       <>
                         <button

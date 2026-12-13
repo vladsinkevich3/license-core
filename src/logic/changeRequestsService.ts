@@ -1,30 +1,9 @@
 /**
  * @license
  * SPDX-License-Identifier: Apache-2.0
- * Сервис заявок на изменение расчётов (change_requests):
- * - Real-time синхронизация с Firebase Firestore и локальный fallback
- * - Курсорная пагинация без среза на 200 записей
- * - Фильтрация по appId (приложение-источник), статусам (pending/approved/rejected)
- * - Одобрение/отклонение с комментарием администратора (adminNote)
+ * Сервис заявок на изменение расчётов (change_requests) на базе Cloudflare Workers + D1.
  */
 
-import {
-  collection,
-  doc,
-  documentId,
-  limit,
-  onSnapshot,
-  orderBy,
-  query,
-  serverTimestamp,
-  startAfter,
-  updateDoc,
-  deleteDoc,
-  setDoc,
-  writeBatch,
-  Timestamp,
-} from 'firebase/firestore';
-import { db, auth, isSignedInAdmin, OperationType, handleFirestoreError } from '../firebase';
 import {
   ChangeableFieldPreset,
   ChangeRequestItem,
@@ -32,6 +11,11 @@ import {
   ChangeRequestStatus,
 } from '../types/licensing';
 import { validateLicenseContacts } from './contacts';
+import {
+  cfPublicFetch,
+  getConfiguredWorkerUrl,
+  triggerCloudflareDataRefresh,
+} from './cloudflareApi';
 
 export const CHANGEABLE_FIELD_PRESETS: Record<string, ChangeableFieldPreset[]> = {
   thermophysics: [
@@ -93,10 +77,8 @@ export function formatChangeRequestSummaryText(req: ChangeRequestRecord): string
   return lines.join('\n');
 }
 
-const CHANGE_REQUESTS_COL = 'change_requests';
 const LOCAL_REQUESTS_KEY = 'unified_local_change_requests_v2';
 const REQUESTS_CHANGE_EVENT = 'unified_change_requests_changed_v2';
-const FIRESTORE_PAGE_SIZE = 200;
 
 function getSafeStorage(): Storage | null {
   try {
@@ -118,10 +100,10 @@ function dispatchChangeRequestEvent(): void {
   }
 }
 
-function tsToIso(val?: Timestamp | null): string {
+function rawTimestampToIso(val: unknown): string {
   if (!val) return new Date().toISOString();
-  if (typeof (val as Timestamp).toDate === 'function') {
-    return (val as Timestamp).toDate().toISOString();
+  if (typeof val === 'object' && val !== null && 'toDate' in val && typeof (val as { toDate: () => Date }).toDate === 'function') {
+    return (val as { toDate: () => Date }).toDate().toISOString();
   }
   return String(val);
 }
@@ -192,6 +174,7 @@ export function normalizeIncomingChangeRequestDoc(
   return {
     id: typeof raw.id === 'string' && raw.id ? raw.id : id,
     appId: rawAppId,
+    scope: typeof raw.scope === 'string' ? raw.scope : undefined,
     requesterName:
       (typeof raw.requesterName === 'string' && raw.requesterName.trim()) || 'Пользователь',
     telegram,
@@ -212,24 +195,21 @@ export function normalizeIncomingChangeRequestDoc(
       (typeof raw.adminComment === 'string' && raw.adminComment) ||
       '',
     reviewedAt: raw.reviewedAt
-      ? tsToIso(raw.reviewedAt as Timestamp | null)
+      ? rawTimestampToIso(raw.reviewedAt)
       : raw.resolvedAt
-      ? tsToIso(raw.resolvedAt as Timestamp | null)
+      ? rawTimestampToIso(raw.resolvedAt)
       : null,
     reviewedBy:
       (typeof raw.reviewedBy === 'string' && raw.reviewedBy) ||
       (typeof raw.resolvedBy === 'string' && raw.resolvedBy) ||
       null,
     autoApproved: Boolean(raw.autoApproved) || raw.reviewedBy === 'auto_approve',
-    createdAt: tsToIso(raw.createdAt as Timestamp | null),
-    updatedAt: tsToIso(raw.updatedAt as Timestamp | null),
+    createdAt: rawTimestampToIso(raw.createdAt),
+    updatedAt: rawTimestampToIso(raw.updatedAt),
     source: 'cloud',
   };
 }
 
-/**
- * Чтение локальных заявок
- */
 export function getLocalChangeRequests(): ChangeRequestRecord[] {
   const storage = getSafeStorage();
   if (!storage) return [];
@@ -264,10 +244,11 @@ export function subscribeLocalChangeRequests(
 }
 
 /**
- * Отправка новой заявки (клиентская операция)
+ * Отправка новой заявки в Cloudflare Workers + D1 и локальный кэш.
  */
 export async function submitChangeRequest(params: {
   appId: string;
+  scope?: string;
   requesterName: string;
   telegram?: string;
   phone?: string;
@@ -290,10 +271,12 @@ export async function submitChangeRequest(params: {
 
   const id = `req_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
   const now = new Date().toISOString();
+  const workerUrl = getConfiguredWorkerUrl();
 
-  const record: ChangeRequestRecord = {
+  let record: ChangeRequestRecord = {
     id,
     appId: params.appId || 'thermophysics',
+    scope: params.scope || 'cipher',
     requesterName: cleanName,
     telegram: contactsCheck.telegram || '',
     phone: contactsCheck.phone || '',
@@ -305,254 +288,80 @@ export async function submitChangeRequest(params: {
     status: 'pending',
     createdAt: now,
     updatedAt: now,
-    source: db ? 'cloud' : 'local',
+    source: workerUrl ? 'cloud' : 'local',
   };
 
-  // Локальное сохранение
-  const localList = getLocalChangeRequests();
-  writeLocalChangeRequests([record, ...localList]);
-
-  // Облачное сохранение в Firestore (если есть соединение)
-  if (db) {
+  if (workerUrl) {
     try {
-      await setDoc(doc(db, CHANGE_REQUESTS_COL, id), {
-        id,
-        appId: record.appId,
-        requesterName: record.requesterName,
-        telegram: record.telegram,
-        phone: record.phone,
-        keyHash: record.keyHash,
-        keyPreview: record.keyPreview,
-        message: record.message,
-        requestedCalculations: record.requestedCalculations,
-        requestedChanges: record.requestedChanges,
-        status: 'pending',
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
+      const res = await cfPublicFetch<{
+        ok?: boolean;
+        status?: ChangeRequestStatus;
+        autoApproved?: boolean;
+        adminNote?: string;
+        record?: Record<string, unknown>;
+      }>('/api/change-requests', {
+        method: 'POST',
+        body: JSON.stringify({
+          id,
+          appId: record.appId,
+          scope: record.scope,
+          requesterName: record.requesterName,
+          telegram: record.telegram,
+          phone: record.phone,
+          keyHash: record.keyHash,
+          keyPreview: record.keyPreview,
+          message: record.message,
+          requestedCalculations: record.requestedCalculations,
+          requestedChanges: record.requestedChanges,
+        }),
       });
+      if (res.record) {
+        record = normalizeIncomingChangeRequestDoc(id, res.record);
+      } else if (res.status) {
+        record = {
+          ...record,
+          status: normalizeChangeRequestStatus(res.status),
+          autoApproved: Boolean(res.autoApproved),
+          adminNote: res.adminNote || '',
+          source: 'cloud',
+        };
+      }
+      triggerCloudflareDataRefresh();
     } catch (err) {
-      console.warn('Не удалось отправить заявку в Firestore, сохранена локально:', err);
+      console.warn('Ошибка отправки заявки в Cloudflare Worker:', err);
+      throw err instanceof Error
+        ? err
+        : new Error('Не удалось отправить заявку на сервер ЕЦУЛ.');
     }
   }
+
+  const localList = getLocalChangeRequests().filter((r) => r.id !== record.id);
+  writeLocalChangeRequests([record, ...localList]);
 
   return record;
 }
 
 /**
- * Курсорная пагинация для полной загрузки заявок (> 200 записей)
+ * Загрузка истории заявок конкретного пользователя по keyHash из Cloudflare D1.
  */
-export function subscribeAdminChangeRequestsCloud(
-  onData: (records: ChangeRequestRecord[]) => void,
-  onError: (err: Error) => void
-): () => void {
-  if (!db || !auth || !isSignedInAdmin(auth.currentUser)) {
-    onError(new Error('Требуется вход администратора через Google для загрузки заявок из Firestore.'));
-    return () => {};
+export async function fetchMyChangeRequestsCloud(
+  keyHash: string
+): Promise<ChangeRequestRecord[]> {
+  if (!keyHash || !getConfiguredWorkerUrl()) {
+    return getLocalChangeRequests().filter((r) => !keyHash || r.keyHash === keyHash);
   }
-
-  const database = db;
-  let disposed = false;
-
-  interface PageBucket {
-    cursorKey?: string;
-    docs: Map<string, ChangeRequestRecord>;
-    unsub?: () => void;
-  }
-
-  const pages: PageBucket[] = [];
-  let loadedPage0 = false;
-
-  const emitMerged = () => {
-    if (disposed || !loadedPage0) return;
-    const merged = new Map<string, ChangeRequestRecord>();
-    for (const p of pages) {
-      for (const [k, v] of p.docs.entries()) {
-        merged.set(k, v);
-      }
-    }
-    const list = Array.from(merged.values()).sort((a, b) => {
-      const ta = Date.parse(a.createdAt || '');
-      const tb = Date.parse(b.createdAt || '');
-      return tb - ta;
-    });
-    onData(list);
-  };
-
-  const tearDownFrom = (startIndex: number) => {
-    while (pages.length > startIndex) {
-      const popped = pages.pop();
-      popped?.unsub?.();
-    }
-  };
-
-  const attachPage = (pageIndex: number, afterId?: string) => {
-    if (disposed) return;
-    if (pages[pageIndex]) {
-      if (pages[pageIndex].cursorKey === afterId) return;
-      tearDownFrom(pageIndex);
-    }
-
-    const bucket: PageBucket = {
-      cursorKey: afterId,
-      docs: new Map<string, ChangeRequestRecord>(),
-    };
-    pages[pageIndex] = bucket;
-
-    const q = afterId
-      ? query(
-          collection(database, CHANGE_REQUESTS_COL),
-          orderBy(documentId()),
-          startAfter(afterId),
-          limit(FIRESTORE_PAGE_SIZE)
-        )
-      : query(
-          collection(database, CHANGE_REQUESTS_COL),
-          orderBy(documentId()),
-          limit(FIRESTORE_PAGE_SIZE)
-        );
-
-    bucket.unsub = onSnapshot(
-      q,
-      (snap) => {
-        if (disposed) return;
-        bucket.docs.clear();
-        snap.docs.forEach((d) => {
-          const rec = normalizeIncomingChangeRequestDoc(
-            d.id,
-            d.data() as Record<string, unknown>
-          );
-          bucket.docs.set(d.id, rec);
-        });
-
-        if (pageIndex === 0) loadedPage0 = true;
-
-        if (snap.docs.length === FIRESTORE_PAGE_SIZE && pageIndex < 25) {
-          const lastId = snap.docs[snap.docs.length - 1].id;
-          attachPage(pageIndex + 1, lastId);
-        } else {
-          tearDownFrom(pageIndex + 1);
-        }
-
-        emitMerged();
-      },
-      (error) => {
-        try {
-          handleFirestoreError(error, OperationType.LIST, CHANGE_REQUESTS_COL);
-        } catch (wrapped) {
-          onError(wrapped as Error);
-        }
-      }
+  try {
+    const res = await cfPublicFetch<{ requests?: Record<string, unknown>[] }>(
+      `/api/change-requests?keyHash=${encodeURIComponent(keyHash)}`,
+      { method: 'GET' }
     );
-  };
-
-  attachPage(0, undefined);
-
-  return () => {
-    disposed = true;
-    tearDownFrom(0);
-  };
-}
-
-/**
- * Обновление статуса заявки (Одобрение / Отклонение) администратором
- */
-export async function updateChangeRequestStatus(
-  requestId: string,
-  status: ChangeRequestStatus,
-  adminNote = '',
-  options?: { reviewedBy?: string; autoApproved?: boolean }
-): Promise<void> {
-  if (!db || !auth || !isSignedInAdmin(auth.currentUser)) {
-    throw new Error('Для управления заявками выполните вход администратора через Google.');
+    const list = Array.isArray(res.requests)
+      ? res.requests.map((r, i) =>
+          normalizeIncomingChangeRequestDoc(typeof r.id === 'string' && r.id ? r.id : `req_${i}`, r)
+        )
+      : [];
+    return list;
+  } catch {
+    return getLocalChangeRequests().filter((r) => r.keyHash === keyHash);
   }
-
-  const reviewer =
-    options?.reviewedBy || auth.currentUser?.email || auth.currentUser?.uid || 'admin';
-  const isAuto = Boolean(options?.autoApproved);
-  const cleanAdminNote = adminNote.trim().slice(0, 500);
-
-  try {
-    await updateDoc(doc(db, CHANGE_REQUESTS_COL, requestId), {
-      status,
-      adminNote: cleanAdminNote,
-      adminComment: cleanAdminNote,
-      reviewedAt: serverTimestamp(),
-      resolvedAt: serverTimestamp(),
-      reviewedBy: reviewer,
-      resolvedBy: reviewer,
-      autoApproved: isAuto,
-      updatedAt: serverTimestamp(),
-    });
-  } catch (err) {
-    handleFirestoreError(err, OperationType.UPDATE, `${CHANGE_REQUESTS_COL}/${requestId}`);
-  }
-}
-
-/**
- * Удаление заявки администратором
- */
-export async function deleteChangeRequest(requestId: string): Promise<void> {
-  if (!db || !auth || !isSignedInAdmin(auth.currentUser)) {
-    throw new Error('Для удаления заявок выполните вход администратора через Google.');
-  }
-  try {
-    await deleteDoc(doc(db, CHANGE_REQUESTS_COL, requestId));
-  } catch (err) {
-    handleFirestoreError(err, OperationType.DELETE, `${CHANGE_REQUESTS_COL}/${requestId}`);
-  }
-}
-
-/**
- * Миграция массива заявок в активную облачную базу Firestore
- */
-export async function importChangeRequestsIntoPrimaryCloud(
-  records: ChangeRequestRecord[]
-): Promise<{ imported: number }> {
-  if (!db || !auth || !isSignedInAdmin(auth.currentUser)) {
-    throw new Error('Для импорта заявок выполните вход администратора через Google.');
-  }
-  if (records.length === 0) return { imported: 0 };
-
-  let imported = 0;
-  const chunkSize = 150;
-  for (let i = 0; i < records.length; i += chunkSize) {
-    const slice = records.slice(i, i + chunkSize);
-    const batch = writeBatch(db);
-    const now = serverTimestamp();
-
-    for (const r of slice) {
-      const safeId = (r.id || '').replace(/[^a-zA-Z0-9_\-]/g, '_').slice(0, 128);
-      if (!safeId) continue;
-      batch.set(
-        doc(db, CHANGE_REQUESTS_COL, safeId),
-        {
-          id: safeId,
-          appId: (r.appId || 'thermophysics').slice(0, 80),
-          requesterName: (r.requesterName || 'Пользователь').slice(0, 120),
-          telegram: (r.telegram || '').slice(0, 80),
-          phone: (r.phone || '').slice(0, 40),
-          keyHash: r.keyHash || null,
-          keyPreview: r.keyPreview ? r.keyPreview.slice(0, 64) : null,
-          message: (r.message || '').slice(0, 1000),
-          requestedCalculations: Array.isArray(r.requestedCalculations) ? r.requestedCalculations : [],
-          requestedChanges: Array.isArray(r.requestedChanges) ? r.requestedChanges : [],
-          status: normalizeChangeRequestStatus(r.status),
-          adminNote: (r.adminNote || '').slice(0, 500),
-          reviewedBy: r.reviewedBy || null,
-          autoApproved: Boolean(r.autoApproved),
-          updatedAt: now,
-        },
-        { merge: true }
-      );
-      imported++;
-    }
-
-    try {
-      await batch.commit();
-    } catch (err) {
-      handleFirestoreError(err, OperationType.WRITE, CHANGE_REQUESTS_COL);
-    }
-  }
-
-  return { imported };
 }

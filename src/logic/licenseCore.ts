@@ -739,6 +739,7 @@ export interface CachedLicenseSnapshot {
   active: boolean;
   activated: boolean;
   locked: boolean;
+  lockedAt?: string | null;
   isMaster: boolean;
   masterApps: string[];
   enabledCalculations: EnabledCalculationsMap;
@@ -746,6 +747,7 @@ export interface CachedLicenseSnapshot {
   cipherSnapshot?: Record<string, unknown> | null;
   basementOverrides?: Record<string, unknown> | null;
   rawCipherPreview?: string;
+  lastAppId?: string | null;
   isCloud?: boolean;
   cachedAt: string;
 }
@@ -1004,6 +1006,11 @@ export async function activateLicenseLocal(
         keyHash: localMatch.keyHash,
         active: localMatch.active,
         locked: localMatch.locked,
+        lockedAt: localMatch.lockedAt ?? null,
+        rawCipherPreview: localMatch.rawCipherPreview ?? '',
+        cipherSnapshot: localMatch.cipherSnapshot ?? null,
+        basementOverrides: localMatch.basementOverrides ?? null,
+        lastAppId: localMatch.lastAppId ?? null,
         isMaster: Boolean(localMatch.isMaster),
         masterApps: localMatch.masterApps,
         enabledCalculations: localMatch.enabledCalculations,
@@ -1017,6 +1024,11 @@ export async function activateLicenseLocal(
         keyHash: cachedSnap.keyHash,
         active: cachedSnap.active,
         locked: cachedSnap.locked,
+        lockedAt: cachedSnap.lockedAt ?? null,
+        rawCipherPreview: cachedSnap.rawCipherPreview ?? '',
+        cipherSnapshot: cachedSnap.cipherSnapshot ?? null,
+        basementOverrides: cachedSnap.basementOverrides ?? null,
+        lastAppId: cachedSnap.lastAppId ?? null,
         isMaster: cachedSnap.isMaster,
         masterApps: cachedSnap.masterApps,
         enabledCalculations: cachedSnap.enabledCalculations,
@@ -1089,6 +1101,12 @@ export async function activateLicenseLocal(
     appId,
     activatedAt: new Date().toISOString(),
     isCloud: source.isCloud,
+    locked: Boolean(source.locked),
+    lockedAt: source.lockedAt ?? null,
+    rawCipherPreview: source.rawCipherPreview ?? '',
+    cipherSnapshot: source.cipherSnapshot ?? null,
+    basementOverrides: source.basementOverrides ?? null,
+    lastAppId: source.lastAppId ?? appId,
     adminRevision: source.adminRevision,
     isMaster: masterForThisApp,
     masterApps: source.masterApps,
@@ -1103,7 +1121,12 @@ export async function activateLicenseLocal(
     pairId: source.pairId,
     active: true,
     activated: true,
-    locked: source.locked,
+    locked: Boolean(source.locked),
+    lockedAt: source.lockedAt ?? null,
+    rawCipherPreview: source.rawCipherPreview ?? '',
+    cipherSnapshot: source.cipherSnapshot ?? null,
+    basementOverrides: source.basementOverrides ?? null,
+    lastAppId: source.lastAppId ?? appId,
     isMaster: masterForThisApp,
     masterApps: source.masterApps,
     enabledCalculations: source.enabledCalculations,
@@ -1122,11 +1145,102 @@ export async function activateLicenseLocal(
     subject,
     appId,
     isCloud: source.isCloud,
-    locked: source.locked,
+    locked: Boolean(source.locked),
+    rawCipherPreview: source.rawCipherPreview ?? '',
+    cipherSnapshot: source.cipherSnapshot ?? null,
+    basementOverrides: source.basementOverrides ?? null,
+    lastAppId: source.lastAppId ?? appId,
     isMaster: masterForThisApp,
     masterApps: source.masterApps,
     enabledCalculations: source.enabledCalculations,
     adminRevision: source.adminRevision,
+  };
+}
+
+export function getLockedStateForSubject(
+  subject: LicenseSubject = CURRENT_APP_SUBJECT
+): {
+  locked: boolean;
+  cipherLocked: boolean;
+  basementLocked: boolean;
+  isMaster: boolean;
+  rawCipherPreview: string;
+  cipherSnapshot: Record<string, unknown> | null;
+  basementOverrides: Record<string, unknown> | null;
+  lastAppId: string | null;
+  keyHash: string | null;
+} {
+  const appId = subjectToAppId(subject);
+  const sessions = getAllActiveSessionsForSubject(subject);
+  const activeSessions = sessions.filter((s) => s.active);
+  const master = isMasterLicenseActive(subject);
+  const primary = activeSessions[0] || null;
+  if (!primary) {
+    return {
+      locked: false,
+      cipherLocked: false,
+      basementLocked: false,
+      isMaster: false,
+      rawCipherPreview: '',
+      cipherSnapshot: null,
+      basementOverrides: null,
+      lastAppId: null,
+      keyHash: null,
+    };
+  }
+  const cached = getCachedLicenseSnapshot(primary.keyHash);
+  const locked = master
+    ? false
+    : Boolean(activeSessions.some((s) => s.locked) || cached?.locked);
+  const cipherSnapshot =
+    activeSessions
+      .map((s) => s.cipherSnapshot)
+      .find((v) => Boolean(v && typeof v === 'object' && Object.keys(v).length > 0)) ??
+    activeSessions.map((s) => s.cipherSnapshot).find((v) => v !== undefined && v !== null) ??
+    cached?.cipherSnapshot ??
+    null;
+  const basementOverrides =
+    activeSessions
+      .map((s) => s.basementOverrides)
+      .find((v) => Boolean(v && typeof v === 'object' && Object.keys(v).length > 0)) ??
+    activeSessions.map((s) => s.basementOverrides).find((v) => v !== undefined && v !== null) ??
+    cached?.basementOverrides ??
+    null;
+  const rawCipherPreview =
+    activeSessions.map((s) => s.rawCipherPreview).find((v) => Boolean(v && v.trim())) ||
+    cached?.rawCipherPreview ||
+    '';
+  const lastAppId = activeSessions.map((s) => s.lastAppId).find(Boolean) || cached?.lastAppId || appId;
+
+  const hasCipherData = Boolean(
+    cipherSnapshot && typeof cipherSnapshot === 'object' && Object.keys(cipherSnapshot).length > 0
+  );
+  const hasBasementData = Boolean(
+    basementOverrides && typeof basementOverrides === 'object' && Object.keys(basementOverrides).length > 0
+  );
+
+  const hasExplicitCipherSession = activeSessions.some((s) => s.scope === 'cipher');
+  const hasExplicitBasementSession = activeSessions.some((s) => s.scope === 'basement');
+
+  const cipherLocked =
+    !master &&
+    locked &&
+    (hasCipherData || (!hasBasementData && (appId === 'tgu' || hasExplicitCipherSession)));
+  const basementLocked =
+    !master &&
+    locked &&
+    (hasBasementData || (!hasCipherData && hasExplicitBasementSession));
+
+  return {
+    locked,
+    cipherLocked,
+    basementLocked,
+    isMaster: master,
+    rawCipherPreview,
+    cipherSnapshot,
+    basementOverrides,
+    lastAppId,
+    keyHash: primary.keyHash,
   };
 }
 

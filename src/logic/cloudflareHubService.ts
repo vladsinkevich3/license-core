@@ -30,7 +30,7 @@ import {
 import {
   getAllowedModulesMap,
   inferLegacyScopeFromCalculations,
-} from './firebaseLicense';
+} from './cloudflareLicense';
 import {
   cfAdminFetch,
   cfPublicFetch,

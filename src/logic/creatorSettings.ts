@@ -2,18 +2,9 @@
  * @license
  * SPDX-License-Identifier: Apache-2.0
  * Настройки контактов автора / администратора (ФИО, короткое имя, группа, Telegram, вуз)
- * с локальным сохранением, профилями быстрого переключения и синхронизацией через Firebase Firestore.
+ * с локальным сохранением, профилями быстрого переключения и синхронизацией через Cloudflare Workers + D1.
  */
 
-import { doc, getDoc, setDoc, serverTimestamp } from 'firebase/firestore';
-import {
-  db,
-  auth,
-  isSignedInAdmin,
-  OperationType,
-  handleFirestoreError,
-  isPermissionOrOfflineError,
-} from '../firebase';
 import {
   cfAdminFetch,
   cfPublicFetch,
@@ -46,15 +37,9 @@ export const DEFAULT_CREATOR_CONTACT: CreatorContactInfo = {
 const STORAGE_CONTACT_KEY = 'teplofiz_creator_contact_v1';
 const STORAGE_PRESETS_KEY = 'teplofiz_creator_presets_v1';
 const CONTACT_CHANGE_EVENT = 'teplofiz:creator-contact-changed';
-const FIRESTORE_SETTINGS_COL = 'app_settings';
-const FIRESTORE_CREATOR_DOC_ID = 'creator_contact';
 
 const TELEGRAM_HANDLE_REGEX = /^(?=.*[A-Za-z0-9])[A-Za-z0-9_]{3,64}$/;
 
-/**
- * Приводит Telegram-логин или ссылку t.me/... к безопасному виду "@username".
- * Возвращает null, если строка не соответствует формату Telegram-ника.
- */
 export function normalizeTelegramHandle(raw: string): string | null {
   let cleaned = String(raw || '').trim();
   if (!cleaned) return null;
@@ -72,19 +57,12 @@ export function normalizeTelegramHandle(raw: string): string | null {
   return `@${cleaned}`;
 }
 
-/**
- * Возвращает безопасный URL Telegram (https://t.me/<username>).
- * Предотвращает javascript:/data: и произвольные ссылки.
- */
 export function getSafeTelegramUrl(telegram: string): string {
   const normalized = normalizeTelegramHandle(telegram) ?? DEFAULT_CREATOR_CONTACT.telegram;
   const username = normalized.slice(1);
   return `https://t.me/${encodeURIComponent(username)}`;
 }
 
-/**
- * Автоматически формирует сокращённое ФИО («Иванов И. И.») из полного.
- */
 export function buildShortName(fullName: string): string {
   const parts = String(fullName || '')
     .trim()
@@ -100,9 +78,6 @@ export function buildShortName(fullName: string): string {
   return `${surname} ${initials}`.trim().slice(0, 80);
 }
 
-/**
- * Валидирует и нормализует объект контактов автора.
- */
 export function sanitizeCreatorContact(
   input: Partial<CreatorContactInfo> | null | undefined
 ): CreatorContactInfo {
@@ -246,7 +221,6 @@ export function saveCreatorContactPreset(
       ? label.trim().slice(0, 60)
       : `${clean.shortName} (${clean.telegram})`;
 
-  // Обновляем существующий профиль с таким же Telegram или добавляем новый
   const matchIdx = existing.findIndex(
     (p) => p.telegram.toLowerCase() === clean.telegram.toLowerCase() && p.fullName === clean.fullName
   );
@@ -296,45 +270,59 @@ export function subscribeCreatorContactChanges(cb: (info: CreatorContactInfo) =>
 }
 
 /**
- * Однократная загрузка контактов автора из Cloudflare Worker (/api/settings/public)
- * или Firebase Firestore (/app_settings/creator_contact).
+ * Загрузка актуальных контактов автора из Cloudflare Worker (/api/settings/public).
  */
 export async function fetchCreatorContactFromCloud(): Promise<CreatorContactInfo | null> {
   const workerUrl = getConfiguredWorkerUrl();
-  if (workerUrl) {
-    try {
-      const res = await cfPublicFetch<{ creatorContact?: Partial<CreatorContactInfo> | null }>(
-        '/api/settings/public',
-        { method: 'GET' }
-      );
-      if (res.creatorContact) {
-        return saveLocalCreatorContact(res.creatorContact);
-      }
-    } catch {
-      // fallback to Firestore if available
+  if (!workerUrl) return null;
+  try {
+    const res = await cfPublicFetch<{
+      creatorContact?: Partial<CreatorContactInfo> | null;
+      creator_contact?: Partial<CreatorContactInfo> | null;
+    }>('/api/settings/public', { method: 'GET' });
+    const rawContact = res.creatorContact || res.creator_contact;
+    if (rawContact) {
+      return saveLocalCreatorContact(rawContact);
     }
+  } catch {
+    // ignore transient network failure; keep cached local contact
+  }
+  return null;
+}
+
+/**
+ * Автоматическая фоновая синхронизация контактов автора с Cloudflare D1:
+ * загружает при монтировании, при фокусе окна, при событии обновления ЕЦУЛ и по интервалу.
+ */
+export function subscribeCreatorContactAutoRefresh(
+  onUpdate?: (info: CreatorContactInfo) => void
+): () => void {
+  const unsubLocal = onUpdate ? subscribeCreatorContactChanges(onUpdate) : () => {};
+  if (typeof window === 'undefined') {
+    return unsubLocal;
   }
 
-  if (!db) return null;
-  const path = `${FIRESTORE_SETTINGS_COL}/${FIRESTORE_CREATOR_DOC_ID}`;
-  try {
-    const snap = await getDoc(doc(db, FIRESTORE_SETTINGS_COL, FIRESTORE_CREATOR_DOC_ID));
-    if (!snap.exists()) return null;
-    const data = snap.data() as Partial<CreatorContactInfo>;
-    const sanitized = saveLocalCreatorContact(data);
-    return sanitized;
-  } catch (err) {
-    const { isPermissionDenied, isOffline } = isPermissionOrOfflineError(err);
-    if (isPermissionDenied || isOffline) {
-      return null;
-    }
-    try {
-      handleFirestoreError(err, OperationType.GET, path);
-    } catch {
-      // Не ломаем интерфейс из-за временной сетевой ошибки чтения контактов
-    }
-    return null;
-  }
+  let disposed = false;
+  const syncNow = () => {
+    if (disposed) return;
+    void fetchCreatorContactFromCloud();
+  };
+
+  syncNow();
+  const handleFocus = () => syncNow();
+  const handleHubRefresh = () => syncNow();
+
+  window.addEventListener('focus', handleFocus);
+  window.addEventListener('cf_hub_admin_data_refresh', handleHubRefresh);
+  const timerId = window.setInterval(syncNow, 30000);
+
+  return () => {
+    disposed = true;
+    window.removeEventListener('focus', handleFocus);
+    window.removeEventListener('cf_hub_admin_data_refresh', handleHubRefresh);
+    window.clearInterval(timerId);
+    unsubLocal();
+  };
 }
 
 export interface SaveCreatorContactResult {
@@ -344,7 +332,7 @@ export interface SaveCreatorContactResult {
 }
 
 /**
- * Сохраняет контакты автора локально и синхронизирует с Cloudflare D1 (или Firestore).
+ * Сохраняет контакты автора локально и синхронизирует с Cloudflare D1.
  */
 export async function saveCreatorContactWithSync(
   input: Partial<CreatorContactInfo>
@@ -367,36 +355,9 @@ export async function saveCreatorContactWithSync(
     }
   }
 
-  const currentUser = auth?.currentUser ?? null;
-  if (!db || !currentUser || !isSignedInAdmin(currentUser)) {
-    return { contact, cloudSynced: false };
-  }
-
-  const path = `${FIRESTORE_SETTINGS_COL}/${FIRESTORE_CREATOR_DOC_ID}`;
-  try {
-    await setDoc(doc(db, FIRESTORE_SETTINGS_COL, FIRESTORE_CREATOR_DOC_ID), {
-      fullName: contact.fullName,
-      shortName: contact.shortName,
-      groupName: contact.groupName,
-      telegram: contact.telegram,
-      university: contact.university,
-      updatedBy: currentUser.uid,
-      updatedAt: serverTimestamp(),
-    });
-    return { contact, cloudSynced: true };
-  } catch (err) {
-    let message = 'Сохранено локально, но не удалось синхронизировать с облаком.';
-    try {
-      handleFirestoreError(err, OperationType.WRITE, path);
-    } catch (wrapped) {
-      if (wrapped instanceof Error) {
-        console.warn('[CreatorSettings] Firestore write error:', wrapped.message);
-      }
-      if (isPermissionOrOfflineError(err)) {
-        message =
-          'Сохранено локально. Проверьте подключение к облачной базе и права доступа.';
-      }
-    }
-    return { contact, cloudSynced: false, cloudError: message };
-  }
+  return {
+    contact,
+    cloudSynced: false,
+    cloudError: 'Выполните вход администратора Cloudflare D1 для облачной синхронизации.',
+  };
 }

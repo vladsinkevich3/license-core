@@ -8,7 +8,6 @@
  * - Встраивает поддержку прямого перехода ?autoKey=...&adminMode=true из панели администратора
  */
 
-import { FirebaseAppletConfig } from '../firebase';
 import { AppId } from '../types/licensing';
 import { getAllRegisteredApps } from './appRegistry';
 import { BUILT_IN_KEYS } from './licenseCore';
@@ -18,9 +17,54 @@ export type RepoFileActionKind = 'create' | 'update' | 'delete';
 
 export interface HubSyncOptions {
   workerUrl?: string;
-  firebaseConfig?: FirebaseAppletConfig | null;
   hybridLegacySupport?: boolean;
   includeCleanup?: boolean;
+}
+
+export const FIREBASE_FILES_TO_DELETE = [
+  'firebase-applet-config.json',
+  'firebase-blueprint.json',
+  'firestore.rules',
+  'firebase.json',
+  '.firebaserc',
+  'src/firebase.ts',
+  'firebase.ts',
+  'src/logic/firebaseMirrors.ts',
+  'src/licensing/firebase.ts',
+  'src/components/FirebaseConfigModal.tsx',
+] as const;
+
+export function stripFirebaseFromPackageJson(original: string): string {
+  try {
+    const parsed = JSON.parse(original) as Record<string, unknown>;
+    let changed = false;
+    for (const section of ['dependencies', 'devDependencies', 'peerDependencies'] as const) {
+      const bag = parsed[section];
+      if (bag && typeof bag === 'object' && !Array.isArray(bag)) {
+        const record = bag as Record<string, unknown>;
+        for (const key of Object.keys(record)) {
+          if (key === 'firebase' || key.startsWith('@firebase/') || key === 'firebase-tools') {
+            delete record[key];
+            changed = true;
+          }
+        }
+      }
+    }
+    if (!changed) return original;
+    return `${JSON.stringify(parsed, null, 2)}\n`;
+  } catch {
+    return original;
+  }
+}
+
+export function stripFirebaseImportsFromSource(source: string): string {
+  let next = source
+    .replace(/^[ \t]*import[\s\S]*?from\s+['"]firebase\/[^'"]+['"];?[ \t]*\r?\n?/gm, '')
+    .replace(/^[ \t]*import[\s\S]*?from\s+['"][^'"]*\/firebase(?:Mirrors)?['"];?[ \t]*\r?\n?/gm, '')
+    .replace(/^[ \t]*import[\s\S]*?from\s+['"]\.\/firebase['"];?[ \t]*\r?\n?/gm, '')
+    .replace(/^[ \t]*import[\s\S]*?from\s+['"][^'"]*FirebaseConfigModal['"];?[ \t]*\r?\n?/gm, '');
+  next = next.replace(/\n{3,}/g, '\n\n');
+  return next;
 }
 
 export interface RepoTargetSpec {
@@ -63,12 +107,6 @@ export interface RepoActionExecutionResult {
 }
 
 export const HUB_GITHUB_REPO = 'vladsinkevich3/license-core';
-
-const ALLOWED_ADMIN_EMAILS_LIST = [
-  'vladsinkevich3@gmail.com',
-  'vladautodesk2024@gmail.com',
-  'vladantigravity05122026@gmail.com',
-];
 
 export function getRepoTargetsForSync(): RepoTargetSpec[] {
   const registered = getAllRegisteredApps();
@@ -1447,51 +1485,10 @@ export async function loadCentralLicenseByKeyForAdmin(
     }
     if (cfRes.configured && !cfRes.exists) return null;
   } catch {
-    // fallback to Firestore only if Worker unavailable
+    // Worker unavailable
   }
 
-  if (!db) return null;
-  const snap = await getDoc(doc(db, LICENSES_COL, keyHash));
-  if (!snap.exists()) return null;
-  const data = snap.data() as CloudLicenseStateDoc;
-
-  const isAdminSignedIn = Boolean(auth?.currentUser && isSignedInAdmin(auth.currentUser));
-  let ownerName =
-    (data.cipherSnapshot &&
-      typeof data.cipherSnapshot === 'object' &&
-      'studentName' in data.cipherSnapshot &&
-      typeof (data.cipherSnapshot as Record<string, unknown>).studentName === 'string' &&
-      ((data.cipherSnapshot as Record<string, unknown>).studentName as string).trim()) ||
-    '';
-  let notes = '';
-
-  if (isAdminSignedIn) {
-    try {
-      const metaSnap = await getDoc(doc(db, ADMIN_LICENSES_COL, keyHash));
-      if (metaSnap.exists()) {
-        const meta = metaSnap.data() as CloudAdminLicenseMetaDoc;
-        if (meta.ownerName) ownerName = meta.ownerName;
-        if (meta.notes) notes = meta.notes;
-      }
-    } catch {
-      // ignore if meta read skipped
-    }
-  }
-
-  return {
-    keyHash,
-    keyCode: trimmed,
-    pairId: data.pairId || keyHash.slice(0, 12),
-    ownerName: ownerName || \`Ключ \${trimmed} (${safeAppId})\`,
-    notes,
-    locked: Boolean(data.locked),
-    adminRevision: typeof data.adminRevision === 'number' ? data.adminRevision : 0,
-    rawCipherPreview: data.rawCipherPreview || '',
-    cipherSnapshot: data.cipherSnapshot ?? null,
-    basementOverrides: data.basementOverrides ?? null,
-    active: data.active !== false,
-    isAdminSignedIn,
-  };
+  return null;
 }
 `;
 }
@@ -1603,81 +1600,21 @@ function patchTeplofizSubmitChangeRequestCloud(source: string): string {
       }
       return { syncedToCloud: true, id: cfSubmit.id || id };
     }
-    if (!db) {
-      return { syncedToCloud: false, id, reason: 'offline' };
-    }
-`;
+    return { syncedToCloud: false, id, reason: 'offline' };
+  } catch {
+    return { syncedToCloud: false, id, reason: 'offline' };
+  }
+}`;
 
   if (fnBody.includes('// CENTRAL_CF_CR_SUBMIT_V1')) {
     fnBody = fnBody.replace(
-      /try\s*\{\s*\n\s*\/\/\s*CENTRAL_CF_CR_SUBMIT_V1[\s\S]*?return\s*\{\s*syncedToCloud:\s*false,\s*id,\s*reason:\s*'offline'\s*\};\s*\n\s*\}\s*\n/,
-      cfSubmitReplacement
+      /try\s*\{\s*\n\s*\/\/\s*CENTRAL_CF_CR_SUBMIT_V1[\s\S]*?\}\s*\n(?=\s*(?:\/\/|$))/,
+      `${cfSubmitReplacement}\n`
     );
   } else {
     fnBody = fnBody.replace(
-      /try\s*\{\s*\n(?:\s*\/\/\s*CENTRAL_AUTO_APPROVE_CR_V1[\s\S]*?)?(?=\s*await setDoc|\s*let isAutoApproved)/,
+      /try\s*\{[\s\S]*/,
       cfSubmitReplacement
-    );
-  }
-
-  const autoApproveFallbackBlock = `// CENTRAL_AUTO_APPROVE_CR_V1: автоматический ответ на заявку, если включён в Едином Центре
-    let isAutoApproved = false;
-    const hasCustomProposal = cleanChanges.some((c, idx) => {
-      const rawC = input.changes?.[idx] as { isCustomProposal?: boolean } | undefined;
-      return Boolean((c as { isCustomProposal?: boolean }).isCustomProposal || rawC?.isCustomProposal || c.fieldKey === 'custom');
-    });
-    try {
-      const licSnap = await getDoc(doc(db, LICENSES_COL, input.keyHash));
-      if (licSnap.exists() && !hasCustomProposal) {
-        const licData = licSnap.data() as Record<string, unknown>;
-        if (licData.active !== false && licData.autoApproveChangeRequests === true) {
-          isAutoApproved = true;
-          payload.status = 'approved';
-          payload.autoApproved = true;
-          payload.appliedAutomatically = true;
-          payload.adminNote = 'Автоматический ответ: заявка одобрена автоматически.';
-          payload.adminComment = 'Автоматический ответ: заявка одобрена автоматически.';
-          payload.reviewedBy = 'auto_approve';
-          payload.resolvedBy = 'auto_approve';
-          payload.reviewedAt = now;
-          payload.resolvedAt = now;
-        }
-      }
-    } catch {
-      // fallback to pending
-    }
-    await setDoc(doc(db, CHANGE_REQUESTS_COL, id), payload);
-    const wantsUnlockFallback = cleanChanges.some(
-      (c) => c.fieldKey === 'unlock' || c.fieldKey === 'unlockEconomics'
-    );
-    if (isAutoApproved && wantsUnlockFallback) {
-      try {
-        await updateDoc(doc(db, LICENSES_COL, input.keyHash), {
-          locked: false,
-          lockedAt: null,
-          updatedAt: serverTimestamp(),
-        });
-      } catch {
-        // ignore unlock failure
-      }
-      try {
-        clearCalculationLock(input.scope);
-        dispatchLicenseChangeEvent();
-      } catch {
-        // ignore
-      }
-    }
-    return { syncedToCloud: true, id };`;
-
-  if (fnBody.includes('// CENTRAL_AUTO_APPROVE_CR_V1')) {
-    fnBody = fnBody.replace(
-      /\/\/\s*CENTRAL_AUTO_APPROVE_CR_V1[\s\S]*?return\s*\{\s*syncedToCloud:\s*true,\s*id\s*\};/,
-      autoApproveFallbackBlock
-    );
-  } else {
-    fnBody = fnBody.replace(
-      /await setDoc\(doc\(db,\s*CHANGE_REQUESTS_COL,\s*id\),\s*payload\);\s*\n\s*return\s*\{\s*syncedToCloud:\s*true,\s*id\s*\};/,
-      autoApproveFallbackBlock
     );
   }
 
@@ -1820,13 +1757,33 @@ export function patchFirebaseLicenseTsStrictCentral(
   const safeAppId = (appId || 'thermophysics').replace(/[^a-zA-Z0-9_-]/g, '');
   const mapping = getAppCalcMappingSnippet(safeAppId);
   const hybridLegacySupport = options?.hybridLegacySupport !== false;
-  let next = original;
+  let next = stripFirebaseImportsFromSource(original);
 
-  // 0. Инжектим актуальный блок CENTRAL_CLOUDFLARE_CLIENT_V1
-  const helperSnippet = buildCloudflareClientHelperSnippet({
+  // 0. Инжектим актуальный блок CENTRAL_CLOUDFLARE_CLIENT_V1 (без зависимостей Firebase)
+  const cfCompatibilityStubs = `
+// CENTRAL_NO_FIREBASE_STUBS_V1
+const db: any = null;
+const auth: any = null;
+const isSignedInAdmin = (_user?: unknown): boolean => false;
+const getDoc = async (..._args: unknown[]): Promise<{ exists: () => boolean; data: () => Record<string, unknown>; metadata?: { fromCache?: boolean } }> => ({
+  exists: () => false,
+  data: () => ({}),
+});
+const setDoc = async (..._args: unknown[]): Promise<void> => {};
+const updateDoc = async (..._args: unknown[]): Promise<void> => {};
+const doc = (..._args: unknown[]): null => null;
+const collection = (..._args: unknown[]): null => null;
+const onSnapshot = (..._args: unknown[]): (() => void) => () => {};
+const serverTimestamp = (): string => new Date().toISOString();
+type Unsubscribe = () => void;
+// END_CENTRAL_NO_FIREBASE_STUBS_V1
+`;
+  next = next.replace(/\/\/\s*CENTRAL_NO_FIREBASE_STUBS_V1[\s\S]*?\/\/\s*END_CENTRAL_NO_FIREBASE_STUBS_V1\s*/g, '');
+
+  const helperSnippet = `${cfCompatibilityStubs.trim()}\n\n${buildCloudflareClientHelperSnippet({
     workerUrl: options?.workerUrl,
     hybridLegacySupport,
-  }).trim();
+  }).trim()}`;
   const cfEndMarker = '// END_CENTRAL_CLOUDFLARE_CLIENT_V1';
   if (next.includes('// CENTRAL_CLOUDFLARE_CLIENT_V1') && next.includes(cfEndMarker)) {
     const startIdx = next.indexOf('// CENTRAL_CLOUDFLARE_CLIENT_V1');
@@ -2816,70 +2773,27 @@ $1`
 }
 
 // ============================================================================
-// Выравнивание ADMIN_EMAILS в src/firebase.ts клиентских приложений
-// ============================================================================
-
-export function patchClientFirebaseTs(original: string): string {
-  let next = original;
-
-  // Проверяем, есть ли уже все 3 разрешённых email
-  const missingEmails = ALLOWED_ADMIN_EMAILS_LIST.filter(
-    (email) => !next.toLowerCase().includes(email.toLowerCase())
-  );
-  if (missingEmails.length === 0 && next.includes('isSignedInAdmin')) {
-    return next;
-  }
-
-  if (next.includes('export const ADMIN_EMAILS')) {
-    next = next.replace(
-      /export const ADMIN_EMAILS\s*=\s*\[[^\]]*\](\s*as const)?;/,
-      `export const ADMIN_EMAILS = [\n  'vladsinkevich3@gmail.com',\n  'vladautodesk2024@gmail.com',\n  'vladantigravity05122026@gmail.com',\n] as const;`
-    );
-  } else if (next.includes('export const ADMIN_EMAIL')) {
-    next = next.replace(
-      /export const ADMIN_EMAIL\s*=\s*['"][^'"]+['"];/,
-      `export const ADMIN_EMAIL = 'vladsinkevich3@gmail.com';\nexport const ADMIN_EMAILS = [\n  'vladsinkevich3@gmail.com',\n  'vladautodesk2024@gmail.com',\n  'vladantigravity05122026@gmail.com',\n] as const;`
-    );
-  }
-
-  if (
-    next.includes('export function isSignedInAdmin') &&
-    next.includes('ADMIN_EMAILS') &&
-    !next.includes('ADMIN_EMAILS.some')
-  ) {
-    next = replaceFunctionBlock(
-      next,
-      /export function isSignedInAdmin\(/,
-      `export function isSignedInAdmin(user: User | null | undefined): boolean {
-  const email = user?.email?.toLowerCase();
-  return Boolean(
-    user &&
-      user.emailVerified &&
-      email &&
-      ADMIN_EMAILS.some((allowed) => allowed.toLowerCase() === email)
-  );
-}`
-    );
-  }
-
-  return next;
-}
-
-// ============================================================================
-// Патчинг заявок на изменение (change_requests) для TGU-lock и E-c-o-l-o-g-y-lock
+// Патчинг заявок на изменение (change_requests) для TGU-lock и E-c-o-l-o-g-y-lock (без Firebase)
 // ============================================================================
 
 export function patchTguChangeRequestsTs(
   original: string,
   options?: { workerUrl?: string }
 ): string {
-  let next = ensureNamedImports(original, 'firebase/firestore', ['getDoc']);
+  let next = stripFirebaseImportsFromSource(original);
   const fallbackUrl = (options?.workerUrl || '').trim().replace(/\/+$/, '').replace(/'/g, '');
 
   // 0. Helper для отправки заявок TGU в Cloudflare Workers + D1
   if (!next.includes('CENTRAL_CF_TGU_CR_V1')) {
     const cfCrHelper = `
 // CENTRAL_CF_TGU_CR_V1
+const db: any = null;
+const CHANGE_REQUESTS_COL = 'change_requests';
+const doc = (..._args: unknown[]): null => null;
+const getDoc = async (..._args: unknown[]): Promise<{ exists: () => boolean; data: () => Record<string, unknown> }> => ({ exists: () => false, data: () => ({}) });
+const setDoc = async (..._args: unknown[]): Promise<void> => {};
+const updateDoc = async (..._args: unknown[]): Promise<void> => {};
+const serverTimestamp = (): string => new Date().toISOString();
 const CENTRAL_TGU_HUB_GLOB = import.meta.glob<{ default?: { workerUrl?: string } }>(
   ['../central-hub-config.json', '../../central-hub-config.json', '/central-hub-config.json'],
   { eager: true }
@@ -2907,24 +2821,16 @@ function getTguCentralWorkerUrl(): string {
     }
   }
 
-  // 1. В Firestore rule требуется status == 'pending' при создании документа!
   next = next.replace(
     /(const payload:\s*Record<string,\s*unknown>\s*=\s*\{[\s\S]*?status:\s*)'new'/,
     "$1'pending'"
   );
 
-  // 1b. Отправка в Cloudflare Workers + D1 + авто-одобрение для ТГУ (сохраняя фиксацию, если не unlock)
   const upgradedTguAutoBlock = `// CENTRAL_TGU_AUTO_APPROVE_V1
   const _tguCleanChanges = (Array.isArray(cleanRequestedChanges) ? cleanRequestedChanges : []).map((c: any) => ({
     ...c,
     isCustomProposal: Boolean(c?.isCustomProposal || c?.fieldKey === 'custom'),
   }));
-  const _tguHasCustomProposal = _tguCleanChanges.some(
-    (c: any) => Boolean(c?.isCustomProposal) || c?.fieldKey === 'custom'
-  );
-  const _tguWantsUnlock = _tguCleanChanges.some(
-    (c: any) => c?.fieldKey === 'unlock' || c?.fieldKey === 'unlockEconomics'
-  );
   const _tguWorkerUrl = getTguCentralWorkerUrl();
   if (_tguWorkerUrl) {
     try {
@@ -2953,54 +2859,16 @@ function getTguCentralWorkerUrl(): string {
         };
       }
     } catch {
-      // fallback to Firestore if available
-    }
-  }
-  let isAutoApproved = false;
-  if (validKeyHash && db && !_tguHasCustomProposal) {
-    try {
-      const licSnap = await getDoc(doc(db, 'licenses', validKeyHash));
-      if (licSnap.exists()) {
-        const licData = licSnap.data() as Record<string, unknown>;
-        if (licData.active !== false && licData.autoApproveChangeRequests === true) {
-          isAutoApproved = true;
-          payload.status = 'approved';
-          payload.autoApproved = true;
-          payload.adminNote = 'Автоматический ответ: заявка одобрена автоматически.';
-          payload.adminComment = 'Автоматический ответ: заявка одобрена автоматически.';
-          payload.reviewedBy = 'auto_approve';
-          payload.resolvedBy = 'auto_approve';
-          payload.reviewedAt = serverTimestamp();
-          payload.resolvedAt = serverTimestamp();
-        }
-      }
-    } catch {
-      // fallback to pending
+      // network error
     }
   }
   try {
-    await setDoc(doc(db, CHANGE_REQUESTS_COL, id), payload);
-    if (isAutoApproved && validKeyHash && _tguWantsUnlock) {
-      try {
-        await updateDoc(doc(db, 'licenses', validKeyHash), {
-          locked: false,
-          lockedAt: null,
-          updatedAt: serverTimestamp(),
-        });
-      } catch {
-        // ignore unlock failure
-      }
-    }
+    return { syncedToCloud: false, id, status: 'new' };
   // END_CENTRAL_TGU_AUTO_APPROVE_V1`;
 
   if (next.includes('// CENTRAL_TGU_AUTO_APPROVE_V1') && next.includes('// END_CENTRAL_TGU_AUTO_APPROVE_V1')) {
     next = next.replace(
       /\/\/ CENTRAL_TGU_AUTO_APPROVE_V1[\s\S]*?\/\/ END_CENTRAL_TGU_AUTO_APPROVE_V1/,
-      upgradedTguAutoBlock
-    );
-  } else if (next.includes('// CENTRAL_TGU_AUTO_APPROVE_V1')) {
-    next = next.replace(
-      /\/\/ CENTRAL_TGU_AUTO_APPROVE_V1[\s\S]*?catch\s*\{\s*\n\s*\/\/ ignore unlock failure\s*\n\s*\}\s*\n\s*\}/,
       upgradedTguAutoBlock
     );
   } else {
@@ -3010,7 +2878,6 @@ function getTguCentralWorkerUrl(): string {
     );
   }
 
-  // 1c. Если в файле присутствуют админские функции заявок ТГУ, подключаем их к Cloudflare Workers + D1
   if (
     next.includes('subscribeAllChangeRequestsCloud') ||
     next.includes('updateChangeRequestStatusCloud') ||
@@ -3091,31 +2958,6 @@ function getTguCentralWorkerUrl(): string {
     );
   }
 
-  // 2. В mapCloudDocToRequest принимаем 'pending' как 'new', 'approved' как 'resolved',
-  //    а также adminNote / reviewedBy / reviewedAt из Единого Центра
-  next = next.replace(
-    /status:\s*\n\s*data\.status === 'in_progress' \|\|\s*\n\s*data\.status === 'resolved' \|\|\s*\n\s*data\.status === 'rejected'\s*\n\s*\? data\.status\s*\n\s*: 'new',/,
-    `status:
-      data.status === 'approved' || data.status === 'resolved'
-        ? 'resolved'
-        : data.status === 'in_progress' || data.status === 'rejected'
-        ? data.status
-        : 'new',`
-  );
-
-  next = next.replace(
-    /adminComment:\s*typeof data\.adminComment === 'string' \? data\.adminComment : undefined,/,
-    `adminComment: typeof data.adminComment === 'string' ? data.adminComment : typeof data.adminNote === 'string' ? data.adminNote : undefined,`
-  );
-  next = next.replace(
-    /resolvedBy:\s*typeof data\.resolvedBy === 'string' \? data\.resolvedBy : undefined,/,
-    `resolvedBy: typeof data.resolvedBy === 'string' ? data.resolvedBy : typeof data.reviewedBy === 'string' ? data.reviewedBy : undefined,`
-  );
-  next = next.replace(
-    /resolvedAt:\s*tsToIso\(data\.resolvedAt as Timestamp \| null \| undefined\),/,
-    `resolvedAt: tsToIso((data.resolvedAt ?? data.reviewedAt) as Timestamp | null | undefined),`
-  );
-
   return next;
 }
 
@@ -3126,13 +2968,11 @@ export function buildEcologyChangeRequestsLogicTs(options?: { workerUrl?: string
  * SPDX-License-Identifier: Apache-2.0
  * Модуль заявок на изменение параметров и прав расчёта (Инженерная экология)
  * - Сохраняет локальную историю заявок в localStorage
- * - Отправляет заявки в Cloudflare Workers + D1 (или Firebase Firestore fallback) с appId='ecology'
+ * - Отправляет заявки в Cloudflare Workers + D1 с appId='ecology' (без Firebase)
  * - Поддерживает автоматическое одобрение заявок с применением параметров без снятия фиксации (кроме unlock)
  * - Формирует быстрые ссылки уведомления администратора в Telegram и по Email
  */
 
-import { doc, getDoc, serverTimestamp, setDoc, updateDoc } from 'firebase/firestore';
-import { db } from '../firebase';
 import type { DecodedCipher } from './decodeCipher';
 import {
   LicenseScope,
@@ -3488,82 +3328,7 @@ export async function submitEcologyChangeRequest(input: {
         }
       }
     } catch (err) {
-      console.warn('Ошибка отправки заявки в Cloudflare Worker, проверяем резерв:', err);
-    }
-  }
-
-  if (!syncedToCloud && db) {
-    try {
-      if (activeHash && !hasCustomProposal) {
-        try {
-          const licSnap = await getDoc(doc(db, 'licenses', activeHash));
-          if (licSnap.exists()) {
-            const licData = licSnap.data() as Record<string, unknown>;
-            if (licData.active !== false && licData.autoApproveChangeRequests === true) {
-              isAutoApproved = true;
-              autoAdminNote = 'Автоматический ответ: заявка одобрена автоматически.';
-            }
-          }
-        } catch {
-          // ignore license check fallback
-        }
-      }
-
-      const cloudPayload: Record<string, unknown> = {
-        id,
-        appId: 'ecology',
-        scope: input.scope,
-        pairId,
-        requesterName: cleanName,
-        requesterContact,
-        telegram: cleanTg,
-        phone: cleanPhone,
-        keyHash: activeHash,
-        keyPreview,
-        message: cleanMessage,
-        comment: cleanMessage,
-        requestedCalculations:
-          input.scope === 'basement' ? ['ecology_2'] : ['ecology_1', 'ecology_2'],
-        requestedChanges: cleanChanges,
-        changes: cleanChanges.map((c) => ({
-          fieldKey: c.fieldKey,
-          fieldLabel: c.fieldLabel,
-          currentValue: c.currentValue,
-          requestedValue: c.targetValue,
-          isCustomProposal: Boolean(c.isCustomProposal),
-        })),
-        status: isAutoApproved ? 'approved' : 'pending',
-        autoApproved: isAutoApproved,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      };
-
-      if (isAutoApproved) {
-        cloudPayload.adminNote = autoAdminNote;
-        cloudPayload.adminComment = autoAdminNote;
-        cloudPayload.reviewedBy = 'auto_approve';
-        cloudPayload.resolvedBy = 'auto_approve';
-        cloudPayload.reviewedAt = serverTimestamp();
-        cloudPayload.resolvedAt = serverTimestamp();
-      }
-
-      await setDoc(doc(db, 'change_requests', id), cloudPayload);
-      syncedToCloud = true;
-
-      if (isAutoApproved && activeHash && wantsUnlock) {
-        try {
-          await updateDoc(doc(db, 'licenses', activeHash), {
-            locked: false,
-            lockedAt: null,
-            updatedAt: serverTimestamp(),
-          });
-        } catch {
-          // ignore remote unlock failure
-        }
-        unlockEcologyLocally();
-      }
-    } catch (err) {
-      console.warn('Ошибка отправки заявки в Firestore, сохранено локально:', err);
+      console.warn('Ошибка отправки заявки в Cloudflare Worker, сохранено локально:', err);
     }
   }
 
@@ -4612,11 +4377,18 @@ export function patchTguAppConfigTs(original: string): string {
 // ============================================================================
 
 export function patchClientCreatorSettingsTs(original: string): string {
-  let next = original;
+  let next = stripFirebaseImportsFromSource(original);
 
   if (!next.includes('CENTRAL_CREATOR_SETTINGS_CF_V1')) {
     const helperCode = `
 // CENTRAL_CREATOR_SETTINGS_CF_V1
+const db: any = null;
+const auth: any = null;
+const isSignedInAdmin = (_u?: unknown): boolean => false;
+const doc = (..._args: unknown[]): null => null;
+const getDoc = async (..._args: unknown[]): Promise<{ exists: () => boolean; data: () => Record<string, unknown> }> => ({ exists: () => false, data: () => ({}) });
+const setDoc = async (..._args: unknown[]): Promise<void> => {};
+const serverTimestamp = (): string => new Date().toISOString();
 const CENTRAL_HUB_CONFIG_GLOB = import.meta.glob<{ default?: { workerUrl?: string } }>(
   ['../central-hub-config.json', '../../central-hub-config.json', '/central-hub-config.json'],
   { eager: true }
@@ -4659,9 +4431,10 @@ function getCentralHubWorkerUrl(): string {
         }
       }
     } catch {
-      // fallback to Firestore
+      return loadCreatorContact();
     }
-  }`
+  }
+  return loadCreatorContact();`
     );
   }
 
@@ -4679,7 +4452,7 @@ function getCentralHubWorkerUrl(): string {
         return { contact, cloudSynced: true };
       }
     } catch {
-      // fallback to Firestore
+      return { contact, cloudSynced: false };
     }
   }`
     );
@@ -4727,7 +4500,7 @@ export function subscribeCreatorContactAutoRefresh(): () => void {
 // ============================================================================
 
 export function patchClientAdminLicensesTabTsx(original: string, _appId: string): string {
-  let next = original;
+  let next = stripFirebaseImportsFromSource(original);
 
   // 1. Снимаем лимит на 3 мастер-лицензии
   next = next.replace(
@@ -4762,7 +4535,7 @@ export function patchClientAdminLicensesTabTsx(original: string, _appId: string)
     next = ensureNamedImports(next, 'react', ['useEffect', 'useState']);
   }
 
-  // 3. Реактивная сессия ЕЦУЛ + поддержка управления через Cloudflare D1 (без Google Auth)
+  // 3. Реактивная сессия ЕЦУЛ (чисто Cloudflare Workers + D1, без Firebase)
   const cfStateSnippet = `// CENTRAL_CF_ADMIN_STATE_V2
   const [cfAdminSignedIn, setCfAdminSignedIn] = useState<boolean>(() => isCloudflareAdminSignedIn());
   const [cfAdminPwInput, setCfAdminPwInput] = useState('');
@@ -4789,17 +4562,15 @@ export function patchClientAdminLicensesTabTsx(original: string, _appId: string)
   }
 
   next = next.replace(
-    /const\s+isCloudAdmin\s*=\s*(?:Boolean\()?(?:isCloudflareAdminSignedIn\(\)\s*\|\|\s*)?isSignedInAdmin\(([^)]+)\)\)?;/,
-    'const isCloudAdmin = Boolean(cfAdminSignedIn || isSignedInAdmin($1));'
+    /const\s+isCloudAdmin\s*=\s*(?:Boolean\()?(?:cfAdminSignedIn|isCloudflareAdminSignedIn\(\)|isSignedInAdmin\([^)]+\))[^;]*;/,
+    'const isCloudAdmin = Boolean(cfAdminSignedIn);'
   );
 
-  // Заменяем прямые проверки isSignedInAdmin(...) вне объявления isCloudAdmin на проверку с cfAdminSignedIn
   next = next.replace(
-    /(?:\(\s*!cfAdminSignedIn\s*&&\s*!isSignedInAdmin\(([^)]+)\)\s*\)|!isSignedInAdmin\(([^)]+)\))/g,
-    (_m, g1, g2) => `(!cfAdminSignedIn && !isSignedInAdmin(${g1 || g2}))`
+    /(?:\(\s*!cfAdminSignedIn\s*&&\s*!isSignedInAdmin\([^)]+\)\s*\)|!isSignedInAdmin\([^)]+\))/g,
+    '(!cfAdminSignedIn)'
   );
 
-  // Добавляем cfAdminSignedIn в зависимости useEffect, чтобы панель сразу грузилась после входа в ЕЦУЛ
   next = next.replace(
     /(\}\s*,\s*\[[^\]]*\b(?:isCloudAdmin|fbUser)\b[^\]]*\]\s*\);)/g,
     (block) => (block.includes('cfAdminSignedIn') ? block : block.replace(/\]/, ', cfAdminSignedIn]'))
@@ -5368,14 +5139,14 @@ const TGU_STATIC_FIELD_VARIANTS: Record<string, string[]> = {
 // ============================================================================
 
 export function patchClientAppTsxAutoKey(original: string, appId: string): string {
-  let next = original;
+  let next = stripFirebaseImportsFromSource(original);
 
   // 1. В Экологии предварительно гарантируем импорт и интеграцию ChangeRequestModal
   if (appId === 'ecology') {
     next = patchEcologyAppTsxForChangeRequests(next);
   }
 
-  // 2. Гарантируем нужные импорты из ./logic/firebaseLicense и ./firebase
+  // 2. Гарантируем нужные импорты из ./logic/firebaseLicense (без Firebase)
   const neededLicenseFns =
     appId === 'tgu'
       ? [
@@ -5394,7 +5165,6 @@ export function patchClientAppTsxAutoKey(original: string, appId: string): strin
           'loginCentralCloudflareAdmin',
         ];
   next = ensureNamedImports(next, './logic/firebaseLicense', neededLicenseFns);
-  next = ensureNamedImports(next, './firebase', ['auth', 'isSignedInAdmin', 'signInAdminWithGoogle']);
   if (/\bfrom\s+['"]react['"]/.test(next)) {
     next = ensureNamedImports(next, 'react', ['useEffect', 'useRef', 'useState']);
   }
@@ -5524,18 +5294,15 @@ export function patchClientAppTsxAutoKey(original: string, appId: string): strin
       {/* END_CENTRAL_CF_ADMIN_PROMPT_MODAL_V1 */}`;
 
   if (appId === 'thermophysics' || appId === 'ecology') {
-    // Полностью исключаем Firebase Google Auth при сохранении расчёта, если подключён Cloudflare Worker ЕЦУЛ
+    // Полностью исключаем Firebase Auth при сохранении расчёта — используется только Cloudflare Worker ЕЦУЛ
     const saveGuardV2 = `// CENTRAL_CF_ADMIN_SAVE_GUARD_V2
-    if (req.mode === 'cloud' && getCentralCloudflareConfig().workerUrl) {
+    if (req.mode === 'cloud') {
       if (!isCloudflareAdminSignedIn()) {
         setCfAdminPromptErr(null);
         setCfPendingRetryAction(() => () => { void handleSaveAdminWorkspaceEdit(req); });
         setShowCfAdminPrompt(true);
         return;
       }
-    } else if (req.mode === 'cloud' && auth?.app && !isSignedInAdmin(auth?.currentUser)) {
-      showToast('Войдите в Google как администратор (или подключите Cloudflare Worker ЕЦУЛ).');
-      return;
     }
     // END_CENTRAL_CF_ADMIN_SAVE_GUARD_V2`;
 
@@ -5699,15 +5466,10 @@ export function patchClientAppTsxAutoKey(original: string, appId: string): strin
 
   const handleSaveCentralTguAdminEdit = async () => {
     if (!centralAdminEdit || centralAdminEdit.saving) return;
-    if (getCentralCloudflareConfig().workerUrl) {
-      if (!isCloudflareAdminSignedIn()) {
-        setCfAdminPromptErr(null);
-        setCfPendingRetryAction(() => () => { void handleSaveCentralTguAdminEdit(); });
-        setShowCfAdminPrompt(true);
-        return;
-      }
-    } else if (auth?.app && !isSignedInAdmin(auth?.currentUser)) {
-      showToast('Войдите в Google как администратор (или подключите Cloudflare Worker ЕЦУЛ).');
+    if (!isCloudflareAdminSignedIn()) {
+      setCfAdminPromptErr(null);
+      setCfPendingRetryAction(() => () => { void handleSaveCentralTguAdminEdit(); });
+      setShowCfAdminPrompt(true);
       return;
     }
     setCentralAdminEdit((prev) => (prev ? { ...prev, saving: true } : null));
@@ -5935,24 +5697,10 @@ function buildCentralHubConfigJsonContent(
 
 export async function analyzeGitHubRepository(
   target: RepoTargetSpec,
-  hubConfigOrOptions: FirebaseAppletConfig | HubSyncOptions | null,
+  options?: HubSyncOptions | null,
   token?: string
 ): Promise<RepoAnalysisResult> {
-  const isOptionsObj =
-    Boolean(hubConfigOrOptions) &&
-    typeof hubConfigOrOptions === 'object' &&
-    ('workerUrl' in (hubConfigOrOptions as object) ||
-      'hybridLegacySupport' in (hubConfigOrOptions as object) ||
-      'firebaseConfig' in (hubConfigOrOptions as object));
-
-  const syncOpts: HubSyncOptions = isOptionsObj
-    ? (hubConfigOrOptions as HubSyncOptions)
-    : {
-        firebaseConfig: (hubConfigOrOptions as FirebaseAppletConfig | null) ?? null,
-        hybridLegacySupport: true,
-      };
-
-  const hubConfig = syncOpts.firebaseConfig ?? null;
+  const syncOpts: HubSyncOptions = options ?? { hybridLegacySupport: true, includeCleanup: true };
   const workerUrl = (syncOpts.workerUrl || '').trim().replace(/\/+$/, '');
   const hybridLegacySupport = syncOpts.hybridLegacySupport !== false;
   const includeCleanup = syncOpts.includeCleanup !== false;
@@ -6003,6 +5751,44 @@ export async function analyzeGitHubRepository(
         selected: true,
         sha: denoCheck.sha,
       });
+    }
+
+    // Полное удаление всех файлов Firebase в ЕЦУЛ и клиентских репозиториях
+    for (const fbPath of FIREBASE_FILES_TO_DELETE) {
+      const fbCheck = treeAvailable
+        ? { exists: fileShaMap.has(fbPath), sha: fileShaMap.get(fbPath) }
+        : await fetchRepoFileWithSha(target.repo, fbPath, defaultBranch, token);
+      if (fbCheck.exists) {
+        actions.push({
+          id: `${target.repo}:delete-firebase:${fbPath}`,
+          repo: target.repo,
+          path: fbPath,
+          kind: 'delete',
+          reason: 'Полное удаление Firebase из репозитория (единая база Cloudflare Workers + D1)',
+          selected: true,
+          sha: fbCheck.sha,
+        });
+      }
+    }
+
+    // Удаление зависимости firebase из package.json
+    if (!treeAvailable || fileShaMap.has('package.json')) {
+      const pkgFile = await fetchRepoFileWithSha(target.repo, 'package.json', defaultBranch, token);
+      if (pkgFile.exists) {
+        const cleanedPkg = stripFirebaseFromPackageJson(pkgFile.content);
+        if (cleanedPkg !== pkgFile.content) {
+          actions.push({
+            id: `${target.repo}:pkg-strip-firebase`,
+            repo: target.repo,
+            path: 'package.json',
+            kind: 'update',
+            reason: 'Удаляет пакет firebase из зависимостей package.json',
+            selected: true,
+            sha: pkgFile.sha,
+            content: cleanedPkg,
+          });
+        }
+      }
     }
 
     if (includeCleanup && treeAvailable) {
@@ -6097,127 +5883,56 @@ export async function analyzeGitHubRepository(
           content: patchedVite,
         });
       }
-
-      if (hubConfig) {
-        const cfgFile = await fetchRepoFileWithSha(
-          target.repo,
-          'firebase-applet-config.json',
-          defaultBranch,
-          token
-        );
-        const desiredCfg = `${JSON.stringify(hubConfig, null, 2)}\n`;
-        if (!cfgFile.exists || cfgFile.content.trim() !== desiredCfg.trim()) {
-          actions.push({
-            id: `${target.repo}:fb-cfg`,
-            repo: target.repo,
-            path: 'firebase-applet-config.json',
-            kind: cfgFile.exists ? 'update' : 'create',
-            reason: `Синхронизирует резервную конфигурацию Firebase с проектом ${hubConfig.projectId}`,
-            selected: true,
-            sha: cfgFile.sha,
-            content: desiredCfg,
-          });
-        }
-      }
     } else {
       const appId = target.appId || 'thermophysics';
 
-      // 1. Синхронизация firebase-applet-config.json (если задан резервный Firebase)
-      if (hubConfig) {
-        const cfgFile = await fetchRepoFileWithSha(
-          target.repo,
-          'firebase-applet-config.json',
-          defaultBranch,
-          token
-        );
-        const desiredCfg = `${JSON.stringify(hubConfig, null, 2)}\n`;
-        if (!cfgFile.exists || cfgFile.content.trim() !== desiredCfg.trim()) {
-          actions.push({
-            id: `${target.repo}:fb-cfg`,
-            repo: target.repo,
-            path: 'firebase-applet-config.json',
-            kind: cfgFile.exists ? 'update' : 'create',
-            reason: `Синхронизирует конфигурацию резервной базы (${hubConfig.projectId})`,
-            selected: true,
-            sha: cfgFile.sha,
-            content: desiredCfg,
-          });
-        }
-      }
-
-      // 2. Выравнивание admin email-ов в src/firebase.ts
-      if (!treeAvailable || fileShaMap.has('src/firebase.ts')) {
-        const fbFile = await fetchRepoFileWithSha(target.repo, 'src/firebase.ts', defaultBranch, token);
-        if (fbFile.exists) {
-          const patchedFb = patchClientFirebaseTs(fbFile.content);
-          if (patchedFb !== fbFile.content) {
-            actions.push({
-              id: `${target.repo}:fb-ts`,
-              repo: target.repo,
-              path: 'src/firebase.ts',
-              kind: 'update',
-              reason: 'Синхронизирует список администраторов Google Auth с правилами Центра',
-              selected: true,
-              sha: fbFile.sha,
-              content: patchedFb,
+      // 3. Проверка через Cloudflare Workers + D1 и полное удаление Firebase в firebaseLicense.ts
+      for (const flPath of ['src/logic/firebaseLicense.ts', 'src/licensing/firebaseLicense.ts']) {
+        if (!treeAvailable || fileShaMap.has(flPath)) {
+          const fl = await fetchRepoFileWithSha(target.repo, flPath, defaultBranch, token);
+          if (fl.exists) {
+            const patchedFl = patchFirebaseLicenseTsStrictCentral(fl.content, appId, {
+              workerUrl,
+              hybridLegacySupport,
             });
+            if (patchedFl !== fl.content) {
+              actions.push({
+                id: `${target.repo}:fb-license:${flPath}`,
+                repo: target.repo,
+                path: flPath,
+                kind: 'update',
+                reason: `Переводит «${appId}» на чистый Cloudflare Workers + D1 и удаляет импорты Firebase`,
+                selected: true,
+                sha: fl.sha,
+                content: patchedFl,
+              });
+            }
           }
         }
       }
 
-      // 3. Проверка через Cloudflare Workers + D1, старые/новые ключи и авто-лечение src/logic/firebaseLicense.ts
-      if (!treeAvailable || fileShaMap.has('src/logic/firebaseLicense.ts')) {
-        const fl = await fetchRepoFileWithSha(
-          target.repo,
-          'src/logic/firebaseLicense.ts',
-          defaultBranch,
-          token
-        );
-        if (fl.exists) {
-          const patchedFl = patchFirebaseLicenseTsStrictCentral(fl.content, appId, {
-            workerUrl,
-            hybridLegacySupport,
-          });
-          if (patchedFl !== fl.content) {
-            actions.push({
-              id: `${target.repo}:fb-license`,
-              repo: target.repo,
-              path: 'src/logic/firebaseLicense.ts',
-              kind: 'update',
-              reason: `Подключает Cloudflare Workers + D1 (${hybridLegacySupport ? 'поддержка новых и старых ключей' : 'только новые ключи из D1'}) для «${appId}»`,
-              selected: true,
-              sha: fl.sha,
-              content: patchedFl,
+      // 4. Восстановление/очистка встроенных старых ключей и авто-лечение license.ts
+      for (const locPath of ['src/logic/license.ts', 'src/licensing/license.ts']) {
+        if (!treeAvailable || fileShaMap.has(locPath)) {
+          const loc = await fetchRepoFileWithSha(target.repo, locPath, defaultBranch, token);
+          if (loc.exists) {
+            const patchedLoc = patchLocalLicenseTsStrictCentral(loc.content, appId, {
+              hybridLegacySupport,
             });
-          }
-        }
-      }
-
-      // 4. Восстановление/очистка встроенных старых ключей и авто-лечение src/logic/license.ts
-      if (!treeAvailable || fileShaMap.has('src/logic/license.ts')) {
-        const loc = await fetchRepoFileWithSha(
-          target.repo,
-          'src/logic/license.ts',
-          defaultBranch,
-          token
-        );
-        if (loc.exists) {
-          const patchedLoc = patchLocalLicenseTsStrictCentral(loc.content, appId, {
-            hybridLegacySupport,
-          });
-          if (patchedLoc !== loc.content) {
-            actions.push({
-              id: `${target.repo}:local-license`,
-              repo: target.repo,
-              path: 'src/logic/license.ts',
-              kind: 'update',
-              reason: hybridLegacySupport
-                ? 'Сохраняет/восстанавливает старые встроенные ключи (BUILT_IN_KEYS) как резерв и чинит синтаксис'
-                : 'Удаляет BUILT_IN_KEYS (строгий режим только через облако) и чинит синтаксис',
-              selected: true,
-              sha: loc.sha,
-              content: patchedLoc,
-            });
+            if (patchedLoc !== loc.content) {
+              actions.push({
+                id: `${target.repo}:local-license:${locPath}`,
+                repo: target.repo,
+                path: locPath,
+                kind: 'update',
+                reason: hybridLegacySupport
+                  ? 'Сохраняет/восстанавливает встроенные ключи как резерв и чинит синтаксис'
+                  : 'Удаляет BUILT_IN_KEYS (строгий режим только через Cloudflare D1)',
+                selected: true,
+                sha: loc.sha,
+                content: patchedLoc,
+              });
+            }
           }
         }
       }

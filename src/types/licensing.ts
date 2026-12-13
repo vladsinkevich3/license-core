@@ -132,6 +132,12 @@ export interface ActiveLicenseSession {
   appId: AppId;
   activatedAt: string;
   isCloud?: boolean;
+  locked?: boolean;
+  lockedAt?: string | null;
+  rawCipherPreview?: string;
+  cipherSnapshot?: Record<string, unknown> | null;
+  basementOverrides?: Record<string, unknown> | null;
+  lastAppId?: string | null;
   adminRevision?: number;
   isMaster?: boolean;
   masterApps?: string[];
@@ -148,6 +154,10 @@ export interface ActivationResult {
   isCloud?: boolean;
   restored?: boolean;
   locked?: boolean;
+  rawCipherPreview?: string;
+  cipherSnapshot?: Record<string, unknown> | null;
+  basementOverrides?: Record<string, unknown> | null;
+  lastAppId?: string | null;
   isMaster?: boolean;
   masterApps?: string[];
   enabledCalculations?: EnabledCalculationsMap;

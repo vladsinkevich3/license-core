@@ -21,7 +21,6 @@ import {
   Plus,
 } from 'lucide-react';
 import { GithubIcon } from './GithubIcon';
-import { getCurrentFirebaseConfig } from '../firebase';
 import { getConfiguredWorkerUrl } from '../logic/cloudflareApi';
 import {
   RepoActionExecutionResult,
@@ -77,8 +76,6 @@ export const GitHubRepoSyncModal: React.FC<GitHubRepoSyncModalProps> = ({
     setExecResults([]);
   }, [isOpen]);
 
-  const hubConfig = getCurrentFirebaseConfig();
-
   const allPlannedActions = useMemo(() => {
     return analyses.flatMap((a) => a.actions);
   }, [analyses]);
@@ -126,7 +123,6 @@ export const GitHubRepoSyncModal: React.FC<GitHubRepoSyncModalProps> = ({
             t,
             {
               workerUrl: workerUrlInput.trim(),
-              firebaseConfig: hubConfig,
               hybridLegacySupport,
               includeCleanup,
             },

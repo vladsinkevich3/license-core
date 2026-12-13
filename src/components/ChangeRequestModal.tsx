@@ -67,6 +67,7 @@ interface ChangeRequestModalProps {
   appId?: AppId;
   activeKeyHash?: string | null;
   activeKeyPreview?: string | null;
+  currentSnapshot?: Record<string, unknown> | null;
   currentTguInput?: ChangeRequestTguInputPreview;
   fuelOptions?: TguFuelOption[];
   boilerOptions?: TguBoilerOption[];
@@ -278,6 +279,7 @@ export const ChangeRequestModal: React.FC<ChangeRequestModalProps> = ({
   appId = CURRENT_APP_ID,
   activeKeyHash,
   activeKeyPreview,
+  currentSnapshot,
   currentTguInput,
   fuelOptions,
   boilerOptions,
@@ -318,10 +320,37 @@ export const ChangeRequestModal: React.FC<ChangeRequestModalProps> = ({
         setDraftCurrentValue(
           getCurrentTguValueForField(key, currentTguInput, fuelOptions, boilerOptions)
         );
+      } else if (currentSnapshot && typeof currentSnapshot === 'object') {
+        const aliasMap: Record<string, string[]> = {
+          buildingTypeId: ['buildingTypeId', 'buildingType'],
+          cityCode: ['cityCode', 'city'],
+          floorsCount: ['floorsCount', 'floors'],
+          wallCode: ['wallCode'],
+          roofCode: ['roofCode'],
+          basementCode: ['basementCode', 'basementType'],
+          insulationCode: ['insulationCode'],
+          windowCode: ['windowCode'],
+          rawCipher: ['rawCipher'],
+          cityId: ['cityId', 'city'],
+          fuelId: ['fuelId', 'fuel'],
+          furnaceId: ['furnaceId', 'furnace'],
+          collectorId: ['collectorId', 'collector'],
+          zoneId: ['zoneId', 'zone'],
+        };
+        const candidates = aliasMap[key] || [key];
+        let found = '';
+        for (const c of candidates) {
+          const v = currentSnapshot[c];
+          if (v !== undefined && v !== null && String(v).trim() !== '') {
+            found = String(v).trim();
+            break;
+          }
+        }
+        setDraftCurrentValue(found);
       } else {
         setDraftCurrentValue('');
       }
-      if (key === 'unlock') {
+      if (key === 'unlock' || key === 'unlockEconomics') {
         setDraftTargetValue('Снять фиксацию (разблокировать)');
       } else {
         setDraftTargetValue('');
@@ -330,7 +359,7 @@ export const ChangeRequestModal: React.FC<ChangeRequestModalProps> = ({
         setDraftCustomLabel('');
       }
     },
-    [appId, currentTguInput, fuelOptions, boilerOptions]
+    [appId, currentSnapshot, currentTguInput, fuelOptions, boilerOptions]
   );
 
   useEffect(() => {

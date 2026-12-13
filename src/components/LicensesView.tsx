@@ -39,7 +39,7 @@ import {
   Unlock,
   Zap,
 } from 'lucide-react';
-import { ManagedLicenseRecord, RegisteredApp } from '../types/licensing';
+import { ManagedLicenseRecord, RegisteredApp, BuiltInAppId } from '../types/licensing';
 import {
   CALCULATION_DEFINITIONS,
   STANDARD_CALCULATION_KEYS,
@@ -53,6 +53,12 @@ import { getSafeLicenseTelegramUrl, getSafeTelHref } from '../logic/contacts';
 import { exportLicensesToExcel } from '../export/excelExport';
 import { UserCalculationParamsEditor } from './UserCalculationParamsEditor';
 import { getCloudflareAdminToken } from '../logic/cloudflareApi';
+
+export interface LicenseInspectTarget {
+  appId: BuiltInAppId;
+  section?: 'cipher' | 'basement' | 'economics';
+  license: ManagedLicenseRecord;
+}
 
 function buildAppLaunchUrl(
   baseUrl: string,
@@ -268,6 +274,7 @@ interface LicensesViewProps {
     }
   ) => Promise<void>;
   onSeedDemoKeys: () => void;
+  onLoadUserCalculation?: (target: LicenseInspectTarget) => void;
 }
 
 export const LicensesView: React.FC<LicensesViewProps> = ({
@@ -283,6 +290,7 @@ export const LicensesView: React.FC<LicensesViewProps> = ({
   onUpdateCalculations,
   onSaveCalculationParams,
   onSeedDemoKeys,
+  onLoadUserCalculation,
 }) => {
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedAppFilter, setSelectedAppFilter] = useState<string>('all');
@@ -898,21 +906,44 @@ export const LicensesView: React.FC<LicensesViewProps> = ({
 
                         <div className="flex flex-wrap items-center gap-2 pt-1">
                           {directApp ? (
-                            <a
-                              href={buildAppLaunchUrl(
-                                directApp.githubUrl,
-                                rec.keyCode,
-                                getScopeForApp(directApp)
-                              )}
-                              target="_blank"
-                              rel="noopener noreferrer"
-                              data-testid={`quick-load-self-${rec.keyHash}`}
-                              title={`Открыть «${directApp.shortTitle}» с расчётом пользователя (${rec.ownerName})`}
-                              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-sky-600/25 hover:bg-sky-600/40 text-sky-200 border border-sky-500/45 text-xs font-bold transition"
-                            >
-                              <ExternalLink className="w-3.5 h-3.5" />
-                              <span>Загрузить себе ({directApp.shortTitle})</span>
-                            </a>
+                            onLoadUserCalculation ? (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  const sc = getScopeForApp(directApp);
+                                  onLoadUserCalculation({
+                                    appId: directApp.id as BuiltInAppId,
+                                    section:
+                                      directApp.id === 'ecology' && sc === 'basement'
+                                        ? 'economics'
+                                        : sc,
+                                    license: rec,
+                                  });
+                                }}
+                                data-testid={`quick-load-self-${rec.keyHash}`}
+                                title={`Открыть «${directApp.shortTitle}» с расчётом пользователя (${rec.ownerName})`}
+                                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-sky-600/25 hover:bg-sky-600/40 text-sky-200 border border-sky-500/45 text-xs font-bold transition cursor-pointer"
+                              >
+                                <ExternalLink className="w-3.5 h-3.5" />
+                                <span>Загрузить себе ({directApp.shortTitle})</span>
+                              </button>
+                            ) : (
+                              <a
+                                href={buildAppLaunchUrl(
+                                  directApp.githubUrl,
+                                  rec.keyCode,
+                                  getScopeForApp(directApp)
+                                )}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                data-testid={`quick-load-self-${rec.keyHash}`}
+                                title={`Открыть «${directApp.shortTitle}» с расчётом пользователя (${rec.ownerName})`}
+                                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-sky-600/25 hover:bg-sky-600/40 text-sky-200 border border-sky-500/45 text-xs font-bold transition"
+                              >
+                                <ExternalLink className="w-3.5 h-3.5" />
+                                <span>Загрузить себе ({directApp.shortTitle})</span>
+                              </a>
+                            )
                           ) : launchApps.length > 1 ? (
                             <div className="relative">
                               <button
@@ -938,23 +969,46 @@ export const LicensesView: React.FC<LicensesViewProps> = ({
                                   <span className="text-[10px] text-slate-400 mr-1">
                                     Куда перейти:
                                   </span>
-                                  {launchApps.map((app) => (
-                                    <a
-                                      key={app.id}
-                                      href={buildAppLaunchUrl(
-                                        app.githubUrl,
-                                        rec.keyCode,
-                                        getScopeForApp(app)
-                                      )}
-                                      target="_blank"
-                                      rel="noopener noreferrer"
-                                      onClick={() => setOpenPickerHash(null)}
-                                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-sky-600/20 hover:bg-sky-600/35 text-sky-200 border border-sky-500/35 text-[11px] font-semibold transition"
-                                    >
-                                      <ExternalLink className="w-3 h-3" />
-                                      <span>{app.shortTitle}</span>
-                                    </a>
-                                  ))}
+                                  {launchApps.map((app) =>
+                                    onLoadUserCalculation ? (
+                                      <button
+                                        key={app.id}
+                                        type="button"
+                                        onClick={() => {
+                                          setOpenPickerHash(null);
+                                          const sc = getScopeForApp(app);
+                                          onLoadUserCalculation({
+                                            appId: app.id as BuiltInAppId,
+                                            section:
+                                              app.id === 'ecology' && sc === 'basement'
+                                                ? 'economics'
+                                                : sc,
+                                            license: rec,
+                                          });
+                                        }}
+                                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-sky-600/20 hover:bg-sky-600/35 text-sky-200 border border-sky-500/35 text-[11px] font-semibold transition cursor-pointer"
+                                      >
+                                        <ExternalLink className="w-3 h-3" />
+                                        <span>{app.shortTitle}</span>
+                                      </button>
+                                    ) : (
+                                      <a
+                                        key={app.id}
+                                        href={buildAppLaunchUrl(
+                                          app.githubUrl,
+                                          rec.keyCode,
+                                          getScopeForApp(app)
+                                        )}
+                                        target="_blank"
+                                        rel="noopener noreferrer"
+                                        onClick={() => setOpenPickerHash(null)}
+                                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-sky-600/20 hover:bg-sky-600/35 text-sky-200 border border-sky-500/35 text-[11px] font-semibold transition"
+                                      >
+                                        <ExternalLink className="w-3 h-3" />
+                                        <span>{app.shortTitle}</span>
+                                      </a>
+                                    )
+                                  )}
                                 </div>
                               )}
                             </div>
@@ -964,23 +1018,46 @@ export const LicensesView: React.FC<LicensesViewProps> = ({
                             launchApps.length > 1 &&
                             launchApps
                               .filter((app) => app.id !== directApp.id)
-                              .map((app) => (
-                                <a
-                                  key={app.id}
-                                  href={buildAppLaunchUrl(
-                                    app.githubUrl,
-                                    rec.keyCode,
-                                    getScopeForApp(app)
-                                  )}
-                                  target="_blank"
-                                  rel="noopener noreferrer"
-                                  title={`Открыть расчёт пользователя в «${app.shortTitle}»`}
-                                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-sky-300 border border-slate-700 text-[11px] font-semibold transition"
-                                >
-                                  <ExternalLink className="w-3 h-3" />
-                                  <span>{app.shortTitle}</span>
-                                </a>
-                              ))}
+                              .map((app) =>
+                                onLoadUserCalculation ? (
+                                  <button
+                                    key={app.id}
+                                    type="button"
+                                    onClick={() => {
+                                      const sc = getScopeForApp(app);
+                                      onLoadUserCalculation({
+                                        appId: app.id as BuiltInAppId,
+                                        section:
+                                          app.id === 'ecology' && sc === 'basement'
+                                            ? 'economics'
+                                            : sc,
+                                        license: rec,
+                                      });
+                                    }}
+                                    title={`Открыть расчёт пользователя в «${app.shortTitle}»`}
+                                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-sky-300 border border-slate-700 text-[11px] font-semibold transition cursor-pointer"
+                                  >
+                                    <ExternalLink className="w-3 h-3" />
+                                    <span>{app.shortTitle}</span>
+                                  </button>
+                                ) : (
+                                  <a
+                                    key={app.id}
+                                    href={buildAppLaunchUrl(
+                                      app.githubUrl,
+                                      rec.keyCode,
+                                      getScopeForApp(app)
+                                    )}
+                                    target="_blank"
+                                    rel="noopener noreferrer"
+                                    title={`Открыть расчёт пользователя в «${app.shortTitle}»`}
+                                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-sky-300 border border-slate-700 text-[11px] font-semibold transition"
+                                  >
+                                    <ExternalLink className="w-3 h-3" />
+                                    <span>{app.shortTitle}</span>
+                                  </a>
+                                )
+                              )}
 
                           <button
                             type="button"
@@ -1181,28 +1258,65 @@ export const LicensesView: React.FC<LicensesViewProps> = ({
                                   : 'border-slate-800 bg-slate-950/70 opacity-75'
                               }`}
                             >
-                              <a
-                                href={buildAppLaunchUrl(app.githubUrl, rec.keyCode, 'cipher')}
-                                target="_blank"
-                                rel="noopener noreferrer"
-                                data-testid={`launch-app-${app.id}-${rec.keyHash}`}
-                                title={`Открыть «${app.title}» с автоактивацией ключа ${rec.keyCode} и загрузкой расчёта пользователя`}
-                                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-[11px] font-bold text-white hover:bg-white/10 transition"
-                              >
-                                {isMasterApp && <Crown className="w-3 h-3 text-amber-400" />}
-                                <span>{app.shortTitle}</span>
-                                <ExternalLink className="w-3 h-3 opacity-70" />
-                              </a>
-                              {isMultiScope && (
+                              {onLoadUserCalculation ? (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    onLoadUserCalculation({
+                                      appId: app.id as BuiltInAppId,
+                                      section: 'cipher',
+                                      license: rec,
+                                    })
+                                  }
+                                  data-testid={`launch-app-${app.id}-${rec.keyHash}`}
+                                  title={`Открыть «${app.title}» с загрузкой расчёта пользователя`}
+                                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-[11px] font-bold text-white hover:bg-white/10 transition cursor-pointer"
+                                >
+                                  {isMasterApp && <Crown className="w-3 h-3 text-amber-400" />}
+                                  <span>{app.shortTitle}</span>
+                                  <ExternalLink className="w-3 h-3 opacity-70" />
+                                </button>
+                              ) : (
                                 <a
-                                  href={buildAppLaunchUrl(app.githubUrl, rec.keyCode, 'basement')}
+                                  href={buildAppLaunchUrl(app.githubUrl, rec.keyCode, 'cipher')}
                                   target="_blank"
                                   rel="noopener noreferrer"
-                                  title={`Открыть раздел «${secondScopeLabel}» в приложении «${app.shortTitle}»`}
-                                  className="px-2 py-1.5 text-[10px] font-semibold text-sky-300 border-l border-slate-700/80 hover:bg-white/10 transition"
+                                  data-testid={`launch-app-${app.id}-${rec.keyHash}`}
+                                  title={`Открыть «${app.title}» с автоактивацией ключа ${rec.keyCode} и загрузкой расчёта пользователя`}
+                                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-[11px] font-bold text-white hover:bg-white/10 transition"
                                 >
-                                  {secondScopeLabel}
+                                  {isMasterApp && <Crown className="w-3 h-3 text-amber-400" />}
+                                  <span>{app.shortTitle}</span>
+                                  <ExternalLink className="w-3 h-3 opacity-70" />
                                 </a>
+                              )}
+                              {isMultiScope && (
+                                onLoadUserCalculation ? (
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      onLoadUserCalculation({
+                                        appId: app.id as BuiltInAppId,
+                                        section: app.id === 'ecology' ? 'economics' : 'basement',
+                                        license: rec,
+                                      })
+                                    }
+                                    title={`Открыть раздел «${secondScopeLabel}» в приложении «${app.shortTitle}»`}
+                                    className="px-2 py-1.5 text-[10px] font-semibold text-sky-300 border-l border-slate-700/80 hover:bg-white/10 transition cursor-pointer"
+                                  >
+                                    {secondScopeLabel}
+                                  </button>
+                                ) : (
+                                  <a
+                                    href={buildAppLaunchUrl(app.githubUrl, rec.keyCode, 'basement')}
+                                    target="_blank"
+                                    rel="noopener noreferrer"
+                                    title={`Открыть раздел «${secondScopeLabel}» в приложении «${app.shortTitle}»`}
+                                    className="px-2 py-1.5 text-[10px] font-semibold text-sky-300 border-l border-slate-700/80 hover:bg-white/10 transition"
+                                  >
+                                    {secondScopeLabel}
+                                  </a>
+                                )
                               )}
                             </div>
                           );

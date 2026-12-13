@@ -142,3 +142,64 @@ export const KNOWN_BASEMENT_FIELDS: KnownFieldCatalogItem[] = [
   { key: 'discountRate', label: 'Ставка дисконтирования', defaultType: 'number' },
   { key: 'requestedNote', label: 'Примечание по подвалу / экономике', defaultType: 'string' },
 ];
+
+export function getKnownFieldsForApp(
+  appId: 'thermophysics' | 'ecology' | 'tgu' | string
+): KnownFieldCatalogItem[] {
+  if (appId === 'tgu') {
+    return KNOWN_SNAPSHOT_FIELDS.filter(
+      (f) =>
+        f.key === 'rawCipher' ||
+        f.key === 'fuelCode' ||
+        f.key === 'boilerId' ||
+        f.key === 'loadRatio' ||
+        f.key === 'exitGasTempC' ||
+        f.key === 'hotAirTempC' ||
+        f.key === 'feedWaterTempC' ||
+        f.key === 'blowdownPercent' ||
+        f.key === 'economizerPipeLengthMm' ||
+        f.key === 'economizerPipesPerRow' ||
+        f.key === 'studentName' ||
+        f.key === 'groupName'
+    );
+  }
+  if (appId === 'ecology') {
+    return KNOWN_SNAPSHOT_FIELDS.filter(
+      (f) =>
+        f.key === 'rawCipher' ||
+        f.key === 'cityCode' ||
+        f.key === 'wallCode' ||
+        f.key === 'roofCode' ||
+        f.key === 'basementCode' ||
+        f.key === 'studentName' ||
+        f.key === 'groupName'
+    );
+  }
+  return KNOWN_SNAPSHOT_FIELDS.filter(
+    (f) =>
+      f.key === 'rawCipher' ||
+      f.key === 'cityCode' ||
+      f.key === 'buildingType' ||
+      f.key === 'floors' ||
+      f.key === 'wallCode' ||
+      f.key === 'roofCode' ||
+      f.key === 'basementCode' ||
+      f.key === 'insulationCode' ||
+      f.key === 'windowCode' ||
+      f.key === 'studentName' ||
+      f.key === 'groupName'
+  );
+}
+
+export function getFieldPresetsForApp(
+  appId: 'thermophysics' | 'ecology' | 'tgu' | string
+): FieldOptionChoice[] {
+  if (appId === 'tgu') {
+    return [...TGU_FUEL_OPTIONS, ...TGU_BOILER_OPTIONS];
+  }
+  if (appId === 'ecology') {
+    return [...CITY_OPTIONS];
+  }
+  return [...CITY_OPTIONS, ...BUILDING_TYPE_OPTIONS];
+}
+
