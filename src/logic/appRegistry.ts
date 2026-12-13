@@ -12,6 +12,8 @@ import {
   AppId,
   CalculationDefinition,
   CalculationKey,
+  CalculationSlotState,
+  CalculationStatesMap,
   EnabledCalculationsMap,
   LicensePresetId,
   LicenseSubject,
@@ -62,9 +64,9 @@ export const CALCULATION_DEFINITIONS: Record<StandardCalculationKey, Calculation
   ecology_2: {
     key: 'ecology_2',
     appId: 'ecology',
-    label: 'Экология — Расчёт 2 (Рассеивание и нормативы ПДВ / СЗЗ)',
-    shortLabel: 'ЭКО: Рассеивание',
-    description: 'Моделирование приземных концентраций загрязняющих веществ по ОНД-86 и обоснование санитарно-защитной зоны.',
+    label: 'Экология — Расчёт 2 (Эколого-экономическое обоснование, разд. 6–7)',
+    shortLabel: 'ЭКО: Экономика (6–7)',
+    description: 'Расчёт предотвращённого ущерба, текущих затрат, экономического эффекта и нормативов СЗЗ (разд. 6–7).',
     legacyScope: 'basement',
     isStandard: true,
   },
@@ -162,7 +164,7 @@ export const SCOPES_INFO: Record<
     ],
   },
   basement: {
-    title: '2. Дополнительный расчёт (Подвал / Рассеивание)',
+    title: '2. Дополнительный расчёт (Подвал / Экономика)',
     description: 'Открывает доступ ко второму расчётному модулю приложения.',
     features: [
       'Дополнительные конструктивные и экологические расчёты',
@@ -624,3 +626,266 @@ export function appIdToLegacySubject(appId?: AppId | null): LicenseSubject {
   if (appId === 'ecology') return 'ecology';
   return appId;
 }
+
+/**
+ * Возвращает список стандартных ключей расчётов для указанного приложения.
+ */
+export function getCalculationKeysForApp(appId: string): StandardCalculationKey[] {
+  if (appId === 'thermophysics') return ['thermophysics_1', 'thermophysics_2'];
+  if (appId === 'ecology') return ['ecology_1', 'ecology_2'];
+  if (appId === 'tgu') return ['tgu_1'];
+  return [];
+}
+
+/**
+ * Возвращает список стандартных ключей расчётов для subject.
+ */
+export function getCalculationKeysForSubject(subject: LicenseSubject): StandardCalculationKey[] {
+  return getCalculationKeysForApp(subjectToAppId(subject));
+}
+
+export function createEmptyCalculationStates(): CalculationStatesMap {
+  return {};
+}
+
+/**
+ * Определяет к какому из 5 расчётов относится legacy cipherSnapshot по составу его полей.
+ */
+export function inferCalculationSlotFromSnapshot(
+  snap?: Record<string, unknown> | null,
+  legacySubject?: LicenseSubject | null,
+  lastAppId?: string | null
+): StandardCalculationKey {
+  if (snap && typeof snap === 'object') {
+    if (
+      'boilerId' in snap ||
+      'fuelCode' in snap ||
+      'exitGasTempC' in snap ||
+      'loadRatio' in snap ||
+      'coldAirTempC' in snap ||
+      'hotAirTempC' in snap ||
+      'feedWaterTempC' in snap
+    ) {
+      return 'tgu_1';
+    }
+    if (
+      'fuelId' in snap ||
+      'furnaceId' in snap ||
+      'collectorId' in snap ||
+      'cityId' in snap
+    ) {
+      return 'ecology_1';
+    }
+    if (
+      'wallCode' in snap ||
+      'roofCode' in snap ||
+      'cityCode' in snap ||
+      'buildingType' in snap ||
+      'floorsCount' in snap ||
+      'basementCode' in snap ||
+      'insulationCode' in snap ||
+      'windowCode' in snap
+    ) {
+      return 'thermophysics_1';
+    }
+  }
+  if (lastAppId === 'tgu' || legacySubject === 'tgu') return 'tgu_1';
+  if (lastAppId === 'ecology' || legacySubject === 'ecology') return 'ecology_1';
+  return 'thermophysics_1';
+}
+
+/**
+ * Определяет к какому из 5 расчётов относится legacy basementOverrides (подвал ТФ vs экономика ЭКО).
+ */
+export function inferCalculationSlotFromBasementOverrides(
+  ov?: Record<string, unknown> | null,
+  legacySubject?: LicenseSubject | null,
+  lastAppId?: string | null
+): StandardCalculationKey {
+  if (ov && typeof ov === 'object') {
+    if (
+      'economicsOverrides' in ov ||
+      'zoneId' in ov ||
+      'currencyUnit' in ov ||
+      'tariffElectric' in ov ||
+      'discountRate' in ov
+    ) {
+      return 'ecology_2';
+    }
+    if (
+      'basementPlan' in ov ||
+      'floorArea' in ov ||
+      'basementLengthM' in ov ||
+      'basementWidthM' in ov ||
+      'floorAreaM2' in ov ||
+      'basementType' in ov ||
+      'networks' in ov ||
+      'R_plinth' in ov
+    ) {
+      return 'thermophysics_2';
+    }
+  }
+  if (lastAppId === 'ecology' || legacySubject === 'ecology') return 'ecology_2';
+  return 'thermophysics_2';
+}
+
+function cloneSlotSnapshot(val: unknown): Record<string, unknown> | null {
+  if (!val || typeof val !== 'object' || Array.isArray(val)) return null;
+  return { ...(val as Record<string, unknown>) };
+}
+
+/**
+ * Безопасная нормализация calculationStates с аккуратным backfill legacy-полей
+ * СТРОГО в свой профильный слот (без смешивания ТФ, Экологии и ТГУ).
+ */
+export function normalizeCalculationStates(
+  raw?: Partial<CalculationStatesMap> | Record<string, unknown> | null,
+  legacy?: {
+    locked?: boolean;
+    lockedAt?: string | null;
+    rawCipherPreview?: string;
+    cipherSnapshot?: Record<string, unknown> | null;
+    basementOverrides?: Record<string, unknown> | null;
+    subject?: LicenseSubject | null;
+    lastAppId?: string | null;
+    scope?: string | null;
+  }
+): CalculationStatesMap {
+  const result: CalculationStatesMap = {};
+
+  if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+    for (const [k, v] of Object.entries(raw)) {
+      if (!v || typeof v !== 'object' || Array.isArray(v)) continue;
+      const slot = v as CalculationSlotState;
+      const snap = cloneSlotSnapshot(slot.snapshot);
+      result[k] = {
+        locked: Boolean(slot.locked),
+        lockedAt: typeof slot.lockedAt === 'string' ? slot.lockedAt : null,
+        rawCipherPreview:
+          typeof slot.rawCipherPreview === 'string' ? slot.rawCipherPreview.slice(0, 200) : '',
+        snapshot: snap,
+        updatedAt: typeof slot.updatedAt === 'string' ? slot.updatedAt : null,
+        revision: typeof slot.revision === 'number' ? slot.revision : 0,
+      };
+    }
+  }
+
+  if (legacy) {
+    const hasCipherSnap = Boolean(
+      legacy.cipherSnapshot &&
+        typeof legacy.cipherSnapshot === 'object' &&
+        Object.keys(legacy.cipherSnapshot).length > 0
+    );
+    const hasBasementOv = Boolean(
+      legacy.basementOverrides &&
+        typeof legacy.basementOverrides === 'object' &&
+        Object.keys(legacy.basementOverrides).length > 0
+    );
+
+    if (hasCipherSnap) {
+      const targetSlot = inferCalculationSlotFromSnapshot(
+        legacy.cipherSnapshot,
+        legacy.subject,
+        legacy.lastAppId
+      );
+      if (!result[targetSlot] || (!result[targetSlot]!.locked && !result[targetSlot]!.snapshot)) {
+        result[targetSlot] = {
+          locked: Boolean(legacy.locked),
+          lockedAt: legacy.lockedAt ?? null,
+          rawCipherPreview: (legacy.rawCipherPreview || '').trim().slice(0, 200),
+          snapshot: cloneSlotSnapshot(legacy.cipherSnapshot),
+          updatedAt: legacy.lockedAt ?? null,
+          revision: 0,
+        };
+      }
+    } else if (legacy.locked && legacy.scope === 'cipher' && !hasBasementOv) {
+      const fallbackSlot = inferCalculationSlotFromSnapshot(
+        null,
+        legacy.subject,
+        legacy.lastAppId
+      );
+      if (!result[fallbackSlot]) {
+        result[fallbackSlot] = {
+          locked: true,
+          lockedAt: legacy.lockedAt ?? null,
+          rawCipherPreview: (legacy.rawCipherPreview || '').trim().slice(0, 200),
+          snapshot: null,
+          updatedAt: legacy.lockedAt ?? null,
+          revision: 0,
+        };
+      }
+    }
+
+    if (hasBasementOv) {
+      const targetSlot = inferCalculationSlotFromBasementOverrides(
+        legacy.basementOverrides,
+        legacy.subject,
+        legacy.lastAppId
+      );
+      if (!result[targetSlot] || (!result[targetSlot]!.locked && !result[targetSlot]!.snapshot)) {
+        result[targetSlot] = {
+          locked: Boolean(legacy.locked),
+          lockedAt: legacy.lockedAt ?? null,
+          rawCipherPreview:
+            targetSlot === 'thermophysics_2' ? 'Подвал зафиксирован' : 'Экономика (разд. 6–7)',
+          snapshot: cloneSlotSnapshot(legacy.basementOverrides),
+          updatedAt: legacy.lockedAt ?? null,
+          revision: 0,
+        };
+      }
+    } else if (legacy.locked && legacy.scope === 'basement' && !hasCipherSnap) {
+      const fallbackSlot = inferCalculationSlotFromBasementOverrides(
+        null,
+        legacy.subject,
+        legacy.lastAppId
+      );
+      if (!result[fallbackSlot]) {
+        result[fallbackSlot] = {
+          locked: true,
+          lockedAt: legacy.lockedAt ?? null,
+          rawCipherPreview:
+            fallbackSlot === 'thermophysics_2' ? 'Подвал зафиксирован' : 'Экономика (разд. 6–7)',
+          snapshot: null,
+          updatedAt: legacy.lockedAt ?? null,
+          revision: 0,
+        };
+      }
+    }
+  }
+
+  return result;
+}
+
+export function getSubjectCalculationSummary(
+  states: CalculationStatesMap | undefined | null,
+  subject: LicenseSubject,
+  isMaster = false
+): {
+  primarySlot: CalculationSlotState | null;
+  secondarySlot: CalculationSlotState | null;
+  cipherLocked: boolean;
+  basementLocked: boolean;
+  locked: boolean;
+  rawCipherPreview: string;
+} {
+  const keys = getCalculationKeysForSubject(subject);
+  const primaryKey = keys[0];
+  const secondaryKey = keys[1];
+  const primarySlot = (primaryKey && states?.[primaryKey]) || null;
+  const secondarySlot = (secondaryKey && states?.[secondaryKey]) || null;
+  const cipherLocked = !isMaster && Boolean(primarySlot?.locked);
+  const basementLocked = !isMaster && Boolean(secondarySlot?.locked);
+  const locked = !isMaster && (cipherLocked || basementLocked);
+  const rawCipherPreview =
+    primarySlot?.rawCipherPreview?.trim() || secondarySlot?.rawCipherPreview?.trim() || '';
+  return {
+    primarySlot,
+    secondarySlot,
+    cipherLocked,
+    basementLocked,
+    locked,
+    rawCipherPreview,
+  };
+}
+
+

@@ -465,7 +465,7 @@ export interface BasementCalculationResult {
   delta_t_floor: number; // перепад на полу первого этажа
   delta_t_floor_symbolic: string;
   delta_t_floor_substituted: string;
-  delta_t_floor_norm: number; // Δt_в.п^норм (2.5 / 2.0 °C)
+  delta_t_floor_norm: number; // Δt_в.п^норм (2.0 / 0.8 °C)
   tau_v_floor: number;
   tau_v_basement_wall: number; // τ_в^НС (внутренняя поверхность надземной части цоколя)
   tau_n_basement_wall: number; // τ_н^НС (наружная поверхность надземной части цоколя)

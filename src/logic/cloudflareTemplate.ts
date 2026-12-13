@@ -21,6 +21,7 @@ CREATE TABLE IF NOT EXISTS licenses (
   raw_cipher_preview TEXT NOT NULL DEFAULT '',
   cipher_snapshot TEXT,
   basement_overrides TEXT,
+  calculation_states TEXT NOT NULL DEFAULT '{}',
   last_app_id TEXT,
   is_master INTEGER NOT NULL DEFAULT 0,
   master_apps TEXT NOT NULL DEFAULT '[]',
@@ -141,6 +142,8 @@ const SCHEMA_STATEMENTS = [
     raw_cipher_preview TEXT NOT NULL DEFAULT '',
     cipher_snapshot TEXT,
     basement_overrides TEXT,
+    calculation_states TEXT NOT NULL DEFAULT '{}',
+    last_app_id TEXT,
     is_master INTEGER NOT NULL DEFAULT 0,
     master_apps TEXT NOT NULL DEFAULT '[]',
     enabled_calculations TEXT NOT NULL DEFAULT '{}',
@@ -232,6 +235,11 @@ async function ensureSchema(db) {
   }
   try {
     await db.prepare('ALTER TABLE licenses ADD COLUMN last_app_id TEXT').run();
+  } catch {
+    // column already exists
+  }
+  try {
+    await db.prepare("ALTER TABLE licenses ADD COLUMN calculation_states TEXT NOT NULL DEFAULT '{}'").run();
   } catch {
     // column already exists
   }
@@ -472,7 +480,174 @@ async function verifyAdminPassword(env, candidatePassword) {
   return timingSafeEqualBytes(fromBase64Url(computed), fromBase64Url(stored.hash));
 }
 
+function inferSlotFromSnapWorker(snap, legacySubject, lastAppId) {
+  if (snap && typeof snap === 'object') {
+    if ('boilerId' in snap || 'fuelCode' in snap || 'exitGasTempC' in snap || 'loadRatio' in snap || 'coldAirTempC' in snap || 'hotAirTempC' in snap || 'feedWaterTempC' in snap) {
+      return 'tgu_1';
+    }
+    if ('fuelId' in snap || 'furnaceId' in snap || 'collectorId' in snap || 'cityId' in snap) {
+      return 'ecology_1';
+    }
+    if ('wallCode' in snap || 'roofCode' in snap || 'cityCode' in snap || 'buildingType' in snap || 'floorsCount' in snap || 'basementCode' in snap || 'insulationCode' in snap || 'windowCode' in snap) {
+      return 'thermophysics_1';
+    }
+  }
+  if (lastAppId === 'tgu' || legacySubject === 'tgu') return 'tgu_1';
+  if (lastAppId === 'ecology' || legacySubject === 'ecology') return 'ecology_1';
+  return 'thermophysics_1';
+}
+
+function inferSlotFromBaseWorker(ov, legacySubject, lastAppId) {
+  if (ov && typeof ov === 'object') {
+    if ('economicsOverrides' in ov || 'zoneId' in ov || 'currencyUnit' in ov || 'tariffElectric' in ov || 'discountRate' in ov) {
+      return 'ecology_2';
+    }
+    if ('basementPlan' in ov || 'floorArea' in ov || 'basementLengthM' in ov || 'basementWidthM' in ov || 'floorAreaM2' in ov || 'basementType' in ov || 'networks' in ov || 'R_plinth' in ov) {
+      return 'thermophysics_2';
+    }
+  }
+  if (lastAppId === 'ecology' || legacySubject === 'ecology') return 'ecology_2';
+  return 'thermophysics_2';
+}
+
+function normalizeCalculationStatesWorker(rawStates, row) {
+  const out = {};
+  if (rawStates && typeof rawStates === 'object' && !Array.isArray(rawStates)) {
+    for (const [k, v] of Object.entries(rawStates)) {
+      if (!v || typeof v !== 'object' || Array.isArray(v)) continue;
+      out[k] = {
+        locked: Boolean(v.locked),
+        lockedAt: typeof v.lockedAt === 'string' ? v.lockedAt : null,
+        rawCipherPreview: typeof v.rawCipherPreview === 'string' ? v.rawCipherPreview.slice(0, 200) : '',
+        snapshot: v.snapshot && typeof v.snapshot === 'object' && !Array.isArray(v.snapshot) ? { ...v.snapshot } : null,
+        updatedAt: typeof v.updatedAt === 'string' ? v.updatedAt : null,
+        revision: typeof v.revision === 'number' ? v.revision : 0,
+      };
+    }
+  }
+  if (row) {
+    const snap = safeJsonParse(row.cipher_snapshot, null);
+    const base = safeJsonParse(row.basement_overrides, null);
+    const hasSnap = Boolean(snap && typeof snap === 'object' && Object.keys(snap).length > 0);
+    const hasBase = Boolean(base && typeof base === 'object' && Object.keys(base).length > 0);
+    if (hasSnap) {
+      const slotKey = inferSlotFromSnapWorker(snap, row.subject, row.last_app_id);
+      if (!out[slotKey] || (!out[slotKey].locked && !out[slotKey].snapshot)) {
+        out[slotKey] = {
+          locked: row.locked === 1,
+          lockedAt: row.locked_at || null,
+          rawCipherPreview: String(row.raw_cipher_preview || '').trim().slice(0, 200),
+          snapshot: { ...snap },
+          updatedAt: row.locked_at || row.updated_at || null,
+          revision: 0,
+        };
+      }
+    }
+    if (hasBase) {
+      const slotKey = inferSlotFromBaseWorker(base, row.subject, row.last_app_id);
+      if (!out[slotKey] || (!out[slotKey].locked && !out[slotKey].snapshot)) {
+        out[slotKey] = {
+          locked: row.locked === 1,
+          lockedAt: row.locked_at || null,
+          rawCipherPreview: slotKey === 'thermophysics_2' ? 'Подвал зафиксирован' : 'Экономика (разд. 6–7)',
+          snapshot: { ...base },
+          updatedAt: row.locked_at || row.updated_at || null,
+          revision: 0,
+        };
+      }
+    }
+  }
+  return out;
+}
+
+function resolveTargetCalcKeyWorker(appId, scope, changes, explicitCalcKey) {
+  const valid = new Set(['thermophysics_1', 'thermophysics_2', 'ecology_1', 'ecology_2', 'tgu_1']);
+  if (explicitCalcKey && valid.has(String(explicitCalcKey))) return String(explicitCalcKey);
+  if (appId === 'tgu') return 'tgu_1';
+  const keys = Array.isArray(changes) ? changes.map((c) => String((c && c.fieldKey) || '')) : [];
+  if (appId === 'ecology') {
+    const ecoSecKeys = new Set(['unlockEconomics', 'economics', 'zoneId', 'currencyUnit', 'gamma', 'delta', 'electricityPrice', 'penaltyMultiplier', 'discountRate', 'tariffElectric', 'tariffHeat', 'tariffFuel', 'investmentCost']);
+    if (scope === 'basement' || keys.some((k) => ecoSecKeys.has(k))) return 'ecology_2';
+    return 'ecology_1';
+  }
+  if (appId === 'thermophysics') {
+    const tfSecKeys = new Set(['basementPlan', 'basementOverrides', 'floorArea', 'floorAreaM2', 'longSide', 'shortSide', 'basementLengthM', 'basementWidthM', 'basementHeightM', 'basementHeight', 'R_plinth', 'airExchangeRate', 'perimeterM', 'basementAreaM2', 'roomTempC', 'groundTempC', 'wallUFactor']);
+    if (scope === 'basement' || keys.some((k) => tfSecKeys.has(k))) return 'thermophysics_2';
+    return 'thermophysics_1';
+  }
+  return scope === 'basement' ? 'thermophysics_2' : 'thermophysics_1';
+}
+
+function preserveLockedSlotSnapshotWorker(calcKey, prevSnap, incomingSnap) {
+  if (!incomingSnap || typeof incomingSnap !== 'object') return prevSnap || null;
+  if (!prevSnap || typeof prevSnap !== 'object') return incomingSnap;
+  if (calcKey === 'thermophysics_1') {
+    return {
+      ...incomingSnap,
+      buildingType: prevSnap.buildingType,
+      cityCode: prevSnap.cityCode,
+      floorsCount: prevSnap.floorsCount,
+      wallCode: prevSnap.wallCode,
+      roofCode: prevSnap.roofCode,
+      basementCode: prevSnap.basementCode,
+      insulationCode: prevSnap.insulationCode,
+      windowCode: prevSnap.windowCode,
+      rawCipher: prevSnap.rawCipher,
+    };
+  }
+  if (calcKey === 'thermophysics_2') {
+    const prevPlan = (prevSnap.basementPlan && typeof prevSnap.basementPlan === 'object') ? prevSnap.basementPlan : null;
+    const inPlan = (incomingSnap.basementPlan && typeof incomingSnap.basementPlan === 'object') ? incomingSnap.basementPlan : null;
+    const nextPlan = prevPlan
+      ? {
+          ...prevPlan,
+          ...(inPlan && inPlan.R_plinth !== undefined ? { R_plinth: inPlan.R_plinth } : {}),
+          ...(inPlan && inPlan.airExchangeRate !== undefined ? { airExchangeRate: inPlan.airExchangeRate } : {}),
+        }
+      : prevPlan;
+    const prevNets = Array.isArray(prevSnap.networks) ? prevSnap.networks : [];
+    const inNets = Array.isArray(incomingSnap.networks) ? incomingSnap.networks : [];
+    const nextNets = prevNets.map((pn, idx) => {
+      const inn = inNets[idx];
+      if (!inn || typeof inn !== 'object') return pn;
+      return {
+        ...pn,
+        ...(inn.totalLength !== undefined ? { totalLength: inn.totalLength } : {}),
+      };
+    });
+    return {
+      ...prevSnap,
+      ...(incomingSnap.alpha_v_plinth_basement !== undefined ? { alpha_v_plinth_basement: incomingSnap.alpha_v_plinth_basement } : {}),
+      ...(incomingSnap.alpha_n_plinth_basement !== undefined ? { alpha_n_plinth_basement: incomingSnap.alpha_n_plinth_basement } : {}),
+      ...(nextPlan ? { basementPlan: nextPlan } : {}),
+      networks: nextNets,
+    };
+  }
+  if (calcKey === 'ecology_1') {
+    return {
+      ...incomingSnap,
+      cityId: prevSnap.cityId,
+      fuelId: prevSnap.fuelId,
+      furnaceId: prevSnap.furnaceId,
+      collectorId: prevSnap.collectorId,
+      floors: prevSnap.floors,
+      rawCipher: prevSnap.rawCipher,
+    };
+  }
+  if (calcKey === 'ecology_2') {
+    return {
+      ...incomingSnap,
+      ...(prevSnap.economicsOverrides !== undefined ? { economicsOverrides: prevSnap.economicsOverrides } : {}),
+    };
+  }
+  return prevSnap;
+}
+
 function mapPublicLicenseRow(row) {
+  const calculationStates = normalizeCalculationStatesWorker(
+    safeJsonParse(row.calculation_states, null),
+    row
+  );
   return {
     keyHash: row.key_hash,
     scope: row.scope,
@@ -486,6 +661,7 @@ function mapPublicLicenseRow(row) {
     rawCipherPreview: row.raw_cipher_preview || '',
     cipherSnapshot: safeJsonParse(row.cipher_snapshot, null),
     basementOverrides: safeJsonParse(row.basement_overrides, null),
+    calculationStates,
     lastAppId: row.last_app_id || null,
     isMaster: row.is_master === 1,
     masterApps: safeJsonParse(row.master_apps, []),
@@ -504,6 +680,9 @@ function mapAdminLicenseRow(stateRow, metaRow) {
     stateRow?.enabled_calculations ?? metaRow?.enabled_calculations,
     {}
   );
+  const calculationStates = stateRow
+    ? normalizeCalculationStatesWorker(safeJsonParse(stateRow.calculation_states, null), stateRow)
+    : {};
   return {
     keyHash: stateRow?.key_hash || metaRow?.key_hash,
     keyCode: metaRow?.key_code || \`\${String(stateRow?.key_hash || '').slice(0, 12).toUpperCase()}...\`,
@@ -521,6 +700,7 @@ function mapAdminLicenseRow(stateRow, metaRow) {
     rawCipherPreview: stateRow?.raw_cipher_preview || '',
     cipherSnapshot: safeJsonParse(stateRow?.cipher_snapshot, null),
     basementOverrides: safeJsonParse(stateRow?.basement_overrides, null),
+    calculationStates,
     lastAppId: stateRow?.last_app_id || null,
     notes: metaRow?.notes || '',
     isBuiltIn: metaRow?.is_built_in === 1,
@@ -596,7 +776,8 @@ async function applyChangeRequestToLicenseRows(db, keyHash, reqObj, isAutoApprov
   ]);
   if (!existingState && !existingMeta) return false;
 
-  const scope = (existingState && existingState.scope) || (existingMeta && existingMeta.scope) || 'cipher';
+  const fallbackScope = (existingState && existingState.scope) || (existingMeta && existingMeta.scope) || 'cipher';
+  const reqScope = String((reqObj && reqObj.scope) || fallbackScope);
   const appId = String((reqObj && (reqObj.app_id || reqObj.appId)) || 'thermophysics');
   const changes = Array.isArray(reqObj && reqObj.requestedChanges)
     ? reqObj.requestedChanges
@@ -605,13 +786,26 @@ async function applyChangeRequestToLicenseRows(db, keyHash, reqObj, isAutoApprov
     ? reqObj.requestedCalculations
     : safeJsonParse(reqObj && reqObj.requested_calculations, []);
 
-  const rawSnap = safeJsonParse(existingState && existingState.cipher_snapshot, null);
-  const workingSnap = rawSnap && typeof rawSnap === 'object' && !Array.isArray(rawSnap) ? { ...rawSnap } : {};
-  let snapTouched = false;
+  const targetCalcKey = resolveTargetCalcKeyWorker(appId, reqScope, changes);
+  const isSecondarySlot = targetCalcKey === 'thermophysics_2' || targetCalcKey === 'ecology_2';
+  const states = normalizeCalculationStatesWorker(
+    safeJsonParse(existingState && existingState.calculation_states, null),
+    existingState
+  );
+  const prevSlot = states[targetCalcKey] || {
+    locked: false,
+    lockedAt: null,
+    rawCipherPreview: '',
+    snapshot: null,
+    updatedAt: null,
+    revision: 0,
+  };
 
-  const rawBase = safeJsonParse(existingState && existingState.basement_overrides, null);
-  const workingBase = rawBase && typeof rawBase === 'object' && !Array.isArray(rawBase) ? { ...rawBase } : {};
-  let baseTouched = false;
+  const workingSnap =
+    prevSlot.snapshot && typeof prevSlot.snapshot === 'object' && !Array.isArray(prevSlot.snapshot)
+      ? { ...prevSlot.snapshot }
+      : {};
+  let snapTouched = false;
 
   const nextCalcs = safeJsonParse(
     (existingState && existingState.enabled_calculations) || (existingMeta && existingMeta.enabled_calculations),
@@ -619,7 +813,7 @@ async function applyChangeRequestToLicenseRows(db, keyHash, reqObj, isAutoApprov
   );
   let calcsTouched = false;
 
-  let nextPreview = String((existingState && existingState.raw_cipher_preview) || '').trim();
+  let nextSlotPreview = String(prevSlot.rawCipherPreview || '').trim();
   let explicitUnlock = false;
   const appliedDetails = [];
 
@@ -629,9 +823,13 @@ async function applyChangeRequestToLicenseRows(db, keyHash, reqObj, isAutoApprov
     'economizerPipesPerRow', 'alphaFurnaceOverride', 'floors', 'floorsCount',
     'gradebookLastDigit', 'stackHeightM', 'flueGasTempC',
   ]);
-  const baseKeys = new Set([
-    'floorAreaM2', 'perimeterM', 'basementHeightM', 'basementAreaM2',
-    'roomTempC', 'groundTempC', 'wallUFactor', 'customFactor',
+  const tfBaseKeys = new Set([
+    'floorArea', 'floorAreaM2', 'longSide', 'shortSide', 'basementLengthM', 'basementWidthM',
+    'basementHeight', 'basementHeightM', 'R_plinth', 'airExchangeRate', 'perimeterM',
+    'basementAreaM2', 'roomTempC', 'groundTempC', 'wallUFactor', 'customFactor',
+  ]);
+  const ecoEconKeys = new Set([
+    'zoneId', 'currencyUnit', 'gamma', 'delta', 'electricityPrice', 'penaltyMultiplier',
     'discountRate', 'tariffElectric', 'tariffHeat', 'tariffFuel', 'investmentCost',
   ]);
   const strSnapKeys = new Set([
@@ -649,8 +847,8 @@ async function applyChangeRequestToLicenseRows(db, keyHash, reqObj, isAutoApprov
     const lowerTv = targetVal.toLowerCase();
     if (
       fk === 'unlock' ||
-      (fk === 'unlockEconomics' && scope === 'basement') ||
-      ((fk === 'unlockEconomics' || fk === 'custom') && (lowerTv.includes('снять фиксац') || lowerTv.includes('разблокир')))
+      fk === 'unlockEconomics' ||
+      (fk === 'custom' && (lowerTv.includes('снять фиксац') || lowerTv.includes('разблокир')))
     ) {
       explicitUnlock = true;
       appliedDetails.push((item.fieldLabel || 'Фиксация') + ': снята по запросу');
@@ -670,7 +868,14 @@ async function applyChangeRequestToLicenseRows(db, keyHash, reqObj, isAutoApprov
 
     if (fk === 'rawCipher' || fk === 'cipher') {
       workingSnap.rawCipher = targetVal;
-      nextPreview = targetVal.slice(0, 200);
+      for (const staleKey of [
+        'buildingType', 'buildingTypeId', 'cityCode', 'floorsCount', 'floors',
+        'wallCode', 'roofCode', 'basementCode', 'insulationCode', 'windowCode',
+        'cityId', 'fuelId', 'furnaceId', 'collectorId', 'city', 'fuel', 'furnace', 'collector',
+      ]) {
+        delete workingSnap[staleKey];
+      }
+      nextSlotPreview = targetVal.slice(0, 200);
       snapTouched = true;
       appliedDetails.push((item.fieldLabel || 'Шифр') + ': ' + targetVal);
       continue;
@@ -678,18 +883,43 @@ async function applyChangeRequestToLicenseRows(db, keyHash, reqObj, isAutoApprov
 
     if (fk === 'basementPlan' || fk === 'basementOverrides' || fk === 'economics') {
       if (targetVal) {
-        workingBase.requestedNote = targetVal;
-        baseTouched = true;
+        workingSnap.requestedNote = targetVal;
+        snapTouched = true;
       }
       appliedDetails.push((item.fieldLabel || 'Подвал / экономика') + ': ' + targetVal);
       continue;
     }
 
-    if (scope === 'basement' || baseKeys.has(fk)) {
+    if (targetCalcKey === 'ecology_2' && (ecoEconKeys.has(fk) || reqScope === 'basement')) {
       const nv = parseNumWorker(targetVal);
-      workingBase[fk] = nv !== null && /^[-+\\d.,\\s°Cм%]+$/.test(targetVal) ? nv : targetVal;
-      baseTouched = true;
-      appliedDetails.push((item.fieldLabel || fk) + ': ' + String(workingBase[fk]));
+      const parsedVal = nv !== null && /^[-+\\d.,\\s°Cм%]+$/.test(targetVal) ? nv : targetVal;
+      const econ = workingSnap.economicsOverrides && typeof workingSnap.economicsOverrides === 'object'
+        ? { ...workingSnap.economicsOverrides }
+        : {};
+      econ[fk] = parsedVal;
+      workingSnap.economicsOverrides = econ;
+      snapTouched = true;
+      appliedDetails.push((item.fieldLabel || fk) + ': ' + String(parsedVal));
+      continue;
+    }
+
+    if (targetCalcKey === 'thermophysics_2' && (tfBaseKeys.has(fk) || reqScope === 'basement')) {
+      const nv = parseNumWorker(targetVal);
+      const parsedVal = nv !== null && /^[-+\\d.,\\s°Cм%]+$/.test(targetVal) ? nv : targetVal;
+      const plan = workingSnap.basementPlan && typeof workingSnap.basementPlan === 'object'
+        ? { ...workingSnap.basementPlan }
+        : {};
+      const planAlias =
+        fk === 'floorAreaM2' ? 'floorArea' :
+        fk === 'basementLengthM' ? 'longSide' :
+        fk === 'basementWidthM' ? 'shortSide' :
+        fk === 'basementHeightM' ? 'basementHeight' :
+        fk;
+      plan[planAlias] = parsedVal;
+      workingSnap.basementPlan = plan;
+      workingSnap[fk] = parsedVal;
+      snapTouched = true;
+      appliedDetails.push((item.fieldLabel || fk) + ': ' + String(parsedVal));
       continue;
     }
 
@@ -723,6 +953,7 @@ async function applyChangeRequestToLicenseRows(db, keyHash, reqObj, isAutoApprov
 
     const isEcoWorkerApp =
       appId === 'ecology' ||
+      targetCalcKey === 'ecology_1' ||
       'cityId' in workingSnap ||
       'fuelId' in workingSnap ||
       'furnaceId' in workingSnap ||
@@ -829,49 +1060,70 @@ async function applyChangeRequestToLicenseRows(db, keyHash, reqObj, isAutoApprov
     appliedDetails.push('Доступ к расчётам: ' + reqCalcs.join(', '));
   }
 
-  const wasLocked = existingState && existingState.locked === 1;
-  const shouldKeepLocked = explicitUnlock
+  const shouldKeepSlotLocked = explicitUnlock
     ? false
-    : Boolean(wasLocked || snapTouched || baseTouched || changes.length > 0);
-  const nextLockedInt = shouldKeepLocked ? 1 : 0;
-  const nextLockedAt = shouldKeepLocked ? ((existingState && existingState.locked_at) || nowIso) : null;
-  const nextActivatedInt = (existingState && existingState.activated === 1) || shouldKeepLocked || snapTouched || baseTouched ? 1 : 0;
-  const nextActivatedAt = (existingState && existingState.activated_at) || (nextActivatedInt === 1 ? nowIso : null);
+    : Boolean(prevSlot.locked || snapTouched || changes.length > 0);
 
   if (snapTouched) {
-    if (appId === 'tgu' || 'fuelCode' in workingSnap || 'boilerId' in workingSnap || 'exitGasTempC' in workingSnap) {
+    if (targetCalcKey === 'tgu_1') {
       const f = workingSnap.fuelCode ? 'Вариант ' + String(workingSnap.fuelCode) : 'ТГУ';
       const b = workingSnap.boilerId ? ', ' + String(workingSnap.boilerId) : '';
       const extra = [
         workingSnap.loadRatio !== undefined ? 'β=' + String(workingSnap.loadRatio) : '',
         workingSnap.exitGasTempC !== undefined ? 'θух=' + String(workingSnap.exitGasTempC) + '°C' : '',
       ].filter(Boolean).join(', ');
-      nextPreview = (f + b + (extra ? ' (' + extra + ')' : '')).trim().slice(0, 200);
+      nextSlotPreview = (f + b + (extra ? ' (' + extra + ')' : '')).trim().slice(0, 200);
     } else if (typeof workingSnap.rawCipher === 'string' && workingSnap.rawCipher.trim()) {
-      nextPreview = workingSnap.rawCipher.trim().slice(0, 200);
+      nextSlotPreview = workingSnap.rawCipher.trim().slice(0, 200);
+    } else if (targetCalcKey === 'thermophysics_2') {
+      nextSlotPreview = 'Подвал (обновлён)';
+    } else if (targetCalcKey === 'ecology_2') {
+      nextSlotPreview = 'Экономика (разд. 6–7)';
+    } else if (targetCalcKey === 'ecology_1') {
+      const parts = [workingSnap.cityId, workingSnap.fuelId, workingSnap.furnaceId, workingSnap.collectorId].filter(Boolean);
+      if (parts.length > 0) nextSlotPreview = parts.join(' - ').slice(0, 200);
     } else {
       const parts = [
         workingSnap.buildingType,
         workingSnap.cityCode,
-        workingSnap.floors !== undefined ? workingSnap.floors : workingSnap.floorsCount,
+        workingSnap.floorsCount !== undefined ? workingSnap.floorsCount : workingSnap.floors,
         workingSnap.wallCode,
         workingSnap.roofCode,
         workingSnap.basementCode,
         workingSnap.insulationCode,
         workingSnap.windowCode,
       ].map((v) => (v !== undefined && v !== null && String(v).trim() !== '' ? String(v).trim() : '')).filter(Boolean);
-      if (parts.length >= 2) nextPreview = parts.join(' - ').slice(0, 200);
+      if (parts.length >= 2) nextSlotPreview = parts.join(' - ').slice(0, 200);
     }
   }
-  if (!nextPreview && appliedDetails.length > 0) {
-    nextPreview = appliedDetails.join('; ').slice(0, 200);
+  if (!nextSlotPreview && appliedDetails.length > 0) {
+    nextSlotPreview = appliedDetails.join('; ').slice(0, 200);
   }
 
-  const finalSnapJson = snapTouched
+  states[targetCalcKey] = {
+    locked: shouldKeepSlotLocked,
+    lockedAt: shouldKeepSlotLocked ? (prevSlot.lockedAt || nowIso) : null,
+    rawCipherPreview: nextSlotPreview,
+    snapshot: snapTouched ? workingSnap : prevSlot.snapshot,
+    updatedAt: nowIso,
+    revision: (prevSlot.revision || 0) + 1,
+  };
+
+  const anyLocked = Object.values(states).some((s) => Boolean(s && s.locked));
+  const nextLockedInt = anyLocked ? 1 : 0;
+  const nextLockedAt = anyLocked ? ((existingState && existingState.locked_at) || nowIso) : null;
+  const nextActivatedInt = (existingState && existingState.activated === 1) || anyLocked || snapTouched ? 1 : 0;
+  const nextActivatedAt = (existingState && existingState.activated_at) || (nextActivatedInt === 1 ? nowIso : null);
+  const nextPreview =
+    (!isSecondarySlot && nextSlotPreview) ||
+    String((existingState && existingState.raw_cipher_preview) || '').trim() ||
+    nextSlotPreview;
+
+  const finalSnapJson = !isSecondarySlot && snapTouched
     ? JSON.stringify(workingSnap)
     : existingState ? existingState.cipher_snapshot : null;
-  const finalBaseJson = baseTouched
-    ? JSON.stringify(workingBase)
+  const finalBaseJson = isSecondarySlot && snapTouched
+    ? JSON.stringify(workingSnap)
     : existingState ? existingState.basement_overrides : null;
 
   const finalCalcsJson = calcsTouched
@@ -899,15 +1151,16 @@ async function applyChangeRequestToLicenseRows(db, keyHash, reqObj, isAutoApprov
     action: isAutoApprove
       ? (explicitUnlock ? 'Авто-одобрение заявки (снятие фиксации)' : 'Авто-одобрение заявки (изменение применено)')
       : (explicitUnlock ? 'Одобрение заявки (снятие фиксации)' : 'Одобрение заявки (изменение применено)'),
-    details: ('Заявка ' + reqId + ' (' + reqName + '): ' + summaryText + (shouldKeepLocked ? ' [расчёт зафиксирован]' : ' [фиксация снята]')).slice(0, 400),
+    details: ('[' + targetCalcKey + '] Заявка ' + reqId + ' (' + reqName + '): ' + summaryText + (shouldKeepSlotLocked ? ' [расчёт зафиксирован]' : ' [фиксация снята]')).slice(0, 400),
     author: isAutoApprove ? 'auto_approve' : 'admin',
   };
   const nextAuditJson = JSON.stringify([auditEntry, ...(Array.isArray(prevLog) ? prevLog : [])].slice(0, 50));
   const nextRevision = ((existingState && existingState.admin_revision) || 0) + 1;
+  const finalStatesJson = JSON.stringify(states);
 
   await db.batch([
     db.prepare(
-      "UPDATE licenses SET activated = ?, activated_at = ?, locked = ?, locked_at = ?, raw_cipher_preview = ?, cipher_snapshot = ?, basement_overrides = ?, last_app_id = COALESCE(NULLIF(last_app_id, ''), ?), enabled_calculations = ?, allowed_modules = ?, admin_revision = ?, updated_at = ? WHERE key_hash = ?"
+      "UPDATE licenses SET activated = ?, activated_at = ?, locked = ?, locked_at = ?, raw_cipher_preview = ?, cipher_snapshot = ?, basement_overrides = ?, calculation_states = ?, last_app_id = COALESCE(NULLIF(last_app_id, ''), ?), enabled_calculations = ?, allowed_modules = ?, admin_revision = ?, updated_at = ? WHERE key_hash = ?"
     ).bind(
       nextActivatedInt,
       nextActivatedAt,
@@ -916,6 +1169,7 @@ async function applyChangeRequestToLicenseRows(db, keyHash, reqObj, isAutoApprov
       nextPreview,
       finalSnapJson,
       finalBaseJson,
+      finalStatesJson,
       appId || null,
       finalCalcsJson,
       finalModsJson,
@@ -1088,49 +1342,100 @@ export default {
         const body = await request.json().catch(() => ({}));
         const now = new Date().toISOString();
 
-        // Запрещаем клиенту снимать уже выставленную фиксацию и перезаписывать уже зафиксированный снимок.
-        // При этом для единого ключа (UNI-...) допускаем первую запись второго раздела (например, подвала),
-        // если его снимок в D1 ещё пустой (null).
-        const nextLocked = existing.locked === 1 ? 1 : body.locked === true ? 1 : 0;
-        const nextActivated = existing.activated === 1 || body.activated === true || nextLocked === 1 ? 1 : existing.activated;
-        const nextActivatedAt = existing.activated_at || (nextActivated === 1 ? now : null);
-        const nextLockedAt = existing.locked_at || (nextLocked === 1 ? now : null);
-        const hasSavedCipherSnap = Boolean(existing.cipher_snapshot && String(existing.cipher_snapshot).trim() && String(existing.cipher_snapshot) !== 'null');
-        const hasSavedBasementOv = Boolean(existing.basement_overrides && String(existing.basement_overrides).trim() && String(existing.basement_overrides) !== 'null');
-        const hasSavedPreview = Boolean(existing.raw_cipher_preview && String(existing.raw_cipher_preview).trim());
-        const isFirstCipherSnapAfterBasement = !hasSavedCipherSnap && body.cipherSnapshot !== undefined && body.cipherSnapshot !== null;
-        const nextPreview =
-          existing.locked === 1 && hasSavedPreview && !isFirstCipherSnapAfterBasement
-            ? existing.raw_cipher_preview
-            : typeof body.rawCipherPreview === 'string' && body.rawCipherPreview.trim()
-            ? body.rawCipherPreview.trim().slice(0, 200)
-            : existing.raw_cipher_preview;
-        const nextCipherSnap =
-          existing.locked === 1 && hasSavedCipherSnap
-            ? existing.cipher_snapshot
-            : body.cipherSnapshot !== undefined
-            ? body.cipherSnapshot === null
-              ? null
-              : JSON.stringify(body.cipherSnapshot)
-            : existing.cipher_snapshot;
-        const nextBasementOv =
-          existing.locked === 1 && hasSavedBasementOv
-            ? existing.basement_overrides
-            : body.basementOverrides !== undefined
-            ? body.basementOverrides === null
-              ? null
-              : JSON.stringify(body.basementOverrides)
-            : existing.basement_overrides;
-
         const nextLastAppId =
           typeof body.lastAppId === 'string' && body.lastAppId.trim()
             ? body.lastAppId.trim().slice(0, 64)
             : existing.last_app_id || null;
 
+        const states = normalizeCalculationStatesWorker(
+          safeJsonParse(existing.calculation_states, null),
+          existing
+        );
+        const inferredApp =
+          typeof body.lastAppId === 'string' && body.lastAppId.trim()
+            ? body.lastAppId.trim()
+            : body.cipherSnapshot && 'boilerId' in body.cipherSnapshot
+            ? 'tgu'
+            : body.cipherSnapshot && 'fuelId' in body.cipherSnapshot
+            ? 'ecology'
+            : body.basementOverrides && 'economicsOverrides' in body.basementOverrides
+            ? 'ecology'
+            : 'thermophysics';
+        const targetCalcKey = resolveTargetCalcKeyWorker(
+          inferredApp,
+          body.scope || (body.basementOverrides !== undefined ? 'basement' : 'cipher'),
+          [],
+          body.calcKey
+        );
+        const isSecondarySlot = targetCalcKey === 'thermophysics_2' || targetCalcKey === 'ecology_2';
+        const prevSlot = states[targetCalcKey] || {
+          locked: false,
+          lockedAt: null,
+          rawCipherPreview: '',
+          snapshot: null,
+          updatedAt: null,
+          revision: 0,
+        };
+        const incomingSnap =
+          body.snapshot !== undefined
+            ? body.snapshot
+            : isSecondarySlot
+            ? body.basementOverrides
+            : body.cipherSnapshot;
+
+        const shouldUpdateSlot = Boolean(
+          body.calcKey || body.locked === true || incomingSnap !== undefined
+        );
+
+        let nextSlotLocked = prevSlot.locked;
+        if (shouldUpdateSlot) {
+          nextSlotLocked = prevSlot.locked ? true : body.locked === true;
+          const nextSlotSnap =
+            prevSlot.locked && prevSlot.snapshot && Object.keys(prevSlot.snapshot).length > 0
+              ? incomingSnap
+                ? preserveLockedSlotSnapshotWorker(targetCalcKey, prevSlot.snapshot, incomingSnap)
+                : prevSlot.snapshot
+              : incomingSnap !== undefined
+              ? incomingSnap
+              : prevSlot.snapshot;
+          const nextSlotPreview =
+            prevSlot.locked && prevSlot.rawCipherPreview
+              ? prevSlot.rawCipherPreview
+              : typeof body.rawCipherPreview === 'string' && body.rawCipherPreview.trim()
+              ? body.rawCipherPreview.trim().slice(0, 200)
+              : prevSlot.rawCipherPreview || '';
+          states[targetCalcKey] = {
+            locked: nextSlotLocked,
+            lockedAt: nextSlotLocked ? prevSlot.lockedAt || now : null,
+            rawCipherPreview: nextSlotPreview,
+            snapshot: nextSlotSnap && typeof nextSlotSnap === 'object' ? nextSlotSnap : null,
+            updatedAt: now,
+            revision: prevSlot.revision || 0,
+          };
+        }
+
+        const anySlotLocked = Object.values(states).some((s) => Boolean(s && s.locked));
+        const nextLocked = existing.locked === 1 || anySlotLocked || body.locked === true ? 1 : 0;
+        const nextActivated = existing.activated === 1 || body.activated === true || nextLocked === 1 ? 1 : existing.activated;
+        const nextActivatedAt = existing.activated_at || (nextActivated === 1 ? now : null);
+        const nextLockedAt = existing.locked_at || (nextLocked === 1 ? now : null);
+
+        const nextPreview =
+          (!isSecondarySlot && states[targetCalcKey] && states[targetCalcKey].rawCipherPreview) ||
+          existing.raw_cipher_preview ||
+          (typeof body.rawCipherPreview === 'string' ? body.rawCipherPreview.trim().slice(0, 200) : '');
+        const nextCipherSnap = !isSecondarySlot && states[targetCalcKey]
+          ? (states[targetCalcKey].snapshot ? JSON.stringify(states[targetCalcKey].snapshot) : existing.cipher_snapshot)
+          : existing.cipher_snapshot;
+        const nextBasementOv = isSecondarySlot && states[targetCalcKey]
+          ? (states[targetCalcKey].snapshot ? JSON.stringify(states[targetCalcKey].snapshot) : existing.basement_overrides)
+          : existing.basement_overrides;
+        const nextStatesJson = JSON.stringify(states);
+
         await env.DB.prepare(
           \`UPDATE licenses SET
             activated = ?, activated_at = ?, locked = ?, locked_at = ?,
-            raw_cipher_preview = ?, cipher_snapshot = ?, basement_overrides = ?, last_app_id = ?, updated_at = ?
+            raw_cipher_preview = ?, cipher_snapshot = ?, basement_overrides = ?, calculation_states = ?, last_app_id = ?, updated_at = ?
           WHERE key_hash = ?\`
         )
           .bind(
@@ -1141,6 +1446,7 @@ export default {
             nextPreview,
             nextCipherSnap,
             nextBasementOv,
+            nextStatesJson,
             nextLastAppId,
             now,
             keyHash
@@ -1360,10 +1666,10 @@ export default {
             env.DB.prepare(
               \`INSERT INTO licenses (
                 key_hash, scope, subject, pair_id, active, activated, activated_at, locked, locked_at,
-                raw_cipher_preview, cipher_snapshot, basement_overrides, is_master, master_apps,
+                raw_cipher_preview, cipher_snapshot, basement_overrides, calculation_states, is_master, master_apps,
                 enabled_calculations, allowed_modules, admin_revision, auto_approve_change_requests,
                 created_by, created_at, updated_at
-              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)\`
+              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)\`
             ).bind(
               keyHash,
               String(r.scope || 'cipher'),
@@ -1377,6 +1683,7 @@ export default {
               String(r.rawCipherPreview || '').slice(0, 200),
               r.cipherSnapshot ? JSON.stringify(r.cipherSnapshot) : null,
               r.basementOverrides ? JSON.stringify(r.basementOverrides) : null,
+              JSON.stringify(r.calculationStates && typeof r.calculationStates === 'object' ? r.calculationStates : {}),
               isMaster,
               JSON.stringify(masterApps),
               enabledCalculations,
@@ -1411,6 +1718,19 @@ export default {
             const autoApprove = r.autoApproveChangeRequests ? 1 : 0;
             const createdAt = r.createdAt || now;
             const updatedAt = r.updatedAt || now;
+            const normalizedImportStates = normalizeCalculationStatesWorker(
+              r.calculationStates,
+              {
+                locked: r.locked ? 1 : 0,
+                locked_at: r.lockedAt || null,
+                raw_cipher_preview: r.rawCipherPreview || '',
+                cipher_snapshot: r.cipherSnapshot ? JSON.stringify(r.cipherSnapshot) : null,
+                basement_overrides: r.basementOverrides ? JSON.stringify(r.basementOverrides) : null,
+                subject: r.subject || 'teplofiz',
+                last_app_id: r.lastAppId || null,
+                updated_at: updatedAt,
+              }
+            );
 
             stmts.push(
               env.DB.prepare(
@@ -1445,10 +1765,10 @@ export default {
               env.DB.prepare(
                 \`INSERT OR REPLACE INTO licenses (
                   key_hash, scope, subject, pair_id, active, activated, activated_at, locked, locked_at,
-                  raw_cipher_preview, cipher_snapshot, basement_overrides, is_master, master_apps,
+                  raw_cipher_preview, cipher_snapshot, basement_overrides, calculation_states, is_master, master_apps,
                   enabled_calculations, allowed_modules, admin_revision, auto_approve_change_requests,
                   created_by, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)\`
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)\`
               ).bind(
                 keyHash,
                 String(r.scope || 'cipher'),
@@ -1462,6 +1782,7 @@ export default {
                 String(r.rawCipherPreview || '').slice(0, 200),
                 r.cipherSnapshot ? JSON.stringify(r.cipherSnapshot) : null,
                 r.basementOverrides ? JSON.stringify(r.basementOverrides) : null,
+                JSON.stringify(normalizedImportStates),
                 isMaster,
                 JSON.stringify(masterApps),
                 enabledCalculations,
@@ -1567,34 +1888,87 @@ export default {
                 ? 1
                 : 0
               : existingMeta?.archived ?? 0;
+
+          let states = normalizeCalculationStatesWorker(
+            body.calculationStates !== undefined
+              ? body.calculationStates
+              : safeJsonParse(existingState?.calculation_states, null),
+            existingState
+          );
+
+          if (typeof body.calcKey === 'string' && body.calcKey.trim()) {
+            const cKey = body.calcKey.trim();
+            const isSec = cKey === 'thermophysics_2' || cKey === 'ecology_2';
+            const prevSlot = states[cKey] || {
+              locked: false,
+              lockedAt: null,
+              rawCipherPreview: '',
+              snapshot: null,
+              updatedAt: null,
+              revision: 0,
+            };
+            const slotSnap =
+              body.slotSnapshot !== undefined
+                ? body.slotSnapshot
+                : isSec
+                ? body.basementOverrides !== undefined
+                  ? body.basementOverrides
+                  : prevSlot.snapshot
+                : body.cipherSnapshot !== undefined
+                ? body.cipherSnapshot
+                : prevSlot.snapshot;
+            const slotLocked = typeof body.locked === 'boolean' ? body.locked : prevSlot.locked;
+            states[cKey] = {
+              locked: Boolean(slotLocked),
+              lockedAt: slotLocked ? (prevSlot.lockedAt || now) : null,
+              rawCipherPreview:
+                body.rawCipherPreview !== undefined
+                  ? String(body.rawCipherPreview || '').trim().slice(0, 200)
+                  : prevSlot.rawCipherPreview || '',
+              snapshot: slotSnap && typeof slotSnap === 'object' ? slotSnap : null,
+              updatedAt: now,
+              revision: (prevSlot.revision || 0) + 1,
+            };
+          } else if (typeof body.locked === 'boolean' && !body.calculationStates && Object.keys(states).length > 0) {
+            for (const k of Object.keys(states)) {
+              if (!states[k]) continue;
+              states[k] = {
+                ...states[k],
+                locked: body.locked,
+                lockedAt: body.locked ? (states[k].lockedAt || now) : null,
+                updatedAt: now,
+              };
+            }
+          }
+
+          const anySlotLocked = Object.values(states).some((s) => Boolean(s && s.locked));
           const nextLocked =
-            typeof body.locked === 'boolean'
+            typeof body.calcKey === 'string' || body.calculationStates !== undefined
+              ? anySlotLocked ? 1 : 0
+              : typeof body.locked === 'boolean'
               ? body.locked
                 ? 1
                 : 0
               : existingState?.locked ?? 0;
           const nextLockedAt =
-            typeof body.locked === 'boolean'
-              ? body.locked
-                ? now
-                : null
-              : existingState?.locked_at ?? null;
+            nextLocked === 1 ? existingState?.locked_at || now : null;
           const nextPreview =
-            body.rawCipherPreview !== undefined
+            body.rawCipherPreview !== undefined && typeof body.calcKey !== 'string'
               ? String(body.rawCipherPreview || '').trim().slice(0, 200)
               : existingState?.raw_cipher_preview || '';
           const nextCipherSnap =
-            body.cipherSnapshot !== undefined
+            body.cipherSnapshot !== undefined && typeof body.calcKey !== 'string'
               ? body.cipherSnapshot === null
                 ? null
                 : JSON.stringify(body.cipherSnapshot)
               : existingState?.cipher_snapshot ?? null;
           const nextBasementOv =
-            body.basementOverrides !== undefined
+            body.basementOverrides !== undefined && typeof body.calcKey !== 'string'
               ? body.basementOverrides === null
                 ? null
                 : JSON.stringify(body.basementOverrides)
               : existingState?.basement_overrides ?? null;
+          const nextStatesJson = JSON.stringify(states);
           const nextAuditJson =
             body.auditLog !== undefined
               ? JSON.stringify(Array.isArray(body.auditLog) ? body.auditLog.slice(0, 50) : [])
@@ -1618,7 +1992,7 @@ export default {
               ? body.lastAppId.trim().slice(0, 64) || null
               : existingState?.last_app_id ?? null;
           const nextAdminActivated =
-            existingState?.activated === 1 || nextLocked === 1 || nextCipherSnap !== null || nextBasementOv !== null
+            existingState?.activated === 1 || nextLocked === 1 || nextCipherSnap !== null || nextBasementOv !== null || Object.keys(states).length > 0
               ? 1
               : existingState?.activated ?? 0;
           const nextAdminActivatedAt =
@@ -1652,7 +2026,7 @@ export default {
             env.DB.prepare(
               \`UPDATE licenses SET
                 active = ?, activated = ?, activated_at = ?, locked = ?, locked_at = ?, raw_cipher_preview = ?,
-                cipher_snapshot = ?, basement_overrides = ?, last_app_id = ?,
+                cipher_snapshot = ?, basement_overrides = ?, calculation_states = ?, last_app_id = ?,
                 enabled_calculations = ?, allowed_modules = ?,
                 master_apps = ?, is_master = ?,
                 auto_approve_change_requests = ?, admin_revision = ?, updated_at = ?
@@ -1666,6 +2040,7 @@ export default {
               nextPreview,
               nextCipherSnap,
               nextBasementOv,
+              nextStatesJson,
               nextLastAppId,
               nextCalcsJson,
               nextModsJson,

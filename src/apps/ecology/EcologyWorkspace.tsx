@@ -26,7 +26,6 @@ import { CalculationOverridesEditor } from './components/CalculationOverridesEdi
 import { MaterialsCatalogModal } from './components/MaterialsCatalogModal';
 import { InstructionModal } from './components/InstructionModal';
 import { NormativeWarningBanner } from './components/NormativeWarningBanner';
-import { LicenseModal } from '../../components/LicenseModal';
 import { ChangeRequestModal } from '../../components/ChangeRequestModal';
 import {
   DecodedCipher,
@@ -34,6 +33,7 @@ import {
   EcologyEconomicsOverrides,
   PDF_REFERENCE_CIPHER,
   formatCipherString,
+  parseTaskCipher,
 } from './logic/decodeCipher';
 import { calculateCoursework } from './logic/calculations';
 import { exportCourseworkToExcel } from './export/excelExport';
@@ -41,7 +41,6 @@ import { exportCourseworkToWord } from './export/wordExport';
 import { exportReportToPdf } from './export/pdfExport';
 import { saveProject } from './db/projectsDb';
 import {
-  ActivationResult,
   LicenseScope,
   LicenseStatus,
   ManagedLicenseRecord,
@@ -111,6 +110,7 @@ export interface EcologyWorkspaceProps {
   onAdminInspectSaved?: (license: ManagedLicenseRecord) => void;
   instructionOpenSignal?: number;
   onSecretAdminTrigger?: () => void;
+  onBackToLauncher?: () => void;
 }
 
 interface AdminEditState {
@@ -161,6 +161,88 @@ function cloneDecodedCipher(source: DecodedCipher): DecodedCipher {
   }
 }
 
+function normalizeRemoteEconomicsOverrides(
+  raw: Record<string, unknown> | null | undefined,
+  fallback?: Partial<CalculationOverrides>
+): Partial<CalculationOverrides> {
+  if (!raw || typeof raw !== 'object') return fallback || {};
+  const base = extractEconomicsOverrides(raw as Partial<CalculationOverrides>);
+  const rawEcon: Record<string, unknown> =
+    raw.economicsOverrides && typeof raw.economicsOverrides === 'object'
+      ? { ...(raw.economicsOverrides as Record<string, unknown>) }
+      : { ...(base.economicsOverrides || {}) };
+
+  const numKeys = [
+    'gamma',
+    'delta',
+    'electricityPrice',
+    'kFanReserve',
+    'amortizationRate',
+    'repairRate',
+    'normEfficiency',
+    'penaltyMultiplier',
+    'fSolid',
+    'fGas',
+    'fDamageOverride',
+    'collectorEtaAsh',
+    'collectorEtaSO2',
+    'collectorDeltaP',
+    'collectorCapitalCost',
+  ];
+  for (const k of numKeys) {
+    const val = raw[k];
+    if (typeof val === 'number' && Number.isFinite(val)) {
+      rawEcon[k] = val;
+    } else if (typeof val === 'string' && val.trim()) {
+      const n = Number(val.replace(',', '.'));
+      if (Number.isFinite(n)) rawEcon[k] = n;
+    }
+  }
+  if (typeof raw.zoneId === 'string' && raw.zoneId.trim()) {
+    rawEcon.zoneId = raw.zoneId.trim();
+  }
+  if (raw.currencyUnit === 'BYN' || raw.currencyUnit === 'u.e.') {
+    rawEcon.currencyUnit = raw.currencyUnit;
+  }
+  return Object.keys(rawEcon).length > 0
+    ? { economicsOverrides: rawEcon as EcologyEconomicsOverrides }
+    : {};
+}
+
+function resolveRemoteEcologyCipher(
+  snap: Partial<DecodedCipher>,
+  currentCipher: DecodedCipher
+): DecodedCipher {
+  const trimmedRaw = typeof snap.rawCipher === 'string' ? snap.rawCipher.trim() : '';
+  const rawChanged = Boolean(trimmedRaw && trimmedRaw !== (currentCipher.rawCipher || '').trim());
+  const needsParse = Boolean(trimmedRaw && (!snap.cityCode || !snap.wallCode || rawChanged));
+  const parsed = needsParse ? parseTaskCipher(trimmedRaw) : {};
+  const cleanSnap: Partial<DecodedCipher> = {};
+  for (const [k, v] of Object.entries(snap)) {
+    if (v !== undefined) {
+      (cleanSnap as Record<string, unknown>)[k] = v;
+    }
+  }
+  const preservedEcon = extractEconomicsOverrides(currentCipher.overrides);
+  const mergedOverrides = mergeEconomicsOverrides(
+    {
+      ...(currentCipher.overrides || {}),
+      ...(rawChanged ? cleanSnap.overrides || {} : parsed.overrides || {}),
+      ...(rawChanged ? parsed.overrides || {} : cleanSnap.overrides || {}),
+    } as CalculationOverrides,
+    preservedEcon
+  );
+  const merged: DecodedCipher = {
+    ...PDF_REFERENCE_CIPHER,
+    ...currentCipher,
+    ...(rawChanged ? cleanSnap : parsed),
+    ...(rawChanged ? parsed : cleanSnap),
+    overrides: mergedOverrides,
+  };
+  merged.rawCipher = formatCipherString(merged) || trimmedRaw || merged.rawCipher;
+  return merged;
+}
+
 function loadInitialCipher(): DecodedCipher {
   if (isMasterLicenseActive()) {
     return PDF_REFERENCE_CIPHER;
@@ -168,17 +250,18 @@ function loadInitialCipher(): DecodedCipher {
   const status = getLicenseStatus();
   let initial: DecodedCipher = PDF_REFERENCE_CIPHER;
   if (status.cipher && isCalculationLocked('cipher')) {
-    const snap = getLockedSnapshot<DecodedCipher>('cipher');
-    if (snap && snap.cityCode && snap.wallCode) {
-      initial = snap;
+    const snap = getLockedSnapshot<Partial<DecodedCipher>>('cipher');
+    if (snap && (snap.cityCode || snap.rawCipher)) {
+      initial = resolveRemoteEcologyCipher(snap, initial);
     }
   }
   if (status.basement && isCalculationLocked('basement')) {
-    const bSnap = getLockedSnapshot<Partial<CalculationOverrides>>('basement');
+    const bSnap = getLockedSnapshot<Record<string, unknown>>('basement');
     if (bSnap) {
+      const normalizedE = normalizeRemoteEconomicsOverrides(bSnap);
       initial = {
         ...initial,
-        overrides: mergeEconomicsOverrides(initial.overrides, bSnap),
+        overrides: mergeEconomicsOverrides(initial.overrides, normalizedE),
       };
     }
   }
@@ -191,6 +274,7 @@ export const EcologyWorkspace: React.FC<EcologyWorkspaceProps> = ({
   onAdminInspectSaved,
   instructionOpenSignal = 0,
   onSecretAdminTrigger,
+  onBackToLauncher,
 }) => {
   const [showCfAdminPrompt, setShowCfAdminPrompt] = useState(false);
   const [cfAdminPromptPw, setCfAdminPromptPw] = useState('');
@@ -221,8 +305,6 @@ export const EcologyWorkspace: React.FC<EcologyWorkspaceProps> = ({
   const [passwordModalTarget, setPasswordModalTarget] = useState<ExportPasswordTarget | null>(null);
   const [isMaterialsCatalogOpen, setIsMaterialsCatalogOpen] = useState<boolean>(false);
   const [isOverridesEditorOpen, setIsOverridesEditorOpen] = useState<boolean>(false);
-  const [isLicenseModalOpen, setIsLicenseModalOpen] = useState<boolean>(false);
-  const [licenseModalScope, setLicenseModalScope] = useState<LicenseScope>('cipher');
   const [isChangeRequestModalOpen, setIsChangeRequestModalOpen] = useState<boolean>(false);
   const [changeRequestScope, setChangeRequestScope] = useState<LicenseScope>('cipher');
   const [isInstructionModalOpen, setIsInstructionModalOpen] = useState<boolean>(false);
@@ -235,11 +317,12 @@ export const EcologyWorkspace: React.FC<EcologyWorkspaceProps> = ({
   const toastTimerRef = useRef<number | null>(null);
   const isApplyingRemoteRef = useRef<boolean>(false);
   const isAdminEditModeRef = useRef<boolean>(false);
-  const pendingProjectEconRef = useRef<Partial<CalculationOverrides> | null>(null);
   const lastInspectKeyRef = useRef<string | null>(null);
   const prevSignalRef = useRef<number>(instructionOpenSignal);
+  const cipherRef = useRef<DecodedCipher>(cipher);
 
   isAdminEditModeRef.current = adminEditState !== null;
+  cipherRef.current = cipher;
 
   const showToast = useCallback((msg: string) => {
     setToastMessage(msg);
@@ -276,25 +359,37 @@ export const EcologyWorkspace: React.FC<EcologyWorkspaceProps> = ({
     lastInspectKeyRef.current = inspectSignature;
 
     const rec = adminInspectTarget.license;
-    const rawSnap = rec.cipherSnapshot as Partial<DecodedCipher> | null | undefined;
+    const slotEco1 = rec.calculationStates?.ecology_1;
+    const slotEco2 = rec.calculationStates?.ecology_2;
+    const rawSnap = (slotEco1?.snapshot ?? rec.cipherSnapshot) as Partial<DecodedCipher> | null | undefined;
     const baseCipher: DecodedCipher =
-      rawSnap && rawSnap.cityCode && rawSnap.wallCode
-        ? cloneDecodedCipher(rawSnap as DecodedCipher)
+      rawSnap && (rawSnap.cityCode || rawSnap.rawCipher)
+        ? resolveRemoteEcologyCipher(rawSnap, cloneDecodedCipher(PDF_REFERENCE_CIPHER))
         : cloneDecodedCipher(PDF_REFERENCE_CIPHER);
 
-    const eOv =
-      rec.basementOverrides && Object.keys(rec.basementOverrides).length > 0
-        ? (rec.basementOverrides as Partial<CalculationOverrides>)
-        : extractEconomicsOverrides(baseCipher.overrides);
+    const rawEconSnap =
+      slotEco2?.snapshot && Object.keys(slotEco2.snapshot).length > 0
+        ? slotEco2.snapshot
+        : rec.basementOverrides && Object.keys(rec.basementOverrides).length > 0
+        ? rec.basementOverrides
+        : null;
+    const eOv = rawEconSnap
+      ? normalizeRemoteEconomicsOverrides(rawEconSnap)
+      : extractEconomicsOverrides(baseCipher.overrides);
 
     const merged: DecodedCipher = {
       ...baseCipher,
       overrides: mergeEconomicsOverrides(baseCipher.overrides, eOv),
     };
 
+    const targetSlotLocked =
+      adminInspectTarget.initialSection === 'economics'
+        ? Boolean(slotEco2 ? slotEco2.locked : rec.locked)
+        : Boolean(slotEco1 ? slotEco1.locked : rec.locked);
+
     setAdminEditState((prev) => ({
       target: adminInspectTarget,
-      keepLocked: Boolean(rec.locked),
+      keepLocked: targetSlotLocked,
       saving: false,
       prevCipher: prev ? prev.prevCipher : cipher,
       prevDraftCipher: prev ? prev.prevDraftCipher : draftCipher,
@@ -314,7 +409,7 @@ export const EcologyWorkspace: React.FC<EcologyWorkspaceProps> = ({
   }, [adminInspectTarget, cipher, draftCipher, economicsDraftOverrides, isBasementLocked, isCipherLocked, showToast]);
 
   useEffect(() => {
-    const unsubscribe = subscribeLicenseChanges(() => {
+    const syncLocal = () => {
       const nextMaster = isMasterLicenseActive();
       const nextStatus = getLicenseStatus();
       const nextCipherHash = getActiveKeyHash('cipher');
@@ -327,40 +422,64 @@ export const EcologyWorkspace: React.FC<EcologyWorkspaceProps> = ({
       setCipherKeyHash(nextCipherHash);
       setBasementKeyHash(nextBasementHash);
 
+      if (!isAdminEditModeRef.current && !nextMaster) {
+        if (nextStatus.cipher && nextCipherLocked) {
+          const snap = getLockedSnapshot<Partial<DecodedCipher>>('cipher');
+          if (snap && (snap.cityCode || snap.rawCipher)) {
+            const resolved = resolveRemoteEcologyCipher(snap, cipherRef.current);
+            if (JSON.stringify(resolved) !== JSON.stringify(cipherRef.current)) {
+              setCipher(resolved);
+              setDraftCipher(resolved);
+            }
+          }
+        }
+        if (nextStatus.basement && nextBasementLocked) {
+          const eSnap = getLockedSnapshot<Record<string, unknown>>('basement');
+          if (eSnap && Object.keys(eSnap).length > 0) {
+            const normalizedE = normalizeRemoteEconomicsOverrides(eSnap);
+            const curE = extractEconomicsOverrides(cipherRef.current.overrides);
+            if (JSON.stringify(normalizedE) !== JSON.stringify(curE)) {
+              setCipher((cur) => ({
+                ...cur,
+                overrides: mergeEconomicsOverrides(cur.overrides, normalizedE),
+              }));
+              setEconomicsDraftOverrides(normalizedE);
+            }
+          }
+        }
+      }
+
       setLicenseStatus((prev) => {
         if (!isAdminEditModeRef.current && prev.cipher && !nextStatus.cipher) {
-          setCipher((cur) => {
-            const preservedEcon = nextStatus.basement
-              ? extractEconomicsOverrides(cur.overrides)
-              : {};
-            const reset: DecodedCipher = {
-              ...PDF_REFERENCE_CIPHER,
-              overrides: mergeEconomicsOverrides(PDF_REFERENCE_CIPHER.overrides, preservedEcon),
-            };
-            setDraftCipher(reset);
-            return reset;
-          });
+          const preservedEcon = nextStatus.basement
+            ? extractEconomicsOverrides(cipherRef.current.overrides)
+            : {};
+          const reset: DecodedCipher = {
+            ...PDF_REFERENCE_CIPHER,
+            overrides: mergeEconomicsOverrides(PDF_REFERENCE_CIPHER.overrides, preservedEcon),
+          };
+          setCipher(reset);
+          setDraftCipher(reset);
         }
         if (!isAdminEditModeRef.current && prev.basement && !nextStatus.basement) {
-          setCipher((cur) => {
-            const cleaned: DecodedCipher = {
-              ...cur,
-              overrides: stripEconomicsOverrides(cur.overrides),
-            };
-            setEconomicsDraftOverrides(extractEconomicsOverrides(cleaned.overrides));
-            return cleaned;
-          });
+          const cleaned: DecodedCipher = {
+            ...cipherRef.current,
+            overrides: stripEconomicsOverrides(cipherRef.current.overrides),
+          };
+          setCipher(cleaned);
+          setEconomicsDraftOverrides(extractEconomicsOverrides(cleaned.overrides));
         }
         return nextStatus;
       });
 
       setIsCipherLocked(nextCipherLocked);
       setIsBasementLocked(nextBasementLocked);
-    });
-    return unsubscribe;
+    };
+    syncLocal();
+    return subscribeLicenseChanges(syncLocal);
   }, []);
 
-  // Облачная синхронизация активного ключа 'cipher' через Cloudflare D1
+  // Облачная синхронизация слота ecology_1 ('cipher') через Cloudflare D1
   useEffect(() => {
     if (!licenseStatus.cipher || !cipherKeyHash) return;
     return subscribeToActiveLicenseCloud('cipher', cipherKeyHash, {
@@ -383,21 +502,15 @@ export const EcologyWorkspace: React.FC<EcologyWorkspaceProps> = ({
         isApplyingRemoteRef.current = true;
         try {
           const snap = payload.cipherSnapshot as Partial<DecodedCipher> | null | undefined;
-          if (snap && snap.cityCode && snap.wallCode) {
-            setCipher((cur) => {
-              const preservedEcon = extractEconomicsOverrides(cur.overrides);
-              const merged: DecodedCipher = {
-                ...(snap as DecodedCipher),
-                overrides: mergeEconomicsOverrides(snap.overrides, preservedEcon),
-              };
-              setDraftCipher(merged);
-              if (payload.locked) {
-                lockCalculation('cipher', merged, payload.rawCipherPreview || merged.rawCipher);
-              } else {
-                clearCalculationLock('cipher');
-              }
-              return merged;
-            });
+          if (snap && (snap.cityCode || snap.wallCode || snap.rawCipher)) {
+            const merged = resolveRemoteEcologyCipher(snap, cipherRef.current);
+            setCipher(merged);
+            setDraftCipher(merged);
+            if (payload.locked) {
+              lockCalculation('cipher', merged, payload.rawCipherPreview || merged.rawCipher);
+            } else {
+              clearCalculationLock('cipher');
+            }
           } else if (!payload.locked) {
             clearCalculationLock('cipher');
           }
@@ -405,7 +518,7 @@ export const EcologyWorkspace: React.FC<EcologyWorkspaceProps> = ({
           if (isAdminPush) {
             showToast(
               payload.locked
-                ? 'Параметры варианта обновлены администратором!'
+                ? 'Шифр Экологии обновлён, расчёт пересчитан и зафиксирован!'
                 : 'Администратор снял фиксацию варианта — можно выбрать новый шифр.'
             );
           }
@@ -416,7 +529,7 @@ export const EcologyWorkspace: React.FC<EcologyWorkspaceProps> = ({
     });
   }, [licenseStatus.cipher, cipherKeyHash, showToast]);
 
-  // Облачная синхронизация активного ключа 'basement' (разделы 6–7 Экономика)
+  // Облачная синхронизация слота ecology_2 ('basement', разделы 6–7 Экономика)
   useEffect(() => {
     if (!licenseStatus.basement || !basementKeyHash) return;
     return subscribeToActiveLicenseCloud('basement', basementKeyHash, {
@@ -439,12 +552,19 @@ export const EcologyWorkspace: React.FC<EcologyWorkspaceProps> = ({
         isApplyingRemoteRef.current = true;
         try {
           if (payload.basementOverrides) {
-            const eOv = payload.basementOverrides as Partial<CalculationOverrides>;
-            setCipher((cur) => ({
-              ...cur,
-              overrides: mergeEconomicsOverrides(cur.overrides, eOv),
-            }));
+            const eOv = normalizeRemoteEconomicsOverrides(payload.basementOverrides);
+            const updatedCipher: DecodedCipher = {
+              ...cipherRef.current,
+              overrides: mergeEconomicsOverrides(cipherRef.current.overrides, eOv),
+            };
+            setCipher(updatedCipher);
             setEconomicsDraftOverrides(eOv);
+            if (!isCipherLocked) {
+              setDraftCipher((prev) => ({
+                ...prev,
+                overrides: mergeEconomicsOverrides(prev.overrides, eOv),
+              }));
+            }
             if (payload.locked) {
               lockCalculation(
                 'basement',
@@ -461,7 +581,7 @@ export const EcologyWorkspace: React.FC<EcologyWorkspaceProps> = ({
           if (isAdminPush) {
             showToast(
               payload.locked
-                ? 'Параметры разделов 6–7 (экономика) обновлены администратором!'
+                ? 'Параметры экономики (разд. 6–7) обновлены, расчёт пересчитан и зафиксирован!'
                 : 'Администратор снял фиксацию экономического раздела.'
             );
           }
@@ -470,7 +590,7 @@ export const EcologyWorkspace: React.FC<EcologyWorkspaceProps> = ({
         }
       },
     });
-  }, [licenseStatus.basement, basementKeyHash, showToast]);
+  }, [licenseStatus.basement, basementKeyHash, isCipherLocked, showToast]);
 
   const isAdminEditMode = adminEditState !== null;
   const isUnrestricted = isAdminEditMode || isMasterMode;
@@ -505,30 +625,71 @@ export const EcologyWorkspace: React.FC<EcologyWorkspaceProps> = ({
 
     setAdminEditState((prev) => (prev ? { ...prev, saving: true } : null));
     try {
+      const nowIso = new Date().toISOString();
       const normalizedRaw = formatCipherString(cipher) || cipher.rawCipher;
+      const cipherWithoutEcon: DecodedCipher = {
+        ...cipher,
+        rawCipher: normalizedRaw,
+        overrides: stripEconomicsOverrides(cipher.overrides),
+      };
       const cipherToSave: DecodedCipher = {
         ...cipher,
         rawCipher: normalizedRaw,
       };
       const econToSave = extractEconomicsOverrides(cipherToSave.overrides);
+      const econPreview = formatBasementPreview(econToSave as Record<string, unknown>);
+      const editingEconomics = target.initialSection === 'economics';
+      const targetCalcKey = editingEconomics ? 'ecology_2' : 'ecology_1';
+
+      const prevStates = target.license.calculationStates || {};
+      const nextCalcStates = {
+        ...prevStates,
+        ecology_1: {
+          locked: editingEconomics ? Boolean(prevStates.ecology_1?.locked) : keepLocked,
+          lockedAt: (editingEconomics ? Boolean(prevStates.ecology_1?.locked) : keepLocked)
+            ? prevStates.ecology_1?.lockedAt || nowIso
+            : null,
+          rawCipherPreview: normalizedRaw,
+          snapshot: cipherWithoutEcon as unknown as Record<string, unknown>,
+          updatedAt: nowIso,
+          revision: (prevStates.ecology_1?.revision ?? 0) + (editingEconomics ? 0 : 1),
+        },
+        ecology_2: {
+          locked: editingEconomics ? keepLocked : Boolean(prevStates.ecology_2?.locked),
+          lockedAt: (editingEconomics ? keepLocked : Boolean(prevStates.ecology_2?.locked))
+            ? prevStates.ecology_2?.lockedAt || nowIso
+            : null,
+          rawCipherPreview: econPreview,
+          snapshot: econToSave as unknown as Record<string, unknown>,
+          updatedAt: nowIso,
+          revision: (prevStates.ecology_2?.revision ?? 0) + (editingEconomics ? 1 : 0),
+        },
+      };
+
+      const anyLocked = Object.values(nextCalcStates).some((s) => Boolean(s?.locked));
+      const targetPreview = editingEconomics ? econPreview : normalizedRaw;
+      const targetSnapshot = editingEconomics
+        ? (econToSave as unknown as Record<string, unknown>)
+        : (cipherWithoutEcon as unknown as Record<string, unknown>);
 
       if (isCloud) {
         await updateLicenseCalculationParamsCloudflare(target.license.keyHash, {
-          rawCipherPreview: normalizedRaw,
-          cipherSnapshot: cipherToSave as unknown as Record<string, unknown>,
-          basementOverrides: econToSave as unknown as Record<string, unknown>,
+          calcKey: targetCalcKey,
+          rawCipherPreview: targetPreview,
+          slotSnapshot: targetSnapshot,
+          calculationStates: nextCalcStates,
           lastAppId: 'ecology',
           locked: keepLocked,
           actionLabel: 'Обновление расчёта Экологии из ЕЦУЛ',
-          details: `Шифр: ${normalizedRaw}; экономика: ${formatBasementPreview(
-            econToSave as Record<string, unknown>
-          )}`,
+          details: `Шифр: ${normalizedRaw}; экономика: ${econPreview}`,
           existingAuditLog: target.license.auditLog,
         });
       } else {
         updateLocalLicenseCalculationParams(target.license.keyHash, {
-          rawCipherPreview: normalizedRaw,
-          cipherSnapshot: cipherToSave as unknown as Record<string, unknown>,
+          calcKey: targetCalcKey,
+          rawCipherPreview: targetPreview,
+          calculationStates: nextCalcStates,
+          cipherSnapshot: cipherWithoutEcon as unknown as Record<string, unknown>,
           basementOverrides: econToSave as unknown as Record<string, unknown>,
           locked: keepLocked,
           actionLabel: 'Обновление расчёта Экологии',
@@ -541,11 +702,23 @@ export const EcologyWorkspace: React.FC<EcologyWorkspaceProps> = ({
         activeC === target.license.keyHash || activeB === target.license.keyHash;
 
       if (editedActive) {
+        const eco1Locked = Boolean(nextCalcStates.ecology_1.locked);
+        const eco2Locked = Boolean(nextCalcStates.ecology_2.locked);
         setCipher(cipherToSave);
         setDraftCipher(cipherToSave);
         setEconomicsDraftOverrides(econToSave);
-        setIsCipherLocked(keepLocked);
-        setIsBasementLocked(keepLocked);
+        setIsCipherLocked(eco1Locked);
+        setIsBasementLocked(eco2Locked);
+        if (eco1Locked) {
+          lockCalculation('cipher', cipherWithoutEcon, normalizedRaw);
+        } else {
+          clearCalculationLock('cipher');
+        }
+        if (eco2Locked) {
+          lockCalculation('basement', econToSave, econPreview);
+        } else {
+          clearCalculationLock('basement');
+        }
       } else {
         setCipher(adminEditState.prevCipher);
         setDraftCipher(adminEditState.prevDraftCipher);
@@ -556,13 +729,12 @@ export const EcologyWorkspace: React.FC<EcologyWorkspaceProps> = ({
 
       const updatedRecord: ManagedLicenseRecord = {
         ...target.license,
-        locked: keepLocked,
+        locked: anyLocked,
         rawCipherPreview: normalizedRaw,
-        cipherSnapshot: cipherToSave as unknown as Record<string, unknown>,
-        basementOverrides: econToSave as unknown as Record<string, unknown>,
+        calculationStates: nextCalcStates,
         lastAppId: 'ecology',
         adminRevision: (target.license.adminRevision || 0) + 1,
-        updatedAt: new Date().toISOString(),
+        updatedAt: nowIso,
       };
 
       setAdminEditState(null);
@@ -592,23 +764,16 @@ export const EcologyWorkspace: React.FC<EcologyWorkspaceProps> = ({
 
   const requireCipherLicense = (message?: string) => {
     showToast(
-      message || 'Для изменения параметров варианта или ввода шифра требуется ключ активации.'
+      message ||
+        'Для изменения параметров варианта или ввода шифра перейдите на главный экран (кнопка «Главный экран») и активируйте ключ.'
     );
-    setLicenseModalScope('cipher');
-    setIsLicenseModalOpen(true);
   };
 
   const requireBasementLicense = (message?: string) => {
     showToast(
-      message || 'Для редактирования экономического обоснования (разделы 6–7) требуется доступ к экономике.'
+      message ||
+        'Для редактирования экономики (разделы 6–7) перейдите на главный экран (кнопка «Главный экран») и активируйте ключ с доступом к экономике.'
     );
-    setLicenseModalScope('basement');
-    setIsLicenseModalOpen(true);
-  };
-
-  const openLicenseModal = (scope: LicenseScope = 'cipher') => {
-    setLicenseModalScope(scope);
-    setIsLicenseModalOpen(true);
   };
 
   const handleCipherChange = (newCipher: DecodedCipher) => {
@@ -763,7 +928,6 @@ export const EcologyWorkspace: React.FC<EcologyWorkspaceProps> = ({
       setCipher(nextCipher);
       setDraftCipher(nextCipher);
       setIsBasementLocked(false);
-      pendingProjectEconRef.current = null;
       confetti({ particleCount: 40, spread: 55, origin: { y: 0.25 } });
       showToast('Расчёт разделов 6–7 выполнен! Мастер-лицензия: без фиксации.');
       return;
@@ -783,16 +947,14 @@ export const EcologyWorkspace: React.FC<EcologyWorkspaceProps> = ({
     const preview = formatBasementPreview(economicsDraftOverrides as Record<string, unknown>);
     setCipher(nextCipher);
     if (isCipherLocked) {
-      setDraftCipher(nextCipher);
+      setDraftCipher((prev) => ({
+        ...prev,
+        overrides: mergeEconomicsOverrides(prev.overrides, economicsDraftOverrides),
+      }));
     }
     setIsBasementLocked(true);
-    pendingProjectEconRef.current = null;
     lockCalculation('basement', economicsDraftOverrides, preview);
     void syncLockToCloud('basement', economicsDraftOverrides, preview, true);
-    if (isCipherLocked) {
-      lockCalculation('cipher', nextCipher, nextCipher.rawCipher);
-      void syncLockToCloud('cipher', nextCipher, nextCipher.rawCipher, false);
-    }
     confetti({ particleCount: 40, spread: 55, origin: { y: 0.25 } });
     showToast('Расчёт разделов 6–7 выполнен! Коэффициенты территории зафиксированы.');
   };
@@ -879,126 +1041,22 @@ export const EcologyWorkspace: React.FC<EcologyWorkspaceProps> = ({
       const eOvPatch: Partial<CalculationOverrides> =
         Object.keys(nextEcon).length > 0 ? { economicsOverrides: nextEcon } : {};
       setEconomicsDraftOverrides(eOvPatch);
-      setCipher((cur) => {
-        const next: DecodedCipher = {
-          ...cur,
-          overrides: mergeEconomicsOverrides(cur.overrides, eOvPatch),
-        };
-        if (!isUnrestricted && licenseStatus.basement && isBasementLocked) {
-          const preview = formatBasementPreview(eOvPatch as Record<string, unknown>);
-          lockCalculation('basement', eOvPatch, preview);
-          void syncLockToCloud('basement', eOvPatch, preview, false);
-        }
-        if (!isUnrestricted && licenseStatus.cipher && isCipherLocked) {
-          lockCalculation('cipher', next, next.rawCipher);
-          void syncLockToCloud('cipher', next, next.rawCipher, false);
-        }
-        return next;
-      });
+      setCipher((cur) => ({
+        ...cur,
+        overrides: mergeEconomicsOverrides(cur.overrides, eOvPatch),
+      }));
+      if (!isUnrestricted && licenseStatus.basement && isBasementLocked) {
+        const preview = formatBasementPreview(eOvPatch as Record<string, unknown>);
+        lockCalculation('basement', eOvPatch, preview);
+        void syncLockToCloud('basement', eOvPatch, preview, false);
+      }
       setDraftCipher((prev) => ({
         ...prev,
         overrides: mergeEconomicsOverrides(prev.overrides, eOvPatch),
       }));
     },
-    [isBasementLocked, isCipherLocked, isUnrestricted, licenseStatus.basement, licenseStatus.cipher]
+    [isBasementLocked, isUnrestricted, licenseStatus.basement]
   );
-
-  const handleLicenseActivated = (scope: LicenseScope, result: ActivationResult) => {
-    const nextMaster = isMasterLicenseActive() || Boolean(result.isMaster);
-    const nextStatus = getLicenseStatus();
-    setIsMasterMode(nextMaster);
-    setLicenseStatus(nextStatus);
-    setCipherKeyHash(getActiveKeyHash('cipher'));
-    setBasementKeyHash(getActiveKeyHash('basement'));
-
-    if (nextMaster) {
-      setIsCipherLocked(false);
-      setIsBasementLocked(false);
-      if (pendingProjectEconRef.current) {
-        const pendingOv = pendingProjectEconRef.current;
-        pendingProjectEconRef.current = null;
-        setCipher((cur) => {
-          const updated: DecodedCipher = {
-            ...cur,
-            overrides: mergeEconomicsOverrides(cur.overrides, pendingOv),
-          };
-          setDraftCipher(updated);
-          return updated;
-        });
-        setEconomicsDraftOverrides(pendingOv);
-      }
-      confetti({ particleCount: 70, spread: 80, origin: { y: 0.2 } });
-      showToast(
-        'Мастер-лицензия активирована! Полный доступ ко всем разделам, параметрам, Word и Excel без ограничений.'
-      );
-      return;
-    }
-
-    const lockState = getLockedStateForSubject('ecology');
-    const cSnap = (result.cipherSnapshot || lockState.cipherSnapshot) as
-      | Partial<DecodedCipher>
-      | null
-      | undefined;
-    const eSnap = (result.basementOverrides || lockState.basementOverrides) as
-      | Partial<CalculationOverrides>
-      | null
-      | undefined;
-
-    if (cSnap && cSnap.cityCode && cSnap.wallCode) {
-      setCipher((cur) => {
-        const preservedEcon =
-          eSnap && Object.keys(eSnap).length > 0
-            ? eSnap
-            : nextStatus.basement
-            ? extractEconomicsOverrides(cur.overrides)
-            : {};
-        const restored: DecodedCipher = {
-          ...(cSnap as DecodedCipher),
-          overrides: mergeEconomicsOverrides(cSnap.overrides, preservedEcon),
-        };
-        setDraftCipher(restored);
-        return restored;
-      });
-    }
-
-    let appliedPendingEcon = false;
-    if (eSnap && Object.keys(eSnap).length > 0) {
-      setCipher((cur) => ({
-        ...cur,
-        overrides: mergeEconomicsOverrides(cur.overrides, eSnap),
-      }));
-      setEconomicsDraftOverrides(eSnap);
-      pendingProjectEconRef.current = null;
-    } else if (!lockState.basementLocked && pendingProjectEconRef.current) {
-      setEconomicsDraftOverrides(pendingProjectEconRef.current);
-      pendingProjectEconRef.current = null;
-      appliedPendingEcon = true;
-    }
-
-    setIsCipherLocked(lockState.cipherLocked);
-    setIsBasementLocked(lockState.basementLocked);
-
-    confetti({ particleCount: 60, spread: 70, origin: { y: 0.2 } });
-    const wordNote = isWordExportLicensed(nextStatus)
-      ? ' Доступ к отчёту Word (.docx) открыт!'
-      : '';
-    if (result.restored && result.locked) {
-      showToast(
-        (scope === 'basement'
-          ? 'Ключ экономики активирован! Восстановлены ранее зафиксированные параметры.'
-          : 'Ключ активирован! Восстановлен ранее зафиксированный вариант.') + wordNote
-      );
-    } else {
-      showToast(
-        (scope === 'cipher'
-          ? 'Ключ варианта активирован! Настройте параметры котельной и нажмите «Рассчитать».'
-          : appliedPendingEcon
-          ? 'Ключ экономики активирован! Параметры из проекта подставлены.'
-          : 'Ключ экономики (разделы 6–7) активирован! Задайте параметры и нажмите «Рассчитать».') +
-          wordNote
-      );
-    }
-  };
 
   useEffect(() => {
     window.scrollTo({ top: 0, behavior: 'smooth' });
@@ -1126,7 +1184,6 @@ export const EcologyWorkspace: React.FC<EcologyWorkspaceProps> = ({
       setCipher(cloned);
       setDraftCipher(cloned);
       setEconomicsDraftOverrides(loadedEcon);
-      pendingProjectEconRef.current = null;
       setActiveTab('task');
       showToast(`Вариант ${cloned.cityCode} загружен в режим редактирования админа.`);
       return;
@@ -1136,7 +1193,6 @@ export const EcologyWorkspace: React.FC<EcologyWorkspaceProps> = ({
       setCipher(cloned);
       setDraftCipher(cloned);
       setEconomicsDraftOverrides(loadedEcon);
-      pendingProjectEconRef.current = null;
       setActiveTab('task');
       showToast(`Вариант ${cloned.cityCode} загружен (мастер-доступ, без фиксации).`);
       return;
@@ -1146,7 +1202,6 @@ export const EcologyWorkspace: React.FC<EcologyWorkspaceProps> = ({
       if (effectiveBasementLicensed && !effectiveBasementLocked) {
         if (hasLoadedEcon) {
           setEconomicsDraftOverrides(loadedEcon);
-          pendingProjectEconRef.current = null;
           setActiveTab('economics');
           showToast(
             `Параметры экономики (${cloned.cityCode}) загружены в черновик — нажмите «Рассчитать» на вкладке экономики.`
@@ -1163,7 +1218,6 @@ export const EcologyWorkspace: React.FC<EcologyWorkspaceProps> = ({
     if (effectiveCipherLocked) {
       if (effectiveBasementLicensed && !effectiveBasementLocked && hasLoadedEcon) {
         setEconomicsDraftOverrides(loadedEcon);
-        pendingProjectEconRef.current = null;
         setActiveTab('economics');
         showToast(`Вариант зафиксирован, а параметры экономики (${cloned.cityCode}) загружены в черновик.`);
         return;
@@ -1175,13 +1229,11 @@ export const EcologyWorkspace: React.FC<EcologyWorkspaceProps> = ({
     setDraftCipher(cloned);
     if (effectiveBasementLicensed && !effectiveBasementLocked) {
       setEconomicsDraftOverrides(loadedEcon);
-      pendingProjectEconRef.current = null;
       setActiveTab('task');
       showToast(`Вариант ${cloned.cityCode} загружен в черновик — нажмите «Рассчитать».`);
       return;
     }
 
-    pendingProjectEconRef.current = hasLoadedEcon ? loadedEcon : null;
     setActiveTab('task');
     showToast(`Вариант ${cloned.cityCode} загружен в черновик — нажмите «Рассчитать».`);
   };
@@ -1227,7 +1279,7 @@ export const EcologyWorkspace: React.FC<EcologyWorkspaceProps> = ({
         isBasementLicensed={effectiveBasementLicensed}
         isMasterMode={isMasterMode}
         isExcelUnlocked={isExcelLicensed}
-        onOpenLicenseModal={openLicenseModal}
+        onBackToLauncher={isAdminEditMode ? undefined : onBackToLauncher}
         onOpenChangeRequest={(scope) => {
           setChangeRequestScope(scope ?? (activeTab === 'economics' ? 'basement' : 'cipher'));
           setIsChangeRequestModalOpen(true);
@@ -1342,7 +1394,7 @@ export const EcologyWorkspace: React.FC<EcologyWorkspaceProps> = ({
             isCipherLicensed={effectiveCipherLicensed}
             isBasementLicensed={effectiveBasementLicensed}
             onRequireCipherLicense={requireCipherLicense}
-            onOpenLicenseModal={() => openLicenseModal('cipher')}
+            onBackToLauncher={isAdminEditMode ? undefined : onBackToLauncher}
             onOpenChangeRequest={(scope) => {
               setChangeRequestScope(scope ?? 'cipher');
               setIsChangeRequestModalOpen(true);
@@ -1406,7 +1458,7 @@ export const EcologyWorkspace: React.FC<EcologyWorkspaceProps> = ({
             isEconomicsLicensed={effectiveBasementLicensed}
             isEconomicsLocked={effectiveBasementLocked}
             onRequireEconomicsLicense={requireBasementLicense}
-            onOpenLicenseModal={() => openLicenseModal('basement')}
+            onBackToLauncher={isAdminEditMode ? undefined : onBackToLauncher}
             onOpenChangeRequest={(scope) => {
               setChangeRequestScope(scope ?? 'basement');
               setIsChangeRequestModalOpen(true);
@@ -1547,27 +1599,51 @@ export const EcologyWorkspace: React.FC<EcologyWorkspaceProps> = ({
         </div>
       )}
 
-      <LicenseModal
-        isOpen={isLicenseModalOpen}
-        subject="ecology"
-        initialScope={licenseModalScope}
-        onClose={() => setIsLicenseModalOpen(false)}
-        onSuccess={handleLicenseActivated}
-        onOpenChangeRequest={() => {
-          setChangeRequestScope(activeTab === 'economics' ? 'basement' : 'cipher');
-          setIsChangeRequestModalOpen(true);
-        }}
-      />
-
       <ChangeRequestModal
         isOpen={isChangeRequestModalOpen}
         appId="ecology"
-        activeKeyHash={activeKeyHash}
-        activeKeyPreview={lockedState.rawCipherPreview || formatCipherString(cipher)}
-        currentSnapshot={cipher as unknown as Record<string, unknown>}
+        scope={changeRequestScope}
+        activeKeyHash={
+          changeRequestScope === 'basement'
+            ? basementKeyHash || cipherKeyHash || activeKeyHash
+            : cipherKeyHash || basementKeyHash || activeKeyHash
+        }
+        activeKeyPreview={
+          changeRequestScope === 'basement'
+            ? formatBasementPreview(
+                extractEconomicsOverrides(cipher.overrides) as Record<string, unknown>
+              )
+            : lockedState.rawCipherPreview || formatCipherString(cipher)
+        }
+        currentSnapshot={
+          (changeRequestScope === 'basement'
+            ? extractEconomicsOverrides(cipher.overrides)
+            : cipher) as unknown as Record<string, unknown>
+        }
         adminTelegram={creatorInfo.telegram}
         onClose={() => setIsChangeRequestModalOpen(false)}
-        onSubmitted={(msg) => showToast(msg)}
+        onSubmitted={(msg, rec) => {
+          showToast(msg);
+          if (rec?.status === 'approved') {
+            const snapC = getLockedSnapshot<Partial<DecodedCipher>>('cipher');
+            if (snapC && (snapC.cityCode || snapC.rawCipher)) {
+              const resolvedC = resolveRemoteEcologyCipher(snapC, cipherRef.current);
+              setCipher(resolvedC);
+              setDraftCipher(resolvedC);
+              setIsCipherLocked(isCalculationLocked('cipher'));
+            }
+            const snapE = getLockedSnapshot<Record<string, unknown>>('basement');
+            if (snapE && Object.keys(snapE).length > 0) {
+              const normalizedE = normalizeRemoteEconomicsOverrides(snapE);
+              setCipher((cur) => ({
+                ...cur,
+                overrides: mergeEconomicsOverrides(cur.overrides, normalizedE),
+              }));
+              setEconomicsDraftOverrides(normalizedE);
+              setIsBasementLocked(isCalculationLocked('basement'));
+            }
+          }
+        }}
       />
 
       <ExcelPasswordModal
@@ -1577,9 +1653,7 @@ export const EcologyWorkspace: React.FC<EcologyWorkspaceProps> = ({
         onAuthorizedExport={
           passwordModalTarget === 'word' ? handleConfirmedExportWord : handleConfirmedExportExcel
         }
-        onOpenLicenseModal={() =>
-          openLicenseModal(effectiveCipherLicensed ? 'basement' : 'cipher')
-        }
+        onBackToLauncher={isAdminEditMode ? undefined : onBackToLauncher}
       />
 
       <MaterialsCatalogModal
@@ -1669,6 +1743,14 @@ export const EcologyWorkspace: React.FC<EcologyWorkspaceProps> = ({
             rawCipher: formatCipherString(safeBase) || safeBase.rawCipher,
           };
 
+          const prevEcon = extractEconomicsOverrides(cipher.overrides);
+          const econChanged = JSON.stringify(econOverrides) !== JSON.stringify(prevEcon);
+          const prevNonEcon = stripEconomicsOverrides(cipher.overrides);
+          const nextNonEcon = stripEconomicsOverrides(safeCipher.overrides);
+          const nonEconChanged =
+            JSON.stringify(nextNonEcon) !== JSON.stringify(prevNonEcon) ||
+            safeCipher.rawCipher !== cipher.rawCipher;
+
           setCipher(safeCipher);
           setDraftCipher((prev) => {
             const nextDraftOv = isCipherLocked
@@ -1686,11 +1768,11 @@ export const EcologyWorkspace: React.FC<EcologyWorkspaceProps> = ({
           });
           setEconomicsDraftOverrides(econOverrides);
 
-          if (licenseStatus.cipher && isCipherLocked && !isApplyingRemoteRef.current) {
+          if (licenseStatus.cipher && isCipherLocked && nonEconChanged && !isApplyingRemoteRef.current) {
             lockCalculation('cipher', safeCipher, safeCipher.rawCipher);
             void syncLockToCloud('cipher', safeCipher, safeCipher.rawCipher, false);
           }
-          if (licenseStatus.basement && isBasementLocked && !isApplyingRemoteRef.current) {
+          if (licenseStatus.basement && isBasementLocked && econChanged && !isApplyingRemoteRef.current) {
             const preview = formatBasementPreview(econOverrides as Record<string, unknown>);
             lockCalculation('basement', econOverrides, preview);
             void syncLockToCloud('basement', econOverrides, preview, false);

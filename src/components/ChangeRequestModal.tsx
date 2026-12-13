@@ -33,8 +33,10 @@ import {
   StandardCalculationKey,
   formatChangeRequestSummaryText,
   getAppById,
+  refreshUnifiedLicenseFromCloud,
   submitChangeRequest,
 } from '../logic/license';
+import { resolveTargetCalculationKeyForChangeRequest } from '../logic/applyChangeRequest';
 import { normalizeTelegramHandle } from '../logic/creatorSettings';
 
 export interface TguFuelOption {
@@ -65,6 +67,7 @@ export interface ChangeRequestTguInputPreview {
 interface ChangeRequestModalProps {
   isOpen: boolean;
   appId?: AppId;
+  scope?: 'cipher' | 'basement';
   activeKeyHash?: string | null;
   activeKeyPreview?: string | null;
   currentSnapshot?: Record<string, unknown> | null;
@@ -73,7 +76,7 @@ interface ChangeRequestModalProps {
   boilerOptions?: TguBoilerOption[];
   adminTelegram?: string;
   onClose: () => void;
-  onSubmitted?: (message: string) => void;
+  onSubmitted?: (message: string, record?: ChangeRequestRecord) => void;
 }
 
 function getCurrentTguValueForField(
@@ -277,6 +280,7 @@ const STATIC_FIELD_VARIANT_OPTIONS: Record<string, VariantOption[]> = {
 export const ChangeRequestModal: React.FC<ChangeRequestModalProps> = ({
   isOpen,
   appId = CURRENT_APP_ID,
+  scope: scopeProp,
   activeKeyHash,
   activeKeyPreview,
   currentSnapshot,
@@ -331,16 +335,29 @@ export const ChangeRequestModal: React.FC<ChangeRequestModalProps> = ({
           insulationCode: ['insulationCode'],
           windowCode: ['windowCode'],
           rawCipher: ['rawCipher'],
+          floorArea: ['floorArea', 'floorAreaM2'],
+          basementHeight: ['basementHeight', 'basementHeightM'],
+          R_plinth: ['R_plinth'],
+          airExchangeRate: ['airExchangeRate'],
           cityId: ['cityId', 'city'],
           fuelId: ['fuelId', 'fuel'],
           furnaceId: ['furnaceId', 'furnace'],
           collectorId: ['collectorId', 'collector'],
           zoneId: ['zoneId', 'zone'],
+          currencyUnit: ['currencyUnit'],
         };
+        const planSrc =
+          currentSnapshot.basementPlan && typeof currentSnapshot.basementPlan === 'object'
+            ? (currentSnapshot.basementPlan as Record<string, unknown>)
+            : null;
+        const econSrc =
+          currentSnapshot.economicsOverrides && typeof currentSnapshot.economicsOverrides === 'object'
+            ? (currentSnapshot.economicsOverrides as Record<string, unknown>)
+            : null;
         const candidates = aliasMap[key] || [key];
         let found = '';
         for (const c of candidates) {
-          const v = currentSnapshot[c];
+          const v = currentSnapshot[c] ?? planSrc?.[c] ?? econSrc?.[c];
           if (v !== undefined && v !== null && String(v).trim() !== '') {
             found = String(v).trim();
             break;
@@ -366,10 +383,29 @@ export const ChangeRequestModal: React.FC<ChangeRequestModalProps> = ({
     if (!isOpen) return;
     setErrorMsg(null);
     setSubmittedRecord(null);
-    setSelectedCalcs([...getAppById(appId).calculationKeys]);
+    const appCalcs = getAppById(appId).calculationKeys;
+    if (scopeProp === 'basement' && appCalcs.length > 1) {
+      setSelectedCalcs([appCalcs[1]]);
+    } else if (scopeProp === 'cipher' && appCalcs.length > 0) {
+      setSelectedCalcs([appCalcs[0]]);
+    } else {
+      setSelectedCalcs([...appCalcs]);
+    }
     setChangeRows([]);
     const presetsForApp = CHANGEABLE_FIELD_PRESETS[appId] ?? CHANGEABLE_FIELD_PRESETS.thermophysics;
-    const defaultField = presetsForApp[0]?.key || 'custom';
+    const preferredSecondaryKey =
+      scopeProp === 'basement'
+        ? appId === 'ecology'
+          ? 'zoneId'
+          : appId === 'thermophysics'
+          ? 'floorArea'
+          : ''
+        : '';
+    const defaultField =
+      (preferredSecondaryKey &&
+        presetsForApp.find((p) => p.key === preferredSecondaryKey)?.key) ||
+      presetsForApp[0]?.key ||
+      'custom';
     initDraftForField(defaultField);
     if (currentTguInput?.studentName && !requesterName) {
       const fullLabel = currentTguInput.groupName
@@ -377,7 +413,7 @@ export const ChangeRequestModal: React.FC<ChangeRequestModalProps> = ({
         : currentTguInput.studentName;
       setRequesterName(fullLabel);
     }
-  }, [isOpen, appId, currentTguInput, initDraftForField, requesterName]);
+  }, [isOpen, appId, scopeProp, currentTguInput, initDraftForField, requesterName]);
 
   useEffect(() => {
     if (!isOpen) return;
@@ -458,10 +494,21 @@ export const ChangeRequestModal: React.FC<ChangeRequestModalProps> = ({
       return;
     }
 
+    const resolvedTargetSlot = resolveTargetCalculationKeyForChangeRequest(
+      appId,
+      scopeProp,
+      combinedChanges
+    );
+    const effectiveScope: 'cipher' | 'basement' =
+      resolvedTargetSlot === 'thermophysics_2' || resolvedTargetSlot === 'ecology_2'
+        ? 'basement'
+        : 'cipher';
+
     setIsSubmitting(true);
     try {
       const created = await submitChangeRequest({
         appId,
+        scope: effectiveScope,
         requesterName,
         telegram,
         phone,
@@ -471,11 +518,19 @@ export const ChangeRequestModal: React.FC<ChangeRequestModalProps> = ({
         requestedCalculations: selectedCalcs,
         requestedChanges: combinedChanges,
       });
+      if (created.status === 'approved') {
+        await refreshUnifiedLicenseFromCloud();
+      }
       setSubmittedRecord(created);
       setMessage('');
       setChangeRows([]);
       setDraftTargetValue('');
-      onSubmitted?.('Заявка на изменение отправлена администратору.');
+      onSubmitted?.(
+        created.status === 'approved'
+          ? 'Заявка одобрена автоматически! Расчёт обновлён и зафиксирован.'
+          : 'Заявка на изменение отправлена администратору.',
+        created
+      );
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Не удалось отправить заявку.');
     } finally {
@@ -544,10 +599,14 @@ export const ChangeRequestModal: React.FC<ChangeRequestModalProps> = ({
                 <CheckCircle2 className="w-5 h-5 text-emerald-400 shrink-0 mt-0.5" />
                 <div className="space-y-1.5 min-w-0 flex-1">
                   <div className="font-bold text-sm">
-                    Запрос отправлен администратору!
+                    {submittedRecord.status === 'approved'
+                      ? 'Заявка одобрена автоматически!'
+                      : 'Запрос отправлен администратору!'}
                   </div>
                   <p className="text-emerald-200/85 leading-relaxed">
-                    Уведомление направлено администратору, а ваша лицензия в реестре подсвечена с точным списком правок. Как только администратор применит изменения, они автоматически подтянутся в вашем приложении.
+                    {submittedRecord.status === 'approved'
+                      ? 'Изменения применены к вашему расчёту, пересчитаны и снова зафиксированы.'
+                      : 'Уведомление направлено администратору, а ваша лицензия в реестре подсвечена с точным списком правок. Как только администратор применит изменения, они автоматически подтянутся в вашем приложении.'}
                   </p>
 
                   {submittedRecord.requestedChanges && submittedRecord.requestedChanges.length > 0 && (

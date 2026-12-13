@@ -2,19 +2,31 @@
  * @license
  * SPDX-License-Identifier: Apache-2.0
  * Автоматическое и ручное применение одобренных заявок на изменение параметров
- * к карточке лицензии пользователя с сохранением фиксации расчёта (locked: true).
+ * к изолированному слоту расчёта (из 5) в карточке лицензии пользователя
+ * с сохранением фиксации расчёта (locked: true).
  */
 
 import {
   CalculationKey,
+  CalculationSlotState,
+  CalculationStatesMap,
   ChangeRequestItem,
-  ChangeRequestRecord,
   EnabledCalculationsMap,
   ManagedLicenseRecord,
+  StandardCalculationKey,
 } from '../types/licensing';
-import { STANDARD_CALCULATION_KEYS, normalizeEnabledCalculations } from './appRegistry';
+import {
+  STANDARD_CALCULATION_KEYS,
+  normalizeCalculationStates,
+  normalizeEnabledCalculations,
+} from './appRegistry';
 
 export interface AppliedChangeRequestPatch {
+  targetCalcKey: StandardCalculationKey;
+  slotLocked: boolean;
+  slotPreview: string;
+  slotSnapshot: Record<string, unknown> | null;
+  calculationStates: CalculationStatesMap;
   locked: boolean;
   lockedAt: string | null;
   activated: boolean;
@@ -51,21 +63,63 @@ const NUMERIC_SNAPSHOT_KEYS = new Set([
   'flueGasTempC',
 ]);
 
-const BASEMENT_OVERRIDE_KEYS = new Set([
+const TF_BASEMENT_KEYS = new Set([
+  'basementPlan',
+  'basementOverrides',
+  'floorArea',
   'floorAreaM2',
-  'perimeterM',
+  'longSide',
+  'shortSide',
+  'basementLengthM',
+  'basementWidthM',
+  'basementHeight',
   'basementHeightM',
+  'R_plinth',
+  'airExchangeRate',
+  'perimeterM',
   'basementAreaM2',
   'roomTempC',
   'groundTempC',
   'wallUFactor',
   'customFactor',
+]);
+
+const ECO_ECONOMICS_KEYS = new Set([
+  'unlockEconomics',
+  'economics',
+  'zoneId',
+  'currencyUnit',
+  'gamma',
+  'delta',
+  'electricityPrice',
+  'penaltyMultiplier',
   'discountRate',
   'tariffElectric',
   'tariffHeat',
   'tariffFuel',
   'investmentCost',
 ]);
+
+const STALE_RAW_CIPHER_TOKENS = [
+  'buildingType',
+  'buildingTypeId',
+  'cityCode',
+  'floorsCount',
+  'floors',
+  'wallCode',
+  'roofCode',
+  'basementCode',
+  'insulationCode',
+  'windowCode',
+  'cityId',
+  'fuelId',
+  'furnaceId',
+  'collectorId',
+  'city',
+  'fuel',
+  'furnace',
+  'collector',
+];
 
 function cloneObj(src?: Record<string, unknown> | null): Record<string, unknown> {
   if (!src || typeof src !== 'object' || Array.isArray(src)) return {};
@@ -102,11 +156,10 @@ export function parseNumericValue(rawValue: string): number | null {
 
 export function isExplicitUnlockChange(item: ChangeRequestItem, licenseScope?: string): boolean {
   const fk = String(item.fieldKey || '').trim();
-  if (fk === 'unlock') return true;
-  if (fk === 'unlockEconomics' && licenseScope === 'basement') return true;
+  if (fk === 'unlock' || fk === 'unlockEconomics') return true;
   const tv = String(item.targetValue || '').trim().toLowerCase();
   if (
-    (fk === 'unlockEconomics' || fk === 'custom') &&
+    (fk === 'unlockEconomics' || fk === 'custom' || (licenseScope === 'basement' && fk === 'unlock')) &&
     (tv.includes('снять фиксац') || tv.includes('разблокир'))
   ) {
     return true;
@@ -114,15 +167,40 @@ export function isExplicitUnlockChange(item: ChangeRequestItem, licenseScope?: s
   return false;
 }
 
-function buildUpdatedPreview(
+export function resolveTargetCalculationKeyForChangeRequest(
+  appId: string,
+  scope?: string,
+  requestedChanges?: ChangeRequestItem[]
+): StandardCalculationKey {
+  if (appId === 'tgu') return 'tgu_1';
+  const keys = Array.isArray(requestedChanges)
+    ? requestedChanges.map((c) => String(c?.fieldKey || '').trim())
+    : [];
+  if (appId === 'ecology') {
+    if (scope === 'basement' || keys.some((k) => ECO_ECONOMICS_KEYS.has(k))) {
+      return 'ecology_2';
+    }
+    return 'ecology_1';
+  }
+  if (appId === 'thermophysics') {
+    if (scope === 'basement' || keys.some((k) => TF_BASEMENT_KEYS.has(k))) {
+      return 'thermophysics_2';
+    }
+    return 'thermophysics_1';
+  }
+  return scope === 'basement' ? 'thermophysics_2' : 'thermophysics_1';
+}
+
+function buildUpdatedPreviewForSlot(
+  calcKey: StandardCalculationKey,
   snapshot: Record<string, unknown> | null,
   fallbackPreview: string,
   appId?: string
 ): string {
   if (!snapshot) return fallbackPreview;
 
-  // ТГУ
   if (
+    calcKey === 'tgu_1' ||
     appId === 'tgu' ||
     'fuelCode' in snapshot ||
     'boilerId' in snapshot ||
@@ -136,12 +214,38 @@ function buildUpdatedPreview(
     return `${fuel}${boiler}${extra ? ` (${extra})` : ''}`.trim().slice(0, 200);
   }
 
-  // Теплофизика / Экология — если rawCipher задан строкой
+  if (calcKey === 'thermophysics_2') {
+    const plan =
+      snapshot.basementPlan && typeof snapshot.basementPlan === 'object'
+        ? (snapshot.basementPlan as Record<string, unknown>)
+        : snapshot;
+    const l = plan.longSide ?? snapshot.basementLengthM;
+    const b = plan.shortSide ?? snapshot.basementWidthM;
+    const f = plan.floorArea ?? snapshot.floorArea ?? snapshot.floorAreaM2;
+    const parts: string[] = [];
+    if (l && b) parts.push(`${l}×${b} м`);
+    if (f) parts.push(`F=${f} м²`);
+    if (parts.length > 0) return parts.join(', ').slice(0, 200);
+    return fallbackPreview || 'Подвал (обновлён)';
+  }
+
+  if (calcKey === 'ecology_2') {
+    const econ =
+      snapshot.economicsOverrides && typeof snapshot.economicsOverrides === 'object'
+        ? (snapshot.economicsOverrides as Record<string, unknown>)
+        : snapshot;
+    const zone = econ.zoneId ? `Зона: ${String(econ.zoneId)}` : '';
+    const unit = econ.currencyUnit ? String(econ.currencyUnit) : '';
+    const parts = [zone, unit].filter(Boolean);
+    return parts.length > 0 ? parts.join(', ').slice(0, 200) : fallbackPreview || 'Экономика (разд. 6–7)';
+  }
+
   if (typeof snapshot.rawCipher === 'string' && snapshot.rawCipher.trim()) {
     return snapshot.rawCipher.trim().slice(0, 200);
   }
 
   if (
+    calcKey === 'ecology_1' ||
     appId === 'ecology' ||
     'fuelId' in snapshot ||
     'furnaceId' in snapshot ||
@@ -181,10 +285,10 @@ function buildUpdatedPreview(
 }
 
 /**
- * Вычисляет обновление параметров лицензии по одобренной заявке.
- * ВАЖНО: По умолчанию расчёт остаётся зафиксированным (locked = true),
- * чтобы обновлённые параметры сразу применялись пользователю с нажатой кнопкой расчёта.
- * Фиксация снимается ТОЛЬКО при явном запросе разблокировки (fieldKey === 'unlock').
+ * Вычисляет обновление параметров строго для целевого расчёта (1 из 5) в карточке лицензии.
+ * По умолчанию целевой слот остаётся зафиксированным (slotLocked = true),
+ * чтобы обновлённые параметры сразу применялись и пересчитывались.
+ * Фиксация снимается ТОЛЬКО при явном запросе разблокировки (unlock / unlockEconomics).
  */
 export function applyChangeRequestToLicense(
   license: ManagedLicenseRecord,
@@ -206,15 +310,42 @@ export function applyChangeRequestToLicense(
   const now = options?.nowIso || new Date().toISOString();
   const changes = Array.isArray(req.requestedChanges) ? req.requestedChanges : [];
   const requestedCalcs = Array.isArray(req.requestedCalculations) ? req.requestedCalculations : [];
+  const effectiveScope = req.scope || license.scope;
+  const targetCalcKey = resolveTargetCalculationKeyForChangeRequest(
+    req.appId,
+    effectiveScope,
+    changes
+  );
+  const isSecondarySlot =
+    targetCalcKey === 'thermophysics_2' || targetCalcKey === 'ecology_2';
 
-  const nextSnapshot = license.cipherSnapshot ? cloneObj(license.cipherSnapshot) : null;
-  let workingSnapshot: Record<string, unknown> = nextSnapshot ? { ...nextSnapshot } : {};
-  let snapshotTouched = false;
+  const hasExplicitSlotStates = Boolean(
+    license.calculationStates && Object.keys(license.calculationStates).length > 0
+  );
+  const baseStates = normalizeCalculationStates(license.calculationStates, {
+    locked: license.locked,
+    lockedAt: license.lockedAt,
+    rawCipherPreview: license.rawCipherPreview,
+    cipherSnapshot: license.cipherSnapshot,
+    basementOverrides: license.basementOverrides,
+    subject: license.subject,
+    lastAppId: license.lastAppId,
+    scope: license.scope,
+  });
 
-  let workingBasement: Record<string, unknown> = license.basementOverrides
-    ? cloneObj(license.basementOverrides)
+  const prevSlot: CalculationSlotState = baseStates[targetCalcKey] ?? {
+    locked: false,
+    lockedAt: null,
+    rawCipherPreview: '',
+    snapshot: null,
+    updatedAt: null,
+    revision: 0,
+  };
+
+  let workingSnapshot: Record<string, unknown> = prevSlot.snapshot
+    ? cloneObj(prevSlot.snapshot)
     : {};
-  let basementTouched = false;
+  let snapshotTouched = false;
 
   const nextEnabledCalcs = normalizeEnabledCalculations(license.enabledCalculations, {
     subject: license.subject,
@@ -223,7 +354,7 @@ export function applyChangeRequestToLicense(
     pairId: license.pairId,
   });
 
-  let nextPreview = (license.rawCipherPreview || '').trim();
+  let nextSlotPreview = String(prevSlot.rawCipherPreview || '').trim();
   let explicitUnlockRequested = false;
   const appliedDetails: string[] = [];
 
@@ -233,7 +364,7 @@ export function applyChangeRequestToLicense(
     const targetVal = String(item.targetValue || '').trim();
     if (!targetVal && fk !== 'unlock' && fk !== 'unlockEconomics') continue;
 
-    if (isExplicitUnlockChange(item, license.scope)) {
+    if (isExplicitUnlockChange(item, effectiveScope)) {
       explicitUnlockRequested = true;
       appliedDetails.push(`${item.fieldLabel || 'Фиксация'}: снята по запросу`);
       continue;
@@ -254,7 +385,10 @@ export function applyChangeRequestToLicense(
 
     if (fk === 'rawCipher' || fk === 'cipher') {
       workingSnapshot.rawCipher = targetVal;
-      nextPreview = targetVal.slice(0, 200);
+      for (const staleKey of STALE_RAW_CIPHER_TOKENS) {
+        delete workingSnapshot[staleKey];
+      }
+      nextSlotPreview = targetVal.slice(0, 200);
       snapshotTouched = true;
       appliedDetails.push(`${item.fieldLabel || 'Шифр'}: ${targetVal}`);
       continue;
@@ -262,18 +396,55 @@ export function applyChangeRequestToLicense(
 
     if (fk === 'basementPlan' || fk === 'basementOverrides' || fk === 'economics') {
       if (targetVal) {
-        workingBasement.requestedNote = targetVal;
-        basementTouched = true;
+        workingSnapshot.requestedNote = targetVal;
+        snapshotTouched = true;
       }
       appliedDetails.push(`${item.fieldLabel || 'Подвал / экономика'}: ${targetVal}`);
       continue;
     }
 
-    if (license.scope === 'basement' || BASEMENT_OVERRIDE_KEYS.has(fk)) {
+    if (targetCalcKey === 'ecology_2' && (ECO_ECONOMICS_KEYS.has(fk) || effectiveScope === 'basement')) {
       const numVal = parseNumericValue(targetVal);
-      workingBasement[fk] = numVal !== null && /^[-+\d.,\s°Cм%]+$/.test(targetVal) ? numVal : targetVal;
-      basementTouched = true;
-      appliedDetails.push(`${item.fieldLabel || fk}: ${String(workingBasement[fk])}`);
+      const parsedVal =
+        numVal !== null && /^[-+\d.,\s°Cм%]+$/.test(targetVal) ? numVal : targetVal;
+      const prevEcon =
+        workingSnapshot.economicsOverrides &&
+        typeof workingSnapshot.economicsOverrides === 'object' &&
+        !Array.isArray(workingSnapshot.economicsOverrides)
+          ? { ...(workingSnapshot.economicsOverrides as Record<string, unknown>) }
+          : {};
+      prevEcon[fk] = parsedVal;
+      workingSnapshot.economicsOverrides = prevEcon;
+      snapshotTouched = true;
+      appliedDetails.push(`${item.fieldLabel || fk}: ${String(parsedVal)}`);
+      continue;
+    }
+
+    if (targetCalcKey === 'thermophysics_2' && (TF_BASEMENT_KEYS.has(fk) || effectiveScope === 'basement')) {
+      const numVal = parseNumericValue(targetVal);
+      const parsedVal =
+        numVal !== null && /^[-+\d.,\s°Cм%]+$/.test(targetVal) ? numVal : targetVal;
+      const prevPlan =
+        workingSnapshot.basementPlan &&
+        typeof workingSnapshot.basementPlan === 'object' &&
+        !Array.isArray(workingSnapshot.basementPlan)
+          ? { ...(workingSnapshot.basementPlan as Record<string, unknown>) }
+          : {};
+      const planAlias =
+        fk === 'floorAreaM2'
+          ? 'floorArea'
+          : fk === 'basementLengthM'
+          ? 'longSide'
+          : fk === 'basementWidthM'
+          ? 'shortSide'
+          : fk === 'basementHeightM'
+          ? 'basementHeight'
+          : fk;
+      prevPlan[planAlias] = parsedVal;
+      workingSnapshot.basementPlan = prevPlan;
+      workingSnapshot[fk] = parsedVal;
+      snapshotTouched = true;
+      appliedDetails.push(`${item.fieldLabel || fk}: ${String(parsedVal)}`);
       continue;
     }
 
@@ -310,7 +481,7 @@ export function applyChangeRequestToLicense(
 
     const isEcoApp =
       req.appId === 'ecology' ||
-      license.subject === 'ecology' ||
+      targetCalcKey === 'ecology_1' ||
       'cityId' in workingSnapshot ||
       'fuelId' in workingSnapshot ||
       'furnaceId' in workingSnapshot ||
@@ -410,7 +581,6 @@ export function applyChangeRequestToLicense(
         fk !== 'studentName' &&
         fk !== 'groupName'
       ) {
-        // Сбрасываем кэш сырого шифра, если изменился один из компонентов шифра, чтобы превью пересобралось
         delete workingSnapshot.rawCipher;
       }
       snapshotTouched = true;
@@ -418,7 +588,6 @@ export function applyChangeRequestToLicense(
       continue;
     }
 
-    // Пользовательское произвольное изменение (custom или неизвестный fieldKey)
     if (fk && fk !== 'custom') {
       const numVal = parseNumericValue(targetVal);
       workingSnapshot[fk] =
@@ -431,7 +600,6 @@ export function applyChangeRequestToLicense(
     appliedDetails.push(`${item.fieldLabel || 'Изменение'}: ${targetVal}`);
   }
 
-  // Если список изменений пуст, но переданы запрашиваемые расчёты — активируем доступ к ним
   if (changes.length === 0 && requestedCalcs.length > 0) {
     const validSet = new Set<string>(STANDARD_CALCULATION_KEYS);
     for (const c of requestedCalcs) {
@@ -442,25 +610,59 @@ export function applyChangeRequestToLicense(
     appliedDetails.push(`Доступ к расчётам: ${requestedCalcs.join(', ')}`);
   }
 
-  // Сохраняем блокировку (зафиксированный расчёт с нажатой кнопкой),
-  // если только пользователь явно не просил снять фиксацию (unlock)
-  const shouldKeepLocked = explicitUnlockRequested
+  const shouldKeepSlotLocked = explicitUnlockRequested
     ? false
-    : Boolean(license.locked || snapshotTouched || basementTouched || changes.length > 0);
+    : Boolean(prevSlot.locked || snapshotTouched || changes.length > 0);
 
-  const finalSnapshot =
-    snapshotTouched || license.cipherSnapshot ? workingSnapshot : license.cipherSnapshot ?? null;
-  const finalBasement =
-    basementTouched || license.basementOverrides
-      ? workingBasement
-      : license.basementOverrides ?? null;
+  const finalSlotSnapshot =
+    snapshotTouched || prevSlot.snapshot ? workingSnapshot : prevSlot.snapshot ?? null;
 
   if (snapshotTouched) {
-    nextPreview = buildUpdatedPreview(finalSnapshot, nextPreview, req.appId);
+    nextSlotPreview = buildUpdatedPreviewForSlot(
+      targetCalcKey,
+      finalSlotSnapshot,
+      nextSlotPreview,
+      req.appId
+    );
   }
-  if (!nextPreview && appliedDetails.length > 0) {
-    nextPreview = appliedDetails.join('; ').slice(0, 200);
+  if (!nextSlotPreview && appliedDetails.length > 0) {
+    nextSlotPreview = appliedDetails.join('; ').slice(0, 200);
   }
+
+  const nextStates: CalculationStatesMap = {
+    ...baseStates,
+    [targetCalcKey]: {
+      locked: shouldKeepSlotLocked,
+      lockedAt: shouldKeepSlotLocked ? prevSlot.lockedAt || now : null,
+      rawCipherPreview: nextSlotPreview,
+      snapshot: finalSlotSnapshot,
+      updatedAt: now,
+      revision: (prevSlot.revision ?? 0) + 1,
+    },
+  };
+
+  if (explicitUnlockRequested && !hasExplicitSlotStates) {
+    for (const k of Object.keys(nextStates)) {
+      if (nextStates[k]) {
+        nextStates[k] = {
+          ...nextStates[k]!,
+          locked: false,
+          lockedAt: null,
+        };
+      }
+    }
+  }
+
+  const anySlotLocked = Object.values(nextStates).some((s) => Boolean(s?.locked));
+
+  const finalLegacyCipherSnapshot =
+    !isSecondarySlot && snapshotTouched ? finalSlotSnapshot : license.cipherSnapshot ?? null;
+  const finalLegacyBasement =
+    isSecondarySlot && snapshotTouched ? finalSlotSnapshot : license.basementOverrides ?? null;
+  const finalLegacyPreview =
+    (!isSecondarySlot && nextSlotPreview) ||
+    (license.rawCipherPreview || '').trim() ||
+    nextSlotPreview;
 
   const summaryDetails =
     appliedDetails.length > 0
@@ -478,13 +680,18 @@ export function applyChangeRequestToLicense(
     : 'Одобрение заявки (изменение применено)';
 
   return {
-    locked: shouldKeepLocked,
-    lockedAt: shouldKeepLocked ? license.lockedAt || now : null,
-    activated: Boolean(license.activated || shouldKeepLocked || snapshotTouched || basementTouched),
-    activatedAt: license.activatedAt || (shouldKeepLocked || snapshotTouched ? now : null),
-    rawCipherPreview: nextPreview,
-    cipherSnapshot: finalSnapshot,
-    basementOverrides: finalBasement,
+    targetCalcKey,
+    slotLocked: shouldKeepSlotLocked,
+    slotPreview: nextSlotPreview,
+    slotSnapshot: finalSlotSnapshot,
+    calculationStates: nextStates,
+    locked: anySlotLocked,
+    lockedAt: anySlotLocked ? license.lockedAt || now : null,
+    activated: Boolean(license.activated || anySlotLocked || snapshotTouched),
+    activatedAt: license.activatedAt || (anySlotLocked || snapshotTouched ? now : null),
+    rawCipherPreview: finalLegacyPreview,
+    cipherSnapshot: finalLegacyCipherSnapshot,
+    basementOverrides: finalLegacyBasement,
     enabledCalculations: nextEnabledCalcs,
     adminRevision: (license.adminRevision ?? 0) + 1,
     appliedDetails,
@@ -492,10 +699,11 @@ export function applyChangeRequestToLicense(
     auditEntry: {
       timestamp: now,
       action,
-      details: `Заявка ${req.id} (${req.requesterName}): ${summaryDetails}${
-        shouldKeepLocked ? ' [расчёт зафиксирован]' : ' [фиксация снята]'
+      details: `[${targetCalcKey}] Заявка ${req.id} (${req.requesterName}): ${summaryDetails}${
+        shouldKeepSlotLocked ? ' [расчёт зафиксирован]' : ' [фиксация снята]'
       }`.slice(0, 400),
       author: options?.author || (options?.isAutoApprove ? 'auto_approve' : 'admin'),
     },
   };
 }
+

@@ -219,6 +219,10 @@ export default function App() {
               onAdminInspectSaved={handleExitInspectToEcul}
               instructionOpenSignal={guideSignals.thermophysics}
               onSecretAdminTrigger={openHiddenEcul}
+              onBackToLauncher={() => {
+                clearInspectTargets();
+                setMode('launcher');
+              }}
             />
           )}
 
@@ -229,6 +233,10 @@ export default function App() {
               onAdminInspectSaved={handleExitInspectToEcul}
               instructionOpenSignal={guideSignals.ecology}
               onSecretAdminTrigger={openHiddenEcul}
+              onBackToLauncher={() => {
+                clearInspectTargets();
+                setMode('launcher');
+              }}
             />
           )}
 
@@ -239,6 +247,10 @@ export default function App() {
               onAdminInspectSaved={handleExitInspectToEcul}
               instructionOpenSignal={guideSignals.tgu}
               onSecretAdminTrigger={openHiddenEcul}
+              onBackToLauncher={() => {
+                clearInspectTargets();
+                setMode('launcher');
+              }}
             />
           )}
         </UnifiedShell>

@@ -16,6 +16,14 @@ import {
   getConfiguredWorkerUrl,
   triggerCloudflareDataRefresh,
 } from './cloudflareApi';
+import { applyChangeRequestToLicense } from './applyChangeRequest';
+import { appIdToLegacySubject } from './appRegistry';
+import {
+  getAllLocalManagedLicenses,
+  saveCalculationSlotLocally,
+  updateLocalLicenseCalculationParams,
+  updateLocalLicenseCalculations,
+} from './licenseCore';
 
 export const CHANGEABLE_FIELD_PRESETS: Record<string, ChangeableFieldPreset[]> = {
   thermophysics: [
@@ -28,6 +36,10 @@ export const CHANGEABLE_FIELD_PRESETS: Record<string, ChangeableFieldPreset[]> =
     { key: 'basementCode', label: 'Перекрытие над подвалом (ПТП1–ПТП20)', placeholder: 'Выберите перекрытие' },
     { key: 'insulationCode', label: 'Утеплитель (У1–У50)', placeholder: 'Выберите утеплитель' },
     { key: 'windowCode', label: 'Окна (О1–О44)', placeholder: 'Выберите оконный блок' },
+    { key: 'floorArea', label: 'Подвал: площадь пола Fпол (м²)', placeholder: 'Например: 336.4' },
+    { key: 'basementHeight', label: 'Подвал: высота Hпод (м)', placeholder: 'Например: 1.8' },
+    { key: 'R_plinth', label: 'Подвал: термическое сопротивление цоколя Rцок', placeholder: 'Например: 2.5' },
+    { key: 'airExchangeRate', label: 'Подвал: кратность воздухообмена nа (ч⁻¹)', placeholder: 'Например: 0.5' },
     { key: 'permissions', label: 'Права на расчёты (ТФ-1 / ТФ-2)', placeholder: 'Открыть Подвал / Шифр' },
     { key: 'unlock', label: 'Сброс фиксации варианта', placeholder: 'Снять фиксацию (разблокировать)' },
     { key: 'custom', label: 'Предложить своё изменение...', placeholder: 'Укажите параметр и желаемое значение' },
@@ -332,6 +344,65 @@ export async function submitChangeRequest(params: {
       throw err instanceof Error
         ? err
         : new Error('Не удалось отправить заявку на сервер ЕЦУЛ.');
+    }
+  } else if (record.keyHash) {
+    const matched = getAllLocalManagedLicenses().find((l) => l.keyHash === record.keyHash);
+    const changes = record.requestedChanges || [];
+    const hasCustomProposal = changes.some(
+      (c) =>
+        c.isCustomProposal ||
+        c.fieldKey === 'custom' ||
+        (c.fieldLabel || '').toLowerCase().includes('своё предложение') ||
+        (c.fieldLabel || '').toLowerCase().includes('свое предложение')
+    );
+    if (
+      matched &&
+      matched.active &&
+      matched.autoApproveChangeRequests &&
+      !hasCustomProposal &&
+      (changes.length > 0 || (record.requestedCalculations?.length || 0) > 0)
+    ) {
+      const patch = applyChangeRequestToLicense(matched, record, {
+        isAutoApprove: true,
+        nowIso: now,
+        author: 'auto_approve',
+      });
+      updateLocalLicenseCalculationParams(matched.keyHash, {
+        calcKey: patch.targetCalcKey,
+        calculationStates: patch.calculationStates,
+        rawCipherPreview: patch.slotPreview,
+        cipherSnapshot:
+          patch.targetCalcKey !== 'thermophysics_2' && patch.targetCalcKey !== 'ecology_2'
+            ? patch.slotSnapshot
+            : undefined,
+        basementOverrides:
+          patch.targetCalcKey === 'thermophysics_2' || patch.targetCalcKey === 'ecology_2'
+            ? patch.slotSnapshot
+            : undefined,
+        locked: patch.slotLocked,
+        actionLabel: patch.auditEntry.action,
+        details: patch.auditEntry.details,
+      });
+      if (patch.appliedDetails.some((d) => d.startsWith('Доступ к расчётам:'))) {
+        updateLocalLicenseCalculations(matched.keyHash, patch.enabledCalculations);
+      }
+      const nextSlot = patch.calculationStates[patch.targetCalcKey];
+      if (nextSlot) {
+        saveCalculationSlotLocally(
+          appIdToLegacySubject(record.appId),
+          patch.targetCalcKey,
+          nextSlot,
+          { keyHash: matched.keyHash, lastAppId: record.appId }
+        );
+      }
+      record = {
+        ...record,
+        status: 'approved',
+        autoApproved: true,
+        reviewedAt: now,
+        reviewedBy: 'auto_approve',
+        adminNote: 'Автоматический ответ: заявка одобрена автоматически и применена к расчёту.',
+      };
     }
   }
 

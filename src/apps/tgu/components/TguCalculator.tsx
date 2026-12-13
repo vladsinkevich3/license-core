@@ -52,7 +52,7 @@ interface TguCalculatorProps {
   isLicensed: boolean;
   isMaster: boolean;
   onRequireLicense: (message?: string) => void;
-  onOpenLicenseModal: () => void;
+  onBackToLauncher?: () => void;
   onOpenChangeRequest?: () => void;
   onOpenProjects: () => void;
   onPrintReport: () => void;
@@ -108,7 +108,7 @@ export const TguCalculator: React.FC<TguCalculatorProps> = ({
   isLicensed,
   isMaster,
   onRequireLicense,
-  onOpenLicenseModal,
+  onBackToLauncher,
   onOpenChangeRequest,
   onOpenProjects,
   onPrintReport,
@@ -272,7 +272,7 @@ export const TguCalculator: React.FC<TguCalculatorProps> = ({
               isVariantLocked && !isMaster
                 ? 'bg-emerald-900/60 text-emerald-200 border border-emerald-500/40'
                 : isDirty
-                ? 'bg-emerald-600 hover:bg-emerald-500 text-white ring-2 ring-emerald-400/50 animate-pulse'
+                ? 'bg-emerald-600 hover:bg-emerald-500 text-white ring-2 ring-emerald-400/50'
                 : 'bg-emerald-600 hover:bg-emerald-500 text-white'
             }`}
             title={
@@ -285,15 +285,18 @@ export const TguCalculator: React.FC<TguCalculatorProps> = ({
             <span>{isVariantLocked && !isMaster ? 'Рассчитано (зафиксировано)' : 'Рассчитать'}</span>
           </button>
 
-          <button
-            type="button"
-            onClick={onOpenLicenseModal}
-            data-testid="tgu-license-btn"
-            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-semibold bg-orange-600 hover:bg-orange-500 text-white shadow-sm transition cursor-pointer"
-          >
-            <KeyRound className="w-3.5 h-3.5" />
-            <span>{isLicensed ? 'Ключ ТГУ' : 'Активировать ключ'}</span>
-          </button>
+          {onBackToLauncher && (
+            <button
+              type="button"
+              onClick={onBackToLauncher}
+              data-testid="tgu-license-btn"
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-semibold bg-orange-600/20 hover:bg-orange-600/30 text-orange-200 border border-orange-500/40 shadow-sm transition cursor-pointer whitespace-nowrap"
+              title="Управление лицензионным ключом выполняется на главном экране"
+            >
+              <KeyRound className="w-3.5 h-3.5" />
+              <span>Ключ на главной</span>
+            </button>
+          )}
         </div>
       </div>
 

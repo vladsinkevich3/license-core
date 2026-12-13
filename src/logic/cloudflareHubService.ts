@@ -5,6 +5,8 @@
  */
 
 import {
+  CalculationKey,
+  CalculationStatesMap,
   ChangeRequestItem,
   ChangeRequestRecord,
   ChangeRequestStatus,
@@ -16,6 +18,7 @@ import {
 import {
   inferEnabledCalculationsFromLegacy,
   isMasterForApp,
+  normalizeCalculationStates,
   normalizeEnabledCalculations,
   normalizeMasterApps,
   replaceConnectedGitHubAppsFromCloud,
@@ -56,9 +59,20 @@ export async function fetchAdminLicensesCloudflare(): Promise<ManagedLicenseReco
       pairId: rec.pairId,
     });
     const masterApps = normalizeMasterApps(rec.masterApps, rec.isMaster, rec.subject);
+    const calculationStates = normalizeCalculationStates(rec.calculationStates, {
+      locked: rec.locked,
+      lockedAt: rec.lockedAt,
+      rawCipherPreview: rec.rawCipherPreview,
+      cipherSnapshot: rec.cipherSnapshot,
+      basementOverrides: rec.basementOverrides,
+      subject: rec.subject,
+      lastAppId: rec.lastAppId,
+      scope: rec.scope,
+    });
     return {
       ...rec,
       enabledCalculations,
+      calculationStates,
       masterApps,
       isMaster: masterApps.length > 0,
       archived: Boolean(rec.archived),
@@ -447,9 +461,12 @@ export async function updateLicensePermissionsAndContactsCloudflare(
 export async function updateLicenseCalculationParamsCloudflare(
   keyHash: string,
   params: {
+    calcKey?: CalculationKey;
     rawCipherPreview?: string;
     cipherSnapshot?: Record<string, unknown> | null;
     basementOverrides?: Record<string, unknown> | null;
+    calculationStates?: CalculationStatesMap;
+    slotSnapshot?: Record<string, unknown> | null;
     lastAppId?: string | null;
     locked: boolean;
     actionLabel?: string;
@@ -480,6 +497,11 @@ export async function updateLicenseCalculationParamsCloudflare(
     body: JSON.stringify({
       locked: Boolean(params.locked),
       rawCipherPreview: safePreview,
+      ...(params.calcKey ? { calcKey: params.calcKey } : {}),
+      ...(params.slotSnapshot !== undefined ? { slotSnapshot: params.slotSnapshot } : {}),
+      ...(params.calculationStates !== undefined
+        ? { calculationStates: params.calculationStates }
+        : {}),
       ...(params.cipherSnapshot !== undefined ? { cipherSnapshot: params.cipherSnapshot } : {}),
       ...(params.basementOverrides !== undefined
         ? { basementOverrides: params.basementOverrides }

@@ -28,13 +28,13 @@ import { CalculationOverridesEditor } from './components/CalculationOverridesEdi
 import { MaterialsCatalogModal } from './components/MaterialsCatalogModal';
 import { InstructionModal } from './components/InstructionModal';
 import { NormativeWarningBanner } from './components/NormativeWarningBanner';
-import { LicenseModal } from '../../components/LicenseModal';
 import { ChangeRequestModal } from '../../components/ChangeRequestModal';
 import {
   DecodedCipher,
   CalculationOverrides,
   PDF_REFERENCE_CIPHER,
   formatCipherString,
+  parseTaskCipher,
 } from './logic/decodeCipher';
 import { calculateCoursework } from './logic/calculations';
 import { exportCourseworkToExcel } from './export/excelExport';
@@ -42,7 +42,6 @@ import { exportCourseworkToWord } from './export/wordExport';
 import { exportReportToPdf } from './export/pdfExport';
 import { saveProject } from './db/projectsDb';
 import {
-  ActivationResult,
   LicenseScope,
   LicenseStatus,
   ManagedLicenseRecord,
@@ -113,6 +112,7 @@ export interface ThermophysicsWorkspaceProps {
   onAdminInspectSaved?: (license: ManagedLicenseRecord) => void;
   instructionOpenSignal?: number;
   onSecretAdminTrigger?: () => void;
+  onBackToLauncher?: () => void;
 }
 
 interface AdminEditState {
@@ -163,6 +163,85 @@ function cloneDecodedCipher(source: DecodedCipher): DecodedCipher {
   }
 }
 
+function normalizeRemoteBasementOverrides(
+  raw: Record<string, unknown> | null | undefined,
+  fallback?: Partial<CalculationOverrides>
+): Partial<CalculationOverrides> {
+  if (!raw || typeof raw !== 'object') return fallback || {};
+  const base = extractBasementOverrides(raw as Partial<CalculationOverrides>);
+  const rawPlan =
+    raw.basementPlan && typeof raw.basementPlan === 'object'
+      ? { ...(raw.basementPlan as Record<string, unknown>) }
+      : { ...(base.basementPlan || {}) };
+
+  const toNum = (v: unknown): number | undefined => {
+    if (typeof v === 'number' && Number.isFinite(v)) return v;
+    if (typeof v === 'string' && v.trim()) {
+      const n = Number(v.replace(',', '.'));
+      if (Number.isFinite(n)) return n;
+    }
+    return undefined;
+  };
+
+  const fArea = toNum(raw.floorArea ?? raw.floorAreaM2);
+  if (fArea !== undefined) rawPlan.floorArea = fArea;
+  const lSide = toNum(raw.longSide);
+  if (lSide !== undefined) rawPlan.longSide = lSide;
+  const sSide = toNum(raw.shortSide);
+  if (sSide !== undefined) rawPlan.shortSide = sSide;
+  const bHeight = toNum(raw.basementHeight ?? raw.basementHeightM);
+  if (bHeight !== undefined) rawPlan.basementHeight = bHeight;
+  const rPlinth = toNum(raw.R_plinth);
+  if (rPlinth !== undefined) rawPlan.R_plinth = rPlinth;
+  const airEx = toNum(raw.airExchangeRate);
+  if (airEx !== undefined) rawPlan.airExchangeRate = airEx;
+
+  if (Object.keys(rawPlan).length > 0) {
+    base.basementPlan = rawPlan as CalculationOverrides['basementPlan'];
+  }
+  return base;
+}
+
+function resolveRemoteCipher(
+  snap: Partial<DecodedCipher>,
+  currentCipher: DecodedCipher
+): DecodedCipher {
+  const trimmedRaw = typeof snap.rawCipher === 'string' ? snap.rawCipher.trim() : '';
+  const rawChanged = Boolean(trimmedRaw && trimmedRaw !== (currentCipher.rawCipher || '').trim());
+  const needsParse = Boolean(trimmedRaw && (!snap.cityCode || !snap.wallCode || rawChanged));
+  const parsed = needsParse ? parseTaskCipher(trimmedRaw) : {};
+  const cleanSnap: Partial<DecodedCipher> = {};
+  for (const [k, v] of Object.entries(snap)) {
+    if (v !== undefined) {
+      (cleanSnap as Record<string, unknown>)[k] = v;
+    }
+  }
+  const preservedBasement = extractBasementOverrides(currentCipher.overrides);
+  const rawOverrides = (cleanSnap.overrides ?? currentCipher.overrides) as
+    | CalculationOverrides
+    | undefined;
+  const merged: DecodedCipher = {
+    ...PDF_REFERENCE_CIPHER,
+    ...currentCipher,
+    ...(rawChanged ? cleanSnap : parsed),
+    ...(rawChanged ? parsed : cleanSnap),
+    overrides: mergeBasementOverrides(rawOverrides, preservedBasement),
+  };
+  if (rawChanged && parsed.buildingTypeId) {
+    merged.overrides = {
+      ...(merged.overrides || {}),
+      buildingTypeId: parsed.buildingTypeId,
+    };
+  } else if (cleanSnap.buildingTypeId && !cleanSnap.overrides?.buildingTypeId) {
+    merged.overrides = {
+      ...(merged.overrides || {}),
+      buildingTypeId: cleanSnap.buildingTypeId,
+    };
+  }
+  merged.rawCipher = formatCipherString(merged) || trimmedRaw || merged.rawCipher;
+  return merged;
+}
+
 function loadInitialCipher(): DecodedCipher {
   if (isMasterLicenseActive()) {
     return PDF_REFERENCE_CIPHER;
@@ -170,17 +249,18 @@ function loadInitialCipher(): DecodedCipher {
   const status = getLicenseStatus();
   let initial: DecodedCipher = PDF_REFERENCE_CIPHER;
   if (status.cipher && isCalculationLocked('cipher')) {
-    const snap = getLockedSnapshot<DecodedCipher>('cipher');
-    if (snap && snap.cityCode && snap.wallCode) {
-      initial = snap;
+    const snap = getLockedSnapshot<Partial<DecodedCipher>>('cipher');
+    if (snap && (snap.cityCode || snap.rawCipher)) {
+      initial = resolveRemoteCipher(snap, initial);
     }
   }
   if (status.basement && isCalculationLocked('basement')) {
-    const bSnap = getLockedSnapshot<Partial<CalculationOverrides>>('basement');
+    const bSnap = getLockedSnapshot<Record<string, unknown>>('basement');
     if (bSnap) {
+      const normalizedB = normalizeRemoteBasementOverrides(bSnap);
       initial = {
         ...initial,
-        overrides: mergeBasementOverrides(initial.overrides, bSnap),
+        overrides: mergeBasementOverrides(initial.overrides, normalizedB),
       };
     }
   }
@@ -193,6 +273,7 @@ export const ThermophysicsWorkspace: React.FC<ThermophysicsWorkspaceProps> = ({
   onAdminInspectSaved,
   instructionOpenSignal = 0,
   onSecretAdminTrigger,
+  onBackToLauncher,
 }) => {
   const [showCfAdminPrompt, setShowCfAdminPrompt] = useState(false);
   const [cfAdminPromptPw, setCfAdminPromptPw] = useState('');
@@ -223,8 +304,6 @@ export const ThermophysicsWorkspace: React.FC<ThermophysicsWorkspaceProps> = ({
   const [passwordModalTarget, setPasswordModalTarget] = useState<ExportPasswordTarget | null>(null);
   const [isMaterialsCatalogOpen, setIsMaterialsCatalogOpen] = useState<boolean>(false);
   const [isOverridesEditorOpen, setIsOverridesEditorOpen] = useState<boolean>(false);
-  const [isLicenseModalOpen, setIsLicenseModalOpen] = useState<boolean>(false);
-  const [licenseModalScope, setLicenseModalScope] = useState<LicenseScope>('cipher');
   const [isChangeRequestModalOpen, setIsChangeRequestModalOpen] = useState<boolean>(false);
   const [changeRequestScope, setChangeRequestScope] = useState<LicenseScope>('cipher');
   const [isInstructionModalOpen, setIsInstructionModalOpen] = useState<boolean>(false);
@@ -238,11 +317,12 @@ export const ThermophysicsWorkspace: React.FC<ThermophysicsWorkspaceProps> = ({
   const toastTimerRef = useRef<number | null>(null);
   const isApplyingRemoteRef = useRef<boolean>(false);
   const isAdminEditModeRef = useRef<boolean>(false);
-  const pendingProjectBasementRef = useRef<Partial<CalculationOverrides> | null>(null);
   const lastInspectKeyRef = useRef<string | null>(null);
   const prevSignalRef = useRef<number>(instructionOpenSignal);
+  const cipherRef = useRef<DecodedCipher>(cipher);
 
   isAdminEditModeRef.current = adminEditState !== null;
+  cipherRef.current = cipher;
 
   const showToast = useCallback((msg: string) => {
     setToastMessage(msg);
@@ -280,25 +360,37 @@ export const ThermophysicsWorkspace: React.FC<ThermophysicsWorkspaceProps> = ({
     lastInspectKeyRef.current = inspectSignature;
 
     const rec = adminInspectTarget.license;
-    const rawSnap = rec.cipherSnapshot as Partial<DecodedCipher> | null | undefined;
+    const slotTf1 = rec.calculationStates?.thermophysics_1;
+    const slotTf2 = rec.calculationStates?.thermophysics_2;
+    const rawSnap = (slotTf1?.snapshot ?? rec.cipherSnapshot) as Partial<DecodedCipher> | null | undefined;
     const baseCipher: DecodedCipher =
-      rawSnap && rawSnap.cityCode && rawSnap.wallCode
-        ? (cloneDecodedCipher(rawSnap as DecodedCipher))
+      rawSnap && (rawSnap.cityCode || rawSnap.rawCipher)
+        ? resolveRemoteCipher(rawSnap, cloneDecodedCipher(PDF_REFERENCE_CIPHER))
         : cloneDecodedCipher(PDF_REFERENCE_CIPHER);
 
-    const bOv =
-      rec.basementOverrides && Object.keys(rec.basementOverrides).length > 0
-        ? (rec.basementOverrides as Partial<CalculationOverrides>)
-        : extractBasementOverrides(baseCipher.overrides);
+    const rawBasementSnap =
+      slotTf2?.snapshot && Object.keys(slotTf2.snapshot).length > 0
+        ? slotTf2.snapshot
+        : rec.basementOverrides && Object.keys(rec.basementOverrides).length > 0
+        ? rec.basementOverrides
+        : null;
+    const bOv = rawBasementSnap
+      ? normalizeRemoteBasementOverrides(rawBasementSnap)
+      : extractBasementOverrides(baseCipher.overrides);
 
     const merged: DecodedCipher = {
       ...baseCipher,
       overrides: mergeBasementOverrides(baseCipher.overrides, bOv),
     };
 
+    const targetSlotLocked =
+      adminInspectTarget.initialSection === 'basement'
+        ? Boolean(slotTf2 ? slotTf2.locked : rec.locked)
+        : Boolean(slotTf1 ? slotTf1.locked : rec.locked);
+
     setAdminEditState((prev) => ({
       target: adminInspectTarget,
-      keepLocked: Boolean(rec.locked),
+      keepLocked: targetSlotLocked,
       saving: false,
       prevCipher: prev ? prev.prevCipher : cipher,
       prevDraftCipher: prev ? prev.prevDraftCipher : draftCipher,
@@ -332,29 +424,52 @@ export const ThermophysicsWorkspace: React.FC<ThermophysicsWorkspaceProps> = ({
       setCipherKeyHash(nextCipherHash);
       setBasementKeyHash(nextBasementHash);
 
+      if (!isAdminEditModeRef.current && !nextMaster) {
+        if (nextStatus.cipher && nextCipherLocked) {
+          const snap = getLockedSnapshot<Partial<DecodedCipher>>('cipher');
+          if (snap && (snap.cityCode || snap.rawCipher)) {
+            const resolved = resolveRemoteCipher(snap, cipherRef.current);
+            if (JSON.stringify(resolved) !== JSON.stringify(cipherRef.current)) {
+              setCipher(resolved);
+              setDraftCipher(resolved);
+            }
+          }
+        }
+        if (nextStatus.basement && nextBasementLocked) {
+          const bSnap = getLockedSnapshot<Record<string, unknown>>('basement');
+          if (bSnap && Object.keys(bSnap).length > 0) {
+            const normalizedB = normalizeRemoteBasementOverrides(bSnap);
+            const curB = extractBasementOverrides(cipherRef.current.overrides);
+            if (JSON.stringify(normalizedB) !== JSON.stringify(curB)) {
+              setCipher((cur) => ({
+                ...cur,
+                overrides: mergeBasementOverrides(cur.overrides, normalizedB),
+              }));
+              setBasementDraftOverrides(normalizedB);
+            }
+          }
+        }
+      }
+
       setLicenseStatus((prev) => {
         if (!isAdminEditModeRef.current && prev.cipher && !nextStatus.cipher) {
-          setCipher((cur) => {
-            const preservedBasement = nextStatus.basement
-              ? extractBasementOverrides(cur.overrides)
-              : {};
-            const reset: DecodedCipher = {
-              ...PDF_REFERENCE_CIPHER,
-              overrides: mergeBasementOverrides(PDF_REFERENCE_CIPHER.overrides, preservedBasement),
-            };
-            setDraftCipher(reset);
-            return reset;
-          });
+          const preservedBasement = nextStatus.basement
+            ? extractBasementOverrides(cipherRef.current.overrides)
+            : {};
+          const reset: DecodedCipher = {
+            ...PDF_REFERENCE_CIPHER,
+            overrides: mergeBasementOverrides(PDF_REFERENCE_CIPHER.overrides, preservedBasement),
+          };
+          setCipher(reset);
+          setDraftCipher(reset);
         }
         if (!isAdminEditModeRef.current && prev.basement && !nextStatus.basement) {
-          setCipher((cur) => {
-            const cleaned: DecodedCipher = {
-              ...cur,
-              overrides: stripBasementOverrides(cur.overrides),
-            };
-            setBasementDraftOverrides(extractBasementOverrides(cleaned.overrides));
-            return cleaned;
-          });
+          const cleaned: DecodedCipher = {
+            ...cipherRef.current,
+            overrides: stripBasementOverrides(cipherRef.current.overrides),
+          };
+          setCipher(cleaned);
+          setBasementDraftOverrides(extractBasementOverrides(cleaned.overrides));
         }
         return nextStatus;
       });
@@ -366,7 +481,7 @@ export const ThermophysicsWorkspace: React.FC<ThermophysicsWorkspaceProps> = ({
     return subscribeLicenseChanges(syncLocal);
   }, []);
 
-  // Облачная синхронизация активного ключа 'cipher' через Cloudflare D1
+  // Облачная синхронизация слота thermophysics_1 ('cipher') через Cloudflare D1
   useEffect(() => {
     if (!licenseStatus.cipher || !cipherKeyHash) return;
     return subscribeToActiveLicenseCloud('cipher', cipherKeyHash, {
@@ -389,21 +504,15 @@ export const ThermophysicsWorkspace: React.FC<ThermophysicsWorkspaceProps> = ({
         isApplyingRemoteRef.current = true;
         try {
           const snap = payload.cipherSnapshot as Partial<DecodedCipher> | null | undefined;
-          if (snap && snap.cityCode && snap.wallCode) {
-            setCipher((cur) => {
-              const preservedBasement = extractBasementOverrides(cur.overrides);
-              const merged: DecodedCipher = {
-                ...(snap as DecodedCipher),
-                overrides: mergeBasementOverrides(snap.overrides, preservedBasement),
-              };
-              setDraftCipher(merged);
-              if (payload.locked) {
-                lockCalculation('cipher', merged, payload.rawCipherPreview || merged.rawCipher);
-              } else {
-                clearCalculationLock('cipher');
-              }
-              return merged;
-            });
+          if (snap && (snap.cityCode || snap.wallCode || snap.rawCipher)) {
+            const merged = resolveRemoteCipher(snap, cipherRef.current);
+            setCipher(merged);
+            setDraftCipher(merged);
+            if (payload.locked) {
+              lockCalculation('cipher', merged, payload.rawCipherPreview || merged.rawCipher);
+            } else {
+              clearCalculationLock('cipher');
+            }
           } else if (!payload.locked) {
             clearCalculationLock('cipher');
           }
@@ -411,7 +520,7 @@ export const ThermophysicsWorkspace: React.FC<ThermophysicsWorkspaceProps> = ({
           if (isAdminPush) {
             showToast(
               payload.locked
-                ? 'Параметры расчёта по шифру обновлены администратором!'
+                ? 'Шифр Теплофизики обновлён, расчёт пересчитан и зафиксирован!'
                 : 'Администратор снял фиксацию шифра — вы можете выбрать новый вариант.'
             );
           }
@@ -422,7 +531,7 @@ export const ThermophysicsWorkspace: React.FC<ThermophysicsWorkspaceProps> = ({
     });
   }, [licenseStatus.cipher, cipherKeyHash, showToast]);
 
-  // Облачная синхронизация активного ключа 'basement' через Cloudflare D1
+  // Облачная синхронизация слота thermophysics_2 ('basement') через Cloudflare D1
   useEffect(() => {
     if (!licenseStatus.basement || !basementKeyHash) return;
     return subscribeToActiveLicenseCloud('basement', basementKeyHash, {
@@ -445,12 +554,19 @@ export const ThermophysicsWorkspace: React.FC<ThermophysicsWorkspaceProps> = ({
         isApplyingRemoteRef.current = true;
         try {
           if (payload.basementOverrides) {
-            const bOv = payload.basementOverrides as Partial<CalculationOverrides>;
-            setCipher((cur) => ({
-              ...cur,
-              overrides: mergeBasementOverrides(cur.overrides, bOv),
-            }));
+            const bOv = normalizeRemoteBasementOverrides(payload.basementOverrides);
+            const updatedCipher: DecodedCipher = {
+              ...cipherRef.current,
+              overrides: mergeBasementOverrides(cipherRef.current.overrides, bOv),
+            };
+            setCipher(updatedCipher);
             setBasementDraftOverrides(bOv);
+            if (!isCipherLocked) {
+              setDraftCipher((prev) => ({
+                ...prev,
+                overrides: mergeBasementOverrides(prev.overrides, bOv),
+              }));
+            }
             if (payload.locked) {
               lockCalculation(
                 'basement',
@@ -467,7 +583,7 @@ export const ThermophysicsWorkspace: React.FC<ThermophysicsWorkspaceProps> = ({
           if (isAdminPush) {
             showToast(
               payload.locked
-                ? 'Параметры расчёта подвала обновлены администратором!'
+                ? 'Параметры подвала обновлены, расчёт пересчитан и зафиксирован!'
                 : 'Администратор снял фиксацию подвала — можно ввести новые параметры.'
             );
           }
@@ -476,7 +592,7 @@ export const ThermophysicsWorkspace: React.FC<ThermophysicsWorkspaceProps> = ({
         }
       },
     });
-  }, [licenseStatus.basement, basementKeyHash, showToast]);
+  }, [licenseStatus.basement, basementKeyHash, isCipherLocked, showToast]);
 
   const isAdminEditMode = adminEditState !== null;
   const isUnrestricted = isAdminEditMode || isMasterMode;
@@ -511,30 +627,83 @@ export const ThermophysicsWorkspace: React.FC<ThermophysicsWorkspaceProps> = ({
 
     setAdminEditState((prev) => (prev ? { ...prev, saving: true } : null));
     try {
+      const nowIso = new Date().toISOString();
       const normalizedRaw = formatCipherString(cipher) || cipher.rawCipher;
+      const cipherWithoutBasement: DecodedCipher = {
+        ...cipher,
+        rawCipher: normalizedRaw,
+        overrides: stripBasementOverrides(cipher.overrides),
+      };
       const cipherToSave: DecodedCipher = {
         ...cipher,
         rawCipher: normalizedRaw,
       };
       const basementToSave = extractBasementOverrides(cipherToSave.overrides);
+      const basementPreview = formatBasementPreview(basementToSave as Record<string, unknown>);
+      const editingBasement = target.initialSection === 'basement';
+      const targetCalcKey = editingBasement ? 'thermophysics_2' : 'thermophysics_1';
+
+      const prevStates = target.license.calculationStates || {};
+      const nextCalcStates = {
+        ...prevStates,
+        thermophysics_1: {
+          locked: editingBasement
+            ? Boolean(prevStates.thermophysics_1?.locked)
+            : keepLocked,
+          lockedAt: (
+            editingBasement
+              ? Boolean(prevStates.thermophysics_1?.locked)
+              : keepLocked
+          )
+            ? prevStates.thermophysics_1?.lockedAt || nowIso
+            : null,
+          rawCipherPreview: normalizedRaw,
+          snapshot: cipherWithoutBasement as unknown as Record<string, unknown>,
+          updatedAt: nowIso,
+          revision: (prevStates.thermophysics_1?.revision ?? 0) + (editingBasement ? 0 : 1),
+        },
+        thermophysics_2: {
+          locked: editingBasement
+            ? keepLocked
+            : Boolean(prevStates.thermophysics_2?.locked),
+          lockedAt: (
+            editingBasement
+              ? keepLocked
+              : Boolean(prevStates.thermophysics_2?.locked)
+          )
+            ? prevStates.thermophysics_2?.lockedAt || nowIso
+            : null,
+          rawCipherPreview: basementPreview,
+          snapshot: basementToSave as unknown as Record<string, unknown>,
+          updatedAt: nowIso,
+          revision: (prevStates.thermophysics_2?.revision ?? 0) + (editingBasement ? 1 : 0),
+        },
+      };
+
+      const anyLocked = Object.values(nextCalcStates).some((s) => Boolean(s?.locked));
+      const targetPreview = editingBasement ? basementPreview : normalizedRaw;
+      const targetSnapshot = editingBasement
+        ? (basementToSave as unknown as Record<string, unknown>)
+        : (cipherWithoutBasement as unknown as Record<string, unknown>);
 
       if (isCloud) {
         await updateLicenseCalculationParamsCloudflare(target.license.keyHash, {
-          rawCipherPreview: normalizedRaw,
-          cipherSnapshot: cipherToSave as unknown as Record<string, unknown>,
-          basementOverrides: basementToSave as unknown as Record<string, unknown>,
+          calcKey: targetCalcKey,
+          rawCipherPreview: targetPreview,
+          slotSnapshot: targetSnapshot,
+          calculationStates: nextCalcStates,
           lastAppId: 'thermophysics',
           locked: keepLocked,
           actionLabel: 'Обновление расчёта Теплофизики из ЕЦУЛ',
-          details: `Шифр: ${normalizedRaw}; подвал: ${formatBasementPreview(
-            basementToSave as Record<string, unknown>
-          )}`,
+          details: `Шифр: ${normalizedRaw}; подвал: ${basementPreview}`,
           existingAuditLog: target.license.auditLog,
         });
       } else {
         updateLocalLicenseCalculationParams(target.license.keyHash, {
-          rawCipherPreview: normalizedRaw,
-          cipherSnapshot: cipherToSave as unknown as Record<string, unknown>,
+          calcKey: targetCalcKey,
+          rawCipherPreview: targetPreview,
+          calculationStates: nextCalcStates,
+          cipherSnapshot: cipherWithoutBasement as unknown as Record<string, unknown>,
           basementOverrides: basementToSave as unknown as Record<string, unknown>,
           locked: keepLocked,
           actionLabel: 'Обновление расчёта Теплофизики',
@@ -548,11 +717,23 @@ export const ThermophysicsWorkspace: React.FC<ThermophysicsWorkspaceProps> = ({
         activeC === target.license.keyHash || activeB === target.license.keyHash;
 
       if (editedActive) {
+        const tf1Locked = Boolean(nextCalcStates.thermophysics_1.locked);
+        const tf2Locked = Boolean(nextCalcStates.thermophysics_2.locked);
         setCipher(cipherToSave);
         setDraftCipher(cipherToSave);
         setBasementDraftOverrides(basementToSave);
-        setIsCipherLocked(keepLocked);
-        setIsBasementLocked(keepLocked);
+        setIsCipherLocked(tf1Locked);
+        setIsBasementLocked(tf2Locked);
+        if (tf1Locked) {
+          lockCalculation('cipher', cipherWithoutBasement, normalizedRaw);
+        } else {
+          clearCalculationLock('cipher');
+        }
+        if (tf2Locked) {
+          lockCalculation('basement', basementToSave, basementPreview);
+        } else {
+          clearCalculationLock('basement');
+        }
       } else {
         setCipher(adminEditState.prevCipher);
         setDraftCipher(adminEditState.prevDraftCipher);
@@ -563,13 +744,12 @@ export const ThermophysicsWorkspace: React.FC<ThermophysicsWorkspaceProps> = ({
 
       const updatedRecord: ManagedLicenseRecord = {
         ...target.license,
-        locked: keepLocked,
+        locked: anyLocked,
         rawCipherPreview: normalizedRaw,
-        cipherSnapshot: cipherToSave as unknown as Record<string, unknown>,
-        basementOverrides: basementToSave as unknown as Record<string, unknown>,
+        calculationStates: nextCalcStates,
         lastAppId: 'thermophysics',
         adminRevision: (target.license.adminRevision || 0) + 1,
-        updatedAt: new Date().toISOString(),
+        updatedAt: nowIso,
       };
 
       setAdminEditState(null);
@@ -599,23 +779,16 @@ export const ThermophysicsWorkspace: React.FC<ThermophysicsWorkspaceProps> = ({
 
   const requireCipherLicense = (message?: string) => {
     showToast(
-      message || 'Для изменения параметров или ввода шифра задания требуется ключ активации.'
+      message ||
+        'Для изменения параметров или ввода шифра перейдите на главный экран (кнопка «Главный экран») и активируйте ключ.'
     );
-    setLicenseModalScope('cipher');
-    setIsLicenseModalOpen(true);
   };
 
   const requireBasementLicense = (message?: string) => {
     showToast(
-      message || 'Для изменения параметров и расчёта подвала требуется ключ с правом «Подвал».'
+      message ||
+        'Для расчёта подвала перейдите на главный экран (кнопка «Главный экран») и активируйте ключ с доступом «Подвал».'
     );
-    setLicenseModalScope('basement');
-    setIsLicenseModalOpen(true);
-  };
-
-  const openLicenseModal = (scope: LicenseScope = 'cipher') => {
-    setLicenseModalScope(scope);
-    setIsLicenseModalOpen(true);
   };
 
   const handleCipherChange = (newCipher: DecodedCipher) => {
@@ -782,25 +955,29 @@ export const ThermophysicsWorkspace: React.FC<ThermophysicsWorkspaceProps> = ({
     if (isUnrestricted || isCipherLocked) {
       setCipher((prev) => {
         const updated = applyPatch(prev);
-        if (!isUnrestricted && isCipherLocked && !isApplyingRemoteRef.current) {
+      if (!isUnrestricted && isCipherLocked && !isApplyingRemoteRef.current) {
+        const hasCipherOpChange =
+          'operatingConditionMode' in patch || 'operatingConditionOverride' in patch;
+        if (hasCipherOpChange) {
           lockCalculation('cipher', updated, updated.rawCipher);
           void syncLockToCloud('cipher', updated, updated.rawCipher, false);
         }
-        if (
-          'basementOperatingConditionMode' in patch &&
-          !isUnrestricted &&
-          isBasementLocked &&
-          !isApplyingRemoteRef.current
-        ) {
-          const bOv = extractBasementOverrides(updated.overrides);
-          const preview = formatBasementPreview(bOv as Record<string, unknown>);
-          lockCalculation('basement', bOv, preview);
-          void syncLockToCloud('basement', bOv, preview, false);
-        }
-        return updated;
-      });
-    }
-  };
+      }
+      if (
+        'basementOperatingConditionMode' in patch &&
+        !isUnrestricted &&
+        isBasementLocked &&
+        !isApplyingRemoteRef.current
+      ) {
+        const bOv = extractBasementOverrides(updated.overrides);
+        const preview = formatBasementPreview(bOv as Record<string, unknown>);
+        lockCalculation('basement', bOv, preview);
+        void syncLockToCloud('basement', bOv, preview, false);
+      }
+      return updated;
+    });
+  }
+};
 
   const handleBasementCipherChange = (newCipher: DecodedCipher) => {
     if (!effectiveBasementLicensed) {
@@ -844,7 +1021,6 @@ export const ThermophysicsWorkspace: React.FC<ThermophysicsWorkspaceProps> = ({
       setCipher(nextCipher);
       setDraftCipher(nextCipher);
       setIsBasementLocked(false);
-      pendingProjectBasementRef.current = null;
       confetti({ particleCount: 40, spread: 55, origin: { y: 0.25 } });
       showToast('Расчёт подвала выполнен! Мастер-лицензия: без фиксации, можно менять повторно.');
       return;
@@ -864,120 +1040,21 @@ export const ThermophysicsWorkspace: React.FC<ThermophysicsWorkspaceProps> = ({
     const preview = formatBasementPreview(basementDraftOverrides as Record<string, unknown>);
     setCipher(nextCipher);
     if (isCipherLocked) {
-      setDraftCipher(nextCipher);
+      setDraftCipher((prev) => ({
+        ...prev,
+        overrides: mergeBasementOverrides(prev.overrides, basementDraftOverrides),
+      }));
     }
     setIsBasementLocked(true);
-    pendingProjectBasementRef.current = null;
     lockCalculation('basement', basementDraftOverrides, preview);
     void syncLockToCloud('basement', basementDraftOverrides, preview, true);
-    if (isCipherLocked) {
-      lockCalculation('cipher', nextCipher, nextCipher.rawCipher);
-      void syncLockToCloud('cipher', nextCipher, nextCipher.rawCipher, false);
-    }
     confetti({ particleCount: 40, spread: 55, origin: { y: 0.25 } });
-    showToast('Расчёт подвала выполнен! Геометрия плана, отметки, стены и тип сетей зафиксированы.');
+    showToast('Расчёт подвала выполнен! Блок плана (кроме Rцок и nа) и характеристики сетей (кроме lобщ) зафиксированы.');
   };
 
   const handleResetBasementDraft = () => {
     setBasementDraftOverrides(extractBasementOverrides(cipher.overrides));
     showToast('Нерассчитанные правки подвала отменены.');
-  };
-
-  const handleLicenseActivated = (scope: LicenseScope, result: ActivationResult) => {
-    const nextMaster = isMasterLicenseActive() || Boolean(result.isMaster);
-    const nextStatus = getLicenseStatus();
-    setIsMasterMode(nextMaster);
-    setLicenseStatus(nextStatus);
-    setCipherKeyHash(getActiveKeyHash('cipher'));
-    setBasementKeyHash(getActiveKeyHash('basement'));
-
-    if (nextMaster) {
-      setIsCipherLocked(false);
-      setIsBasementLocked(false);
-      if (pendingProjectBasementRef.current) {
-        const pendingOv = pendingProjectBasementRef.current;
-        pendingProjectBasementRef.current = null;
-        setCipher((cur) => {
-          const updated: DecodedCipher = {
-            ...cur,
-            overrides: mergeBasementOverrides(cur.overrides, pendingOv),
-          };
-          setDraftCipher(updated);
-          return updated;
-        });
-        setBasementDraftOverrides(pendingOv);
-      }
-      confetti({ particleCount: 70, spread: 80, origin: { y: 0.2 } });
-      showToast(
-        'Мастер-лицензия активирована! Полный доступ к шифру, подвалу, слоям, Word и Excel без ограничений.'
-      );
-      return;
-    }
-
-    const lockState = getLockedStateForSubject('teplofiz');
-    const cSnap = (result.cipherSnapshot || lockState.cipherSnapshot) as
-      | Partial<DecodedCipher>
-      | null
-      | undefined;
-    const bSnap = (result.basementOverrides || lockState.basementOverrides) as
-      | Partial<CalculationOverrides>
-      | null
-      | undefined;
-
-    if (cSnap && cSnap.cityCode && cSnap.wallCode) {
-      setCipher((cur) => {
-        const preservedBasement =
-          bSnap && Object.keys(bSnap).length > 0
-            ? bSnap
-            : nextStatus.basement
-            ? extractBasementOverrides(cur.overrides)
-            : {};
-        const restored: DecodedCipher = {
-          ...(cSnap as DecodedCipher),
-          overrides: mergeBasementOverrides(cSnap.overrides, preservedBasement),
-        };
-        setDraftCipher(restored);
-        return restored;
-      });
-    }
-
-    let appliedPendingBasement = false;
-    if (bSnap && Object.keys(bSnap).length > 0) {
-      setCipher((cur) => ({
-        ...cur,
-        overrides: mergeBasementOverrides(cur.overrides, bSnap),
-      }));
-      setBasementDraftOverrides(bSnap);
-      pendingProjectBasementRef.current = null;
-    } else if (!lockState.basementLocked && pendingProjectBasementRef.current) {
-      setBasementDraftOverrides(pendingProjectBasementRef.current);
-      pendingProjectBasementRef.current = null;
-      appliedPendingBasement = true;
-    }
-
-    setIsCipherLocked(lockState.cipherLocked);
-    setIsBasementLocked(lockState.basementLocked);
-
-    confetti({ particleCount: 60, spread: 70, origin: { y: 0.2 } });
-    const wordNote = isWordExportLicensed(nextStatus)
-      ? ' Доступ к отчёту Word (.docx) открыт!'
-      : '';
-    if (result.restored && result.locked) {
-      showToast(
-        (scope === 'basement'
-          ? 'Ключ подвала активирован! Восстановлены ранее зафиксированные параметры.'
-          : 'Ключ активирован! Восстановлен ранее зафиксированный расчёт.') + wordNote
-      );
-    } else {
-      showToast(
-        (scope === 'cipher'
-          ? 'Ключ расчёта по шифру активирован! Выберите шифр и нажмите «Рассчитать».'
-          : appliedPendingBasement
-          ? 'Ключ подвала активирован! Сохранённые параметры подвала подставлены в черновик.'
-          : 'Ключ для раздела подвала активирован! Введите параметры и нажмите «Рассчитать».') +
-          wordNote
-      );
-    }
   };
 
   useEffect(() => {
@@ -1102,7 +1179,6 @@ export const ThermophysicsWorkspace: React.FC<ThermophysicsWorkspaceProps> = ({
       setCipher(cloned);
       setDraftCipher(cloned);
       setBasementDraftOverrides(loadedBasement);
-      pendingProjectBasementRef.current = null;
       setActiveTab('task');
       showToast(
         `Вариант ${cloned.cityCode} (${cloned.wallCode})${hasLoadedBasement ? ' и параметры подвала' : ''} загружены в режим редактирования админа.`
@@ -1114,7 +1190,6 @@ export const ThermophysicsWorkspace: React.FC<ThermophysicsWorkspaceProps> = ({
       setCipher(cloned);
       setDraftCipher(cloned);
       setBasementDraftOverrides(loadedBasement);
-      pendingProjectBasementRef.current = null;
       setActiveTab('task');
       showToast(
         `Вариант ${cloned.cityCode} (${cloned.wallCode})${hasLoadedBasement ? ' и параметры подвала' : ''} загружены (мастер-доступ, без фиксации).`
@@ -1126,7 +1201,6 @@ export const ThermophysicsWorkspace: React.FC<ThermophysicsWorkspaceProps> = ({
       if (effectiveBasementLicensed && !effectiveBasementLocked) {
         if (hasLoadedBasement) {
           setBasementDraftOverrides(loadedBasement);
-          pendingProjectBasementRef.current = null;
           setActiveTab('basement');
           showToast(
             `Параметры подвала из варианта ${cloned.cityCode} (${cloned.wallCode}) загружены в черновик — нажмите «Рассчитать» на вкладке подвала.`
@@ -1148,7 +1222,6 @@ export const ThermophysicsWorkspace: React.FC<ThermophysicsWorkspaceProps> = ({
       if (effectiveBasementLicensed && !effectiveBasementLocked) {
         if (hasLoadedBasement) {
           setBasementDraftOverrides(loadedBasement);
-          pendingProjectBasementRef.current = null;
           setActiveTab('basement');
           showToast(
             `Шифр зафиксирован, а сохранённые параметры подвала (${cloned.cityCode}) загружены в черновик — нажмите «Рассчитать».`
@@ -1173,7 +1246,6 @@ export const ThermophysicsWorkspace: React.FC<ThermophysicsWorkspaceProps> = ({
     setDraftCipher(cloned);
     if (effectiveBasementLicensed && !effectiveBasementLocked) {
       setBasementDraftOverrides(loadedBasement);
-      pendingProjectBasementRef.current = null;
       setActiveTab('task');
       showToast(
         hasLoadedBasement
@@ -1183,15 +1255,6 @@ export const ThermophysicsWorkspace: React.FC<ThermophysicsWorkspaceProps> = ({
       return;
     }
 
-    if (effectiveBasementLicensed && effectiveBasementLocked) {
-      setActiveTab('task');
-      showToast(
-        `Шифр ${cloned.cityCode} (${cloned.wallCode}) загружен в черновик — нажмите «Рассчитать».`
-      );
-      return;
-    }
-
-    pendingProjectBasementRef.current = hasLoadedBasement ? loadedBasement : null;
     setActiveTab('task');
     showToast(
       `Шифр ${cloned.cityCode} (${cloned.wallCode}) загружен в черновик — нажмите «Рассчитать».`
@@ -1241,7 +1304,7 @@ export const ThermophysicsWorkspace: React.FC<ThermophysicsWorkspaceProps> = ({
         isBasementLicensed={effectiveBasementLicensed}
         isMasterMode={isMasterMode}
         isExcelUnlocked={isExcelLicensed}
-        onOpenLicenseModal={openLicenseModal}
+        onBackToLauncher={isAdminEditMode ? undefined : onBackToLauncher}
         onOpenChangeRequest={(scope) => {
           setChangeRequestScope(scope ?? (activeTab === 'basement' ? 'basement' : 'cipher'));
           setIsChangeRequestModalOpen(true);
@@ -1357,7 +1420,7 @@ export const ThermophysicsWorkspace: React.FC<ThermophysicsWorkspaceProps> = ({
             isCipherLicensed={effectiveCipherLicensed}
             isBasementLicensed={effectiveBasementLicensed}
             onRequireCipherLicense={requireCipherLicense}
-            onOpenLicenseModal={() => openLicenseModal('cipher')}
+            onBackToLauncher={isAdminEditMode ? undefined : onBackToLauncher}
           />
         )}
 
@@ -1415,7 +1478,7 @@ export const ThermophysicsWorkspace: React.FC<ThermophysicsWorkspaceProps> = ({
             isBasementLicensed={effectiveBasementLicensed}
             isBasementLocked={effectiveBasementLocked}
             onRequireBasementLicense={requireBasementLicense}
-            onOpenLicenseModal={() => openLicenseModal('basement')}
+            onBackToLauncher={isAdminEditMode ? undefined : onBackToLauncher}
             onOpenOverridesEditor={() => setIsOverridesEditorOpen(true)}
             onViewMoistureChart={() => setActiveTab('moisture')}
             onOpenAutoCad={() => {
@@ -1569,27 +1632,51 @@ export const ThermophysicsWorkspace: React.FC<ThermophysicsWorkspaceProps> = ({
         </div>
       )}
 
-      <LicenseModal
-        isOpen={isLicenseModalOpen}
-        subject="teplofiz"
-        initialScope={licenseModalScope}
-        onClose={() => setIsLicenseModalOpen(false)}
-        onSuccess={handleLicenseActivated}
-        onOpenChangeRequest={() => {
-          setChangeRequestScope(activeTab === 'basement' ? 'basement' : 'cipher');
-          setIsChangeRequestModalOpen(true);
-        }}
-      />
-
       <ChangeRequestModal
         isOpen={isChangeRequestModalOpen}
         appId="thermophysics"
-        activeKeyHash={activeKeyHash}
-        activeKeyPreview={lockedState.rawCipherPreview || formatCipherString(cipher)}
-        currentSnapshot={cipher as unknown as Record<string, unknown>}
+        scope={changeRequestScope}
+        activeKeyHash={
+          changeRequestScope === 'basement'
+            ? basementKeyHash || cipherKeyHash || activeKeyHash
+            : cipherKeyHash || basementKeyHash || activeKeyHash
+        }
+        activeKeyPreview={
+          changeRequestScope === 'basement'
+            ? formatBasementPreview(
+                extractBasementOverrides(cipher.overrides) as Record<string, unknown>
+              )
+            : lockedState.rawCipherPreview || formatCipherString(cipher)
+        }
+        currentSnapshot={
+          (changeRequestScope === 'basement'
+            ? extractBasementOverrides(cipher.overrides)
+            : cipher) as unknown as Record<string, unknown>
+        }
         adminTelegram={creatorInfo.telegram}
         onClose={() => setIsChangeRequestModalOpen(false)}
-        onSubmitted={(msg) => showToast(msg)}
+        onSubmitted={(msg, rec) => {
+          showToast(msg);
+          if (rec?.status === 'approved') {
+            const snapC = getLockedSnapshot<Partial<DecodedCipher>>('cipher');
+            if (snapC && (snapC.cityCode || snapC.rawCipher)) {
+              const resolvedC = resolveRemoteCipher(snapC, cipherRef.current);
+              setCipher(resolvedC);
+              setDraftCipher(resolvedC);
+              setIsCipherLocked(isCalculationLocked('cipher'));
+            }
+            const snapB = getLockedSnapshot<Record<string, unknown>>('basement');
+            if (snapB && Object.keys(snapB).length > 0) {
+              const normalizedB = normalizeRemoteBasementOverrides(snapB);
+              setCipher((cur) => ({
+                ...cur,
+                overrides: mergeBasementOverrides(cur.overrides, normalizedB),
+              }));
+              setBasementDraftOverrides(normalizedB);
+              setIsBasementLocked(isCalculationLocked('basement'));
+            }
+          }
+        }}
       />
 
       <ExcelPasswordModal
@@ -1599,9 +1686,7 @@ export const ThermophysicsWorkspace: React.FC<ThermophysicsWorkspaceProps> = ({
         onAuthorizedExport={
           passwordModalTarget === 'word' ? handleConfirmedExportWord : handleConfirmedExportExcel
         }
-        onOpenLicenseModal={() =>
-          openLicenseModal(effectiveCipherLicensed ? 'basement' : 'cipher')
-        }
+        onBackToLauncher={isAdminEditMode ? undefined : onBackToLauncher}
       />
 
       <MaterialsCatalogModal
@@ -1661,10 +1746,18 @@ export const ThermophysicsWorkspace: React.FC<ThermophysicsWorkspaceProps> = ({
               : {}),
             overrides: nextOv,
           };
+          const prevCommittedBasement = extractBasementOverrides(cipher.overrides);
+          const bOv = extractBasementOverrides(safeCipher.overrides);
+          const basementChanged = JSON.stringify(bOv) !== JSON.stringify(prevCommittedBasement);
+          const prevNonBasement = stripBasementOverrides(cipher.overrides);
+          const nextNonBasement = stripBasementOverrides(safeCipher.overrides);
+          const nonBasementChanged =
+            JSON.stringify(nextNonBasement) !== JSON.stringify(prevNonBasement);
+
           setCipher(safeCipher);
           if (isCipherLocked) {
             setDraftCipher(safeCipher);
-            if (!isApplyingRemoteRef.current) {
+            if (!isApplyingRemoteRef.current && nonBasementChanged) {
               lockCalculation('cipher', safeCipher, safeCipher.rawCipher);
               void syncLockToCloud('cipher', safeCipher, safeCipher.rawCipher, false);
             }
@@ -1674,15 +1767,10 @@ export const ThermophysicsWorkspace: React.FC<ThermophysicsWorkspaceProps> = ({
               overrides: nextOv,
             }));
           }
-          const prevCommittedBasement = extractBasementOverrides(cipher.overrides);
-          const bOv = extractBasementOverrides(safeCipher.overrides);
-          if (
-            isBasementLocked ||
-            JSON.stringify(bOv) !== JSON.stringify(prevCommittedBasement)
-          ) {
+          if (isBasementLocked || basementChanged) {
             setBasementDraftOverrides(bOv);
           }
-          if (isBasementLocked && !isApplyingRemoteRef.current) {
+          if (isBasementLocked && basementChanged && !isApplyingRemoteRef.current) {
             const preview = formatBasementPreview(bOv as Record<string, unknown>);
             lockCalculation('basement', bOv, preview);
             void syncLockToCloud('basement', bOv, preview, false);

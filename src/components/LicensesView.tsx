@@ -39,7 +39,14 @@ import {
   Unlock,
   Zap,
 } from 'lucide-react';
-import { ManagedLicenseRecord, RegisteredApp, BuiltInAppId } from '../types/licensing';
+import {
+  BuiltInAppId,
+  CalculationKey,
+  CalculationStatesMap,
+  ManagedLicenseRecord,
+  RegisteredApp,
+  StandardCalculationKey,
+} from '../types/licensing';
 import {
   CALCULATION_DEFINITIONS,
   STANDARD_CALCULATION_KEYS,
@@ -48,6 +55,7 @@ import {
   getAllRegisteredApps,
   getPresetCalculations,
   hasAnyAccessForApp,
+  normalizeCalculationStates,
 } from '../logic/appRegistry';
 import { getSafeLicenseTelegramUrl, getSafeTelHref } from '../logic/contacts';
 import { exportLicensesToExcel } from '../export/excelExport';
@@ -265,9 +273,12 @@ interface LicensesViewProps {
   onSaveCalculationParams: (
     license: ManagedLicenseRecord,
     params: {
+      calcKey?: CalculationKey;
       rawCipherPreview?: string;
       cipherSnapshot?: Record<string, unknown> | null;
       basementOverrides?: Record<string, unknown> | null;
+      calculationStates?: CalculationStatesMap;
+      slotSnapshot?: Record<string, unknown> | null;
       locked: boolean;
       actionLabel?: string;
       details?: string;
@@ -818,6 +829,20 @@ export const LicensesView: React.FC<LicensesViewProps> = ({
                         Boolean(rec.enabledCalculations?.ecology_2)
                       ? 'basement'
                       : 'cipher';
+                  const slotStates = normalizeCalculationStates(rec.calculationStates, {
+                    locked: rec.locked,
+                    lockedAt: rec.lockedAt,
+                    rawCipherPreview: rec.rawCipherPreview,
+                    cipherSnapshot: rec.cipherSnapshot,
+                    basementOverrides: rec.basementOverrides,
+                    subject: rec.subject,
+                    lastAppId: rec.lastAppId,
+                    scope: rec.scope,
+                  });
+                  const lockedSlotKeys = STANDARD_CALCULATION_KEYS.filter((k) =>
+                    Boolean(slotStates[k]?.locked)
+                  );
+                  const isAnyLocked = lockedSlotKeys.length > 0 || rec.locked;
                   const isPickerOpen = openPickerHash === rec.keyHash;
 
                   return (
@@ -825,17 +850,21 @@ export const LicensesView: React.FC<LicensesViewProps> = ({
                       <div
                         data-testid={`license-fixation-box-${rec.keyHash}`}
                         className={`rounded-xl p-3 border space-y-2 ${
-                          rec.locked
+                          isAnyLocked
                             ? 'bg-amber-950/20 border-amber-500/35'
                             : 'bg-slate-950/80 border-slate-800'
                         }`}
                       >
                         <div className="flex flex-wrap items-center justify-between gap-2">
                           <div className="flex flex-wrap items-center gap-2 text-xs font-bold">
-                            {rec.locked ? (
+                            {isAnyLocked ? (
                               <span className="inline-flex items-center gap-1.5 text-amber-300">
                                 <Lock className="w-3.5 h-3.5 text-amber-400" />
-                                <span>Расчёт зафиксирован (кнопка «Рассчитать» нажата)</span>
+                                <span>
+                                  {lockedSlotKeys.length > 0
+                                    ? `Зафиксировано расчётов: ${lockedSlotKeys.length} из 5`
+                                    : 'Расчёт зафиксирован (кнопка «Рассчитать» нажата)'}
+                                </span>
                               </span>
                             ) : (
                               <span className="inline-flex items-center gap-1.5 text-emerald-300">
@@ -847,14 +876,14 @@ export const LicensesView: React.FC<LicensesViewProps> = ({
                               className={`text-[10px] px-2 py-0.5 rounded border font-semibold ${
                                 rec.activated
                                   ? 'bg-emerald-500/10 text-emerald-300 border-emerald-500/30'
-                                  : rec.locked
+                                  : isAnyLocked
                                   ? 'bg-sky-500/10 text-sky-300 border-sky-500/30'
                                   : 'bg-slate-800 text-slate-400 border-slate-700'
                               }`}
                             >
                               {rec.activated
                                 ? 'Активирован'
-                                : rec.locked
+                                : isAnyLocked
                                 ? 'Предзаполнен (ожидает ввода)'
                                 : 'Не вводился'}
                             </span>
@@ -872,6 +901,94 @@ export const LicensesView: React.FC<LicensesViewProps> = ({
                               ? `Обновлено: ${new Date(rec.updatedAt).toLocaleString('ru-RU')}`
                               : ''}
                           </span>
+                        </div>
+
+                        {/* Независимый статус и фиксация по каждому из 5 расчётов */}
+                        <div
+                          data-testid={`license-slots-status-${rec.keyHash}`}
+                          className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-1.5"
+                        >
+                          {STANDARD_CALCULATION_KEYS.map((slotKey: StandardCalculationKey) => {
+                            const def = CALCULATION_DEFINITIONS[slotKey];
+                            const slot = slotStates[slotKey];
+                            const slotLocked = Boolean(slot?.locked);
+                            const slotPreview = (slot?.rawCipherPreview || '').trim();
+                            const hasSlotData = Boolean(slotPreview || slot?.snapshot);
+                            const slotSection: 'cipher' | 'basement' | 'economics' =
+                              slotKey === 'thermophysics_2'
+                                ? 'basement'
+                                : slotKey === 'ecology_2'
+                                ? 'economics'
+                                : 'cipher';
+
+                            return (
+                              <div
+                                key={slotKey}
+                                className={`rounded-lg border px-2 py-1.5 text-[10px] space-y-1 ${
+                                  slotLocked
+                                    ? 'bg-amber-950/35 border-amber-500/40'
+                                    : hasSlotData
+                                    ? 'bg-slate-900/90 border-emerald-500/30'
+                                    : 'bg-slate-900/50 border-slate-800/80'
+                                }`}
+                              >
+                                <div className="flex items-center justify-between gap-1">
+                                  <span className="font-semibold text-slate-200 truncate">
+                                    {def.shortLabel}
+                                  </span>
+                                  {slotLocked ? (
+                                    <Lock className="w-3 h-3 text-amber-400 shrink-0" />
+                                  ) : (
+                                    <Unlock className="w-3 h-3 text-slate-500 shrink-0" />
+                                  )}
+                                </div>
+                                <div className="font-mono text-[10px] text-slate-300 truncate" title={slotPreview}>
+                                  {slotPreview || (slot?.snapshot ? 'Данные сохранены' : 'Не задан')}
+                                </div>
+                                <div className="flex items-center justify-between gap-1 pt-0.5">
+                                  {onLoadUserCalculation && (
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        onLoadUserCalculation({
+                                          appId: def.appId as BuiltInAppId,
+                                          section: slotSection,
+                                          license: rec,
+                                        })
+                                      }
+                                      className="text-[10px] text-sky-400 hover:text-sky-300 hover:underline cursor-pointer"
+                                    >
+                                      Открыть
+                                    </button>
+                                  )}
+                                  {slotLocked && (
+                                    <button
+                                      type="button"
+                                      disabled={unlockingHash === rec.keyHash}
+                                      data-testid={`unlock-slot-${slotKey}-${rec.keyHash}`}
+                                      onClick={async () => {
+                                        setUnlockingHash(rec.keyHash);
+                                        try {
+                                          await onSaveCalculationParams(rec, {
+                                            calcKey: slotKey,
+                                            rawCipherPreview: slotPreview,
+                                            locked: false,
+                                            actionLabel: `Снятие фиксации: ${def.shortLabel}`,
+                                            details: `Снята фиксация слота «${def.shortLabel}» (${slotPreview || 'без превью'})`,
+                                          });
+                                        } finally {
+                                          setUnlockingHash(null);
+                                        }
+                                      }}
+                                      className="ml-auto px-1.5 py-0.5 rounded bg-amber-600/25 hover:bg-amber-600/45 text-amber-200 border border-amber-500/40 text-[9px] font-semibold cursor-pointer disabled:opacity-50"
+                                    >
+                                      Снять фикс.
+                                    </button>
+                                  )}
+                                </div>
+                              </div>
+                            );
+                          })}
                         </div>
 
                         <div className="space-y-1.5 text-xs">
@@ -1080,7 +1197,7 @@ export const LicensesView: React.FC<LicensesViewProps> = ({
                             />
                           </button>
 
-                          {rec.locked && (
+                          {isAnyLocked && (
                             <button
                               type="button"
                               disabled={unlockingHash === rec.keyHash}

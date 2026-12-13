@@ -48,7 +48,7 @@ interface TaskCipherInputProps {
   isCipherLicensed?: boolean;
   isBasementLicensed?: boolean;
   onRequireCipherLicense?: (message?: string) => void;
-  onOpenLicenseModal?: () => void;
+  onBackToLauncher?: () => void;
 }
 
 function getCipherSignature(c: DecodedCipher): string {
@@ -97,7 +97,7 @@ export const TaskCipherInput: React.FC<TaskCipherInputProps> = ({
   isCipherLicensed = true,
   isBasementLicensed = false,
   onRequireCipherLicense,
-  onOpenLicenseModal,
+  onBackToLauncher,
 }) => {
   const isWordLicensed = Boolean(isCipherLicensed && isBasementLicensed);
   const [citySearch, setCitySearch] = useState('');
@@ -237,11 +237,15 @@ export const TaskCipherInput: React.FC<TaskCipherInputProps> = ({
           </div>
           <button
             type="button"
-            onClick={() => onRequireCipherLicense?.('Для ввода собственного шифра активируйте ключ расчёта по шифру.')}
-            className="px-4 py-2.5 rounded-xl bg-blue-600 hover:bg-blue-500 text-white font-semibold text-xs shadow-md shadow-blue-950/50 transition flex items-center justify-center space-x-2 shrink-0 cursor-pointer"
+            onClick={() =>
+              onBackToLauncher
+                ? onBackToLauncher()
+                : onRequireCipherLicense?.('Для ввода собственного шифра активируйте ключ на главном экране.')
+            }
+            className="px-4 py-2.5 rounded-xl bg-blue-600 hover:bg-blue-500 text-white font-semibold text-xs shadow-md shadow-blue-950/50 transition flex items-center justify-center space-x-2 shrink-0 cursor-pointer whitespace-nowrap"
           >
             <KeyRound className="w-4 h-4" />
-            <span>Ввести ключ для шифра</span>
+            <span>Ввести ключ на главной</span>
           </button>
         </div>
       )}
@@ -584,7 +588,7 @@ export const TaskCipherInput: React.FC<TaskCipherInputProps> = ({
               <Sliders className="w-3.5 h-3.5" />
               <span>{hasOverrides ? 'Редактор данных (есть правки)' : 'Редактировать все данные'}</span>
               {hasOverrides && (
-                <span className="w-2 h-2 rounded-full bg-amber-400 animate-pulse ml-1" />
+                <span className="w-2 h-2 rounded-full bg-amber-400 ml-1" />
               )}
             </button>
           )}
@@ -669,14 +673,14 @@ export const TaskCipherInput: React.FC<TaskCipherInputProps> = ({
                   </p>
                 </div>
               </div>
-              {onOpenLicenseModal && (
+              {onBackToLauncher && (
                 <button
                   type="button"
-                  onClick={onOpenLicenseModal}
-                  className="px-3 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 text-xs font-medium transition flex items-center justify-center gap-1.5 shrink-0 cursor-pointer"
+                  onClick={onBackToLauncher}
+                  className="px-3 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 text-xs font-medium transition flex items-center justify-center gap-1.5 shrink-0 cursor-pointer whitespace-nowrap"
                 >
                   <KeyRound className="w-3.5 h-3.5 text-slate-400" />
-                  <span>Управление ключом</span>
+                  <span>Ключ на главной</span>
                 </button>
               )}
             </div>

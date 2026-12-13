@@ -2,12 +2,11 @@
  * @license
  * SPDX-License-Identifier: Apache-2.0
  * Мост лицензирования для модуля «ТГУ-Калькулятор» (БНТУ)
- * поверх единого облачного сервиса Cloudflare Workers + D1.
+ * поверх единого облачного сервиса Cloudflare Workers + D1 (строго изолированный слот tgu_1).
  */
 
 import {
   ActivationResult,
-  ActiveLicenseSession,
   LicenseScope,
   LicenseStatus,
   ManagedLicenseRecord,
@@ -17,11 +16,11 @@ import {
   getActiveSession,
   getAllActiveSessionsForSubject,
   getCachedLicenseSnapshot,
+  getCalculationSlotState,
   getLicenseStatus as coreGetLicenseStatus,
-  getLockedStateForSubject,
   hasCalculationAccess,
   isMasterLicenseActive as coreIsMasterLicenseActive,
-  saveActiveSession,
+  saveCalculationSlotLocally,
   subscribeLicenseChanges as coreSubscribeLicenseChanges,
 } from '../../../logic/licenseCore';
 import {
@@ -33,6 +32,7 @@ export type { ActivationResult, LicenseScope, LicenseStatus, ManagedLicenseRecor
 
 const SUBJECT = 'tgu' as const;
 const APP_ID = 'tgu' as const;
+const CALC_KEY = 'tgu_1' as const;
 
 export function getLicenseStatus(): LicenseStatus {
   return coreGetLicenseStatus(SUBJECT);
@@ -68,60 +68,49 @@ export function subscribeLicenseChanges(callback: () => void): () => void {
   return coreSubscribeLicenseChanges(callback);
 }
 
-export function isCalculationLocked(scope: LicenseScope = 'cipher'): boolean {
-  const state = getLockedStateForSubject(SUBJECT);
-  if (state.isMaster) return false;
-  return scope === 'basement' ? state.basementLocked : state.cipherLocked;
+export function isCalculationLocked(_scope: LicenseScope = 'cipher'): boolean {
+  if (isMasterLicenseActive()) return false;
+  const slot = getCalculationSlotState(CALC_KEY, SUBJECT);
+  return Boolean(slot?.locked);
 }
 
-export function getLockedSnapshot<T = unknown>(scope: LicenseScope = 'cipher'): T | null {
-  const state = getLockedStateForSubject(SUBJECT);
-  const raw = scope === 'basement' ? state.basementOverrides : state.cipherSnapshot;
-  return (raw as T | null) ?? null;
+export function getLockedSnapshot<T = unknown>(_scope: LicenseScope = 'cipher'): T | null {
+  const slot = getCalculationSlotState(CALC_KEY, SUBJECT);
+  return (slot?.snapshot as T | null) ?? null;
 }
 
-export function clearCalculationLock(scope: LicenseScope = 'cipher'): void {
-  const sessions = getAllActiveSessionsForSubject(SUBJECT);
-  for (const s of sessions) {
-    const next: ActiveLicenseSession = {
-      ...s,
-      ...(scope === 'basement' ? { basementOverrides: null } : { cipherSnapshot: null }),
-    };
-    const stillHasOther = Boolean(
-      (next.cipherSnapshot && Object.keys(next.cipherSnapshot).length > 0) ||
-        (next.basementOverrides && Object.keys(next.basementOverrides).length > 0)
-    );
-    next.locked = stillHasOther;
-    saveActiveSession(next);
-  }
+export function clearCalculationLock(_scope: LicenseScope = 'cipher'): void {
+  saveCalculationSlotLocally(SUBJECT, CALC_KEY, {
+    locked: false,
+    lockedAt: null,
+    rawCipherPreview: '',
+    snapshot: null,
+  });
 }
 
 export function lockCalculation(
-  scope: LicenseScope,
+  _scope: LicenseScope,
   snapshot: unknown,
   rawPreview?: string
 ): void {
   if (isMasterLicenseActive()) return;
-  const sessions = getAllActiveSessionsForSubject(SUBJECT);
+  const prevSlot = getCalculationSlotState(CALC_KEY, SUBJECT);
   const obj = snapshot && typeof snapshot === 'object' ? (snapshot as Record<string, unknown>) : null;
-  for (const s of sessions) {
-    if (!s.active) continue;
-    const updated: ActiveLicenseSession = {
-      ...s,
-      locked: true,
-      lockedAt: s.lockedAt || new Date().toISOString(),
-      rawCipherPreview:
-        rawPreview && rawPreview.trim()
-          ? rawPreview.trim().slice(0, 200)
-          : s.rawCipherPreview || '',
-      ...(scope === 'basement' ? { basementOverrides: obj } : { cipherSnapshot: obj }),
-    };
-    saveActiveSession(updated);
-  }
+  saveCalculationSlotLocally(SUBJECT, CALC_KEY, {
+    locked: true,
+    lockedAt: prevSlot?.lockedAt || new Date().toISOString(),
+    rawCipherPreview:
+      rawPreview && rawPreview.trim()
+        ? rawPreview.trim().slice(0, 200)
+        : prevSlot?.rawCipherPreview || '',
+    snapshot: obj,
+    updatedAt: new Date().toISOString(),
+    revision: prevSlot?.revision ?? 0,
+  });
 }
 
 export async function syncLockToCloud(
-  scope: LicenseScope,
+  _scope: LicenseScope,
   snapshot: unknown,
   rawPreview?: string,
   _isInitialLock = false
@@ -130,9 +119,10 @@ export async function syncLockToCloud(
   await syncCalculationLockToCloud({
     subject: SUBJECT,
     appId: APP_ID,
-    scope,
+    scope: 'cipher',
+    calcKey: CALC_KEY,
     rawCipherPreview: rawPreview,
-    ...(scope === 'basement' ? { basementOverrides: obj } : { cipherSnapshot: obj }),
+    cipherSnapshot: obj,
   });
 }
 
@@ -167,7 +157,9 @@ export function subscribeToActiveLicenseCloud(
         return;
       }
       const master = Boolean(session.isMaster || isMasterLicenseActive());
-      const state = getLockedStateForSubject(SUBJECT);
+      const slot =
+        session.calculationStates?.[CALC_KEY] ??
+        getCalculationSlotState(CALC_KEY, SUBJECT, keyHash);
       const hasTguAccess =
         master ||
         Boolean(session.enabledCalculations?.tgu_1) ||
@@ -176,10 +168,10 @@ export function subscribeToActiveLicenseCloud(
       handlers.onRemoteUpdate?.(
         {
           isMaster: master,
-          locked: master ? false : state.cipherLocked,
+          locked: master ? false : Boolean(slot?.locked),
           hasTguAccess,
-          rawCipherPreview: session.rawCipherPreview || state.rawCipherPreview,
-          cipherSnapshot: (session.cipherSnapshot ?? state.cipherSnapshot) as Record<string, unknown> | null,
+          rawCipherPreview: slot?.rawCipherPreview || '',
+          cipherSnapshot: (slot?.snapshot ?? null) as Record<string, unknown> | null,
         },
         isPush
       );

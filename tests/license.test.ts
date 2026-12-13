@@ -57,17 +57,21 @@ import {
 } from '../src/logic/appRegistry';
 import {
   activateLicenseLocal,
+  activateUnifiedLicenseLocal,
   cacheLicenseSnapshot,
   clearAllLicenses,
   createUnifiedLicenseLocal,
   generateUnifiedLicenseKey,
   getAllLocalManagedLicenses,
   getCachedLicenseSnapshot,
+  getCalculationSlotState,
   getLicenseStatus,
   getLockedStateForSubject,
+  getUnifiedActiveLicenseOverview,
   hashLicenseKey,
   hasCalculationAccess,
   saveActiveSession,
+  saveCalculationSlotLocally,
   toggleLocalMasterKeyForApp,
 } from '../src/logic/licenseCore';
 import { applyChangeRequestToLicense } from '../src/logic/applyChangeRequest';
@@ -103,6 +107,8 @@ import { DEFAULT_CIPHER as THERMO_DEFAULT_CIPHER } from '../src/apps/thermophysi
 import { calculateCoursework as calculateThermophysicsCoursework } from '../src/apps/thermophysics/logic/calculations';
 import { DEFAULT_CIPHER as ECO_DEFAULT_CIPHER } from '../src/apps/ecology/logic/decodeCipher';
 import { calculateCoursework as calculateEcologyCoursework } from '../src/apps/ecology/logic/calculations';
+import { BUILDING_TYPES } from '../src/apps/thermophysics/data/buildingTypes';
+import { preserveLockedBasementOverrides } from '../src/apps/thermophysics/components/BasementCalculator';
 import {
   DEFAULT_TGU_SARATOV_MOSCOW_INPUT,
   calculateTguCoursework,
@@ -513,4 +519,273 @@ test('Thermophysics, Ecology, and TGU calculation engines produce valid finite r
   assert.ok(Number.isFinite(tguResult.heatBalance.B_unitPerSec) && tguResult.heatBalance.B_unitPerSec > 0);
   assert.ok(Number.isFinite(tguResult.heatBalance.etaGross) && tguResult.heatBalance.etaGross > 50);
 });
+
+test('unified activation + 5-slot isolation keeps ciphers and locks independent per calculation', async () => {
+  const created = await createUnifiedLicenseLocal({
+    ownerName: 'Сидоров С. С.',
+    enabledCalculations: {
+      thermophysics_1: true,
+      thermophysics_2: true,
+      ecology_1: true,
+      ecology_2: false,
+      tgu_1: true,
+    },
+  });
+
+  const unifiedRes = await activateUnifiedLicenseLocal(created.keyCode);
+  assert.equal(unifiedRes.success, true);
+  assert.deepEqual(unifiedRes.activatedApps.sort(), ['ecology', 'tgu', 'thermophysics']);
+
+  const overview = getUnifiedActiveLicenseOverview();
+  assert.ok(overview);
+  assert.equal(overview.enabledCalculations.thermophysics_1, true);
+  assert.equal(overview.enabledCalculations.ecology_2, false);
+
+  saveCalculationSlotLocally('teplofiz', 'thermophysics_1', {
+    locked: true,
+    lockedAt: '2026-03-01T10:00:00.000Z',
+    rawCipherPreview: 'Жилое-Минск-С1',
+    snapshot: { rawCipher: 'Жилое-Минск-С1' },
+    updatedAt: '2026-03-01T10:00:00.000Z',
+    revision: 1,
+  });
+
+  // Locking thermophysics_1 must NOT leak into thermophysics_2, ecology_1, or tgu_1
+  assert.equal(Boolean(getCalculationSlotState('thermophysics_1', 'teplofiz')?.locked), true);
+  assert.equal(Boolean(getCalculationSlotState('thermophysics_2', 'teplofiz')?.locked), false);
+  assert.equal(Boolean(getCalculationSlotState('ecology_1', 'ecology')?.locked), false);
+  assert.equal(Boolean(getCalculationSlotState('tgu_1', 'tgu')?.locked), false);
+
+  saveCalculationSlotLocally('ecology', 'ecology_1', {
+    locked: true,
+    lockedAt: '2026-03-01T10:05:00.000Z',
+    rawCipherPreview: 'Брест-Мазут-Т1',
+    snapshot: { cityId: 'Брест', fuelId: 'Мазут' },
+    updatedAt: '2026-03-01T10:05:00.000Z',
+    revision: 1,
+  });
+
+  assert.equal(getCalculationSlotState('thermophysics_1', 'teplofiz')?.rawCipherPreview, 'Жилое-Минск-С1');
+  assert.equal(getCalculationSlotState('ecology_1', 'ecology')?.rawCipherPreview, 'Брест-Мазут-Т1');
+  assert.equal(Boolean(getCalculationSlotState('ecology_2', 'ecology')?.locked), false);
+  assert.equal(Boolean(getCalculationSlotState('tgu_1', 'tgu')?.locked), false);
+
+  clearAllLicenses('teplofiz');
+  clearAllLicenses('ecology');
+  clearAllLicenses('tgu');
+});
+
+test('applyChangeRequestToLicense mutates only target slot across ecology/tgu/basement and stays locked', () => {
+  const baseLicense: ManagedLicenseRecord = {
+    keyHash: 'hash_multi_slot',
+    keyCode: 'UNI-SLOT-9999-8888',
+    ownerName: 'Тестов Т. Т.',
+    scope: 'cipher',
+    subject: 'teplofiz',
+    pairId: 'pair-multi',
+    active: true,
+    activated: true,
+    locked: true,
+    lockedAt: '2026-01-01T10:00:00.000Z',
+    rawCipherPreview: 'ТФ Шифр 1',
+    calculationStates: {
+      thermophysics_1: {
+        locked: true,
+        lockedAt: '2026-01-01T10:00:00.000Z',
+        rawCipherPreview: 'ТФ Шифр 1',
+        snapshot: { cityCode: 'Минск', wallCode: 'С1' },
+      },
+      thermophysics_2: {
+        locked: true,
+        lockedAt: '2026-01-01T10:00:00.000Z',
+        rawCipherPreview: 'Подвал 20x10',
+        snapshot: { basementPlan: { longSide: 20, shortSide: 10, floorArea: 200 } },
+      },
+      ecology_1: {
+        locked: true,
+        lockedAt: '2026-01-01T10:00:00.000Z',
+        rawCipherPreview: 'Эко Шифр 1',
+        snapshot: { cityId: 'Гродно', fuelId: 'Уголь' },
+      },
+      ecology_2: {
+        locked: true,
+        lockedAt: '2026-01-01T10:00:00.000Z',
+        rawCipherPreview: 'Зона 1',
+        snapshot: { economicsOverrides: { zoneId: 'zone1' } },
+      },
+      tgu_1: {
+        locked: true,
+        lockedAt: '2026-01-01T10:00:00.000Z',
+        rawCipherPreview: 'ТГУ Вариант 1',
+        snapshot: { fuelCode: 'Г1', boilerId: 'ДЕ-10' },
+      },
+    },
+    notes: '',
+    isBuiltIn: false,
+    isMaster: false,
+    masterApps: [],
+    enabledCalculations: {
+      thermophysics_1: true,
+      thermophysics_2: true,
+      ecology_1: true,
+      ecology_2: true,
+      tgu_1: true,
+    },
+    adminRevision: 1,
+    source: 'cloud',
+  };
+
+  const ecoPatch = applyChangeRequestToLicense(baseLicense, {
+    id: 'req-eco',
+    appId: 'ecology',
+    scope: 'cipher',
+    requesterName: 'Тестов Т. Т.',
+    requestedChanges: [
+      { fieldKey: 'rawCipher', fieldLabel: 'Шифр экологии', currentValue: 'Эко Шифр 1', targetValue: 'Витебск-Газ-Т2' },
+    ],
+  });
+  assert.equal(ecoPatch.targetCalcKey, 'ecology_1');
+  assert.equal(ecoPatch.slotLocked, true);
+  assert.equal(ecoPatch.calculationStates.ecology_1?.rawCipherPreview, 'Витебск-Газ-Т2');
+  assert.equal(ecoPatch.calculationStates.thermophysics_1?.rawCipherPreview, 'ТФ Шифр 1');
+  assert.equal(ecoPatch.calculationStates.tgu_1?.rawCipherPreview, 'ТГУ Вариант 1');
+
+  const tguPatch = applyChangeRequestToLicense(baseLicense, {
+    id: 'req-tgu',
+    appId: 'tgu',
+    scope: 'cipher',
+    requesterName: 'Тестов Т. Т.',
+    requestedChanges: [
+      { fieldKey: 'boilerId', fieldLabel: 'Котёл', currentValue: 'ДЕ-10', targetValue: 'ДКВр-20 — паровой' },
+    ],
+  });
+  assert.equal(tguPatch.targetCalcKey, 'tgu_1');
+  assert.equal(tguPatch.slotLocked, true);
+  assert.equal((tguPatch.calculationStates.tgu_1?.snapshot as Record<string, unknown>)?.boilerId, 'ДКВр-20');
+  assert.equal(tguPatch.calculationStates.ecology_1?.rawCipherPreview, 'Эко Шифр 1');
+});
+
+test('Thermophysics floor norm delta_t_norm_floor is 2.0 C for industrial/wet/warehouse and 0.8 C for others', () => {
+  assert.equal(BUILDING_TYPES.industrial.delta_t_norm_floor, 2.0);
+  assert.equal(BUILDING_TYPES.wet_industrial.delta_t_norm_floor, 2.0);
+  assert.equal(BUILDING_TYPES.warehouse.delta_t_norm_floor, 2.0);
+
+  for (const id of ['residential', 'administrative', 'public', 'school', 'kindergarten', 'hospital'] as const) {
+    assert.equal(BUILDING_TYPES[id].delta_t_norm_floor, 0.8, `Expected 0.8 for ${id}`);
+  }
+
+  const resCoursework = calculateThermophysicsCoursework({
+    ...THERMO_DEFAULT_CIPHER,
+    buildingType: 'Жилое',
+    buildingTypeId: 'residential',
+  });
+  assert.equal(resCoursework.basement.delta_t_floor_norm, 0.8);
+
+  const indCoursework = calculateThermophysicsCoursework({
+    ...THERMO_DEFAULT_CIPHER,
+    buildingType: 'Производственное',
+    buildingTypeId: 'industrial',
+  });
+  assert.equal(indCoursework.basement.delta_t_floor_norm, 2.0);
+
+  const warehouseCoursework = calculateThermophysicsCoursework({
+    ...THERMO_DEFAULT_CIPHER,
+    buildingType: 'Складское / С-х',
+    buildingTypeId: 'warehouse',
+  });
+  assert.equal(warehouseCoursework.basement.delta_t_floor_norm, 2.0);
+
+  const publicCoursework = calculateThermophysicsCoursework({
+    ...THERMO_DEFAULT_CIPHER,
+    buildingType: 'Общественное',
+    buildingTypeId: 'public',
+  });
+  assert.equal(publicCoursework.basement.delta_t_floor_norm, 0.8);
+});
+
+test('preserveLockedBasementOverrides locks plan, alpha_n_basement, and pipe scheme, keeping R_plinth, airExchangeRate, and totalLength editable', () => {
+  const lockedPrev = {
+    alpha_n_basement: 6,
+    basementPlan: {
+      dimensionInputMode: 'area_length' as const,
+      floorArea: 300,
+      longSide: 25,
+      shortSide: 12,
+      basementHeight: 2.1,
+      cornerHeights: { topLeft: 0.9, topRight: 0.9, bottomRight: 0.9, bottomLeft: 0.9 },
+      activeWalls: { top: true, right: true, bottom: true, left: true },
+      zone1WallHeightMode: 'h_zab_plus_1m' as const,
+      zone1WallHeightCustom: 1.5,
+      R_plinth: 1.5,
+      airExchangeRate: 0.5,
+      networks: [
+        {
+          id: 'heating' as const,
+          enabled: true,
+          contourMode: 'supply_return' as const,
+          totalLength: 40,
+          d_in: 0.05,
+          delta_ins: 0.03,
+          lambda_ins: 0.04,
+          t_supply: 95,
+          t_return: 70,
+        },
+      ],
+    },
+  };
+
+  const tamperedNext = {
+    alpha_n_basement: 12,
+    basementPlan: {
+      dimensionInputMode: 'sides' as const,
+      floorArea: 999,
+      longSide: 50,
+      shortSide: 20,
+      basementHeight: 4.5,
+      cornerHeights: { topLeft: 2.0, topRight: 2.0, bottomRight: 2.0, bottomLeft: 2.0 },
+      activeWalls: { top: false, right: true, bottom: true, left: true },
+      zone1WallHeightMode: 'custom' as const,
+      zone1WallHeightCustom: 3.3,
+      R_plinth: 2.5,
+      airExchangeRate: 1.2,
+      networks: [
+        {
+          id: 'heating' as const,
+          enabled: false,
+          contourMode: 'single' as const,
+          totalLength: 88,
+          d_in: 0.15,
+          delta_ins: 0.08,
+          lambda_ins: 0.08,
+          t_supply: 130,
+          t_return: 50,
+        },
+      ],
+    },
+  };
+
+  const result = preserveLockedBasementOverrides(lockedPrev, tamperedNext);
+  assert.ok(result);
+  assert.equal(result.alpha_n_basement, 6);
+  assert.equal(result.basementPlan?.floorArea, 300);
+  assert.equal(result.basementPlan?.longSide, 25);
+  assert.equal(result.basementPlan?.shortSide, 12);
+  assert.equal(result.basementPlan?.basementHeight, 2.1);
+  assert.equal(result.basementPlan?.cornerHeights?.topLeft, 0.9);
+  assert.equal(result.basementPlan?.activeWalls?.top, true);
+  assert.equal(result.basementPlan?.zone1WallHeightMode, 'h_zab_plus_1m');
+  assert.equal(result.basementPlan?.zone1WallHeightCustom, 1.5);
+  // Editable after lock
+  assert.equal(result.basementPlan?.R_plinth, 2.5);
+  assert.equal(result.basementPlan?.airExchangeRate, 1.2);
+  // Network: contourMode and thermal/diameter specs stay locked, ONLY totalLength updates
+  const net = result.basementPlan?.networks?.[0];
+  assert.ok(net);
+  assert.equal(net.enabled, true);
+  assert.equal(net.contourMode, 'supply_return');
+  assert.equal(net.d_in, 0.05);
+  assert.equal(net.t_return, 70);
+  assert.equal(net.totalLength, 88);
+});
+
 

@@ -90,7 +90,7 @@ export const BasementLockedPlaceholder: React.FC<BasementLockedPlaceholderProps>
               className="w-full sm:w-auto px-6 py-3.5 rounded-2xl bg-blue-600 hover:bg-blue-500 text-white font-bold text-sm shadow-xl shadow-blue-900/50 transition flex items-center justify-center space-x-2.5 cursor-pointer"
             >
               <KeyRound className="w-4 h-4" />
-              <span>Ввести ключ для подвала</span>
+              <span>Ввести ключ на главной</span>
               <ChevronRight className="w-4 h-4 opacity-70" />
             </button>
 

@@ -54,6 +54,18 @@ export interface RegisteredApp {
   updatedAt?: string;
 }
 
+export interface CalculationSlotState {
+  locked: boolean;
+  lockedAt?: string | null;
+  rawCipherPreview?: string;
+  snapshot?: Record<string, unknown> | null;
+  updatedAt?: string | null;
+  revision?: number;
+}
+
+export type CalculationStatesMap = Partial<Record<StandardCalculationKey, CalculationSlotState>> &
+  Record<string, CalculationSlotState | undefined>;
+
 export interface ManagedLicenseRecord {
   keyHash: string;
   keyCode: string;
@@ -71,6 +83,7 @@ export interface ManagedLicenseRecord {
   rawCipherPreview?: string;
   cipherSnapshot?: Record<string, unknown> | null;
   basementOverrides?: Record<string, unknown> | null;
+  calculationStates?: CalculationStatesMap;
   lastAppId?: string | null;
   notes?: string;
   isBuiltIn?: boolean;
@@ -137,6 +150,7 @@ export interface ActiveLicenseSession {
   rawCipherPreview?: string;
   cipherSnapshot?: Record<string, unknown> | null;
   basementOverrides?: Record<string, unknown> | null;
+  calculationStates?: CalculationStatesMap;
   lastAppId?: string | null;
   adminRevision?: number;
   isMaster?: boolean;
@@ -157,6 +171,7 @@ export interface ActivationResult {
   rawCipherPreview?: string;
   cipherSnapshot?: Record<string, unknown> | null;
   basementOverrides?: Record<string, unknown> | null;
+  calculationStates?: CalculationStatesMap;
   lastAppId?: string | null;
   isMaster?: boolean;
   masterApps?: string[];
@@ -190,6 +205,14 @@ export interface LicenseStatus {
   isMaster: boolean;
   masterApps: string[];
   enabledCalculations: EnabledCalculationsMap;
+  calculationLocks?: Record<
+    string,
+    {
+      locked: boolean;
+      rawCipherPreview?: string;
+      updatedAt?: string | null;
+    }
+  >;
   adminRevision: number;
   keyHash?: string;
 }

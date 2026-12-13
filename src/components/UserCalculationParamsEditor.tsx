@@ -17,7 +17,18 @@ import {
   AlertTriangle,
   Sparkles,
 } from 'lucide-react';
-import { ManagedLicenseRecord } from '../types/licensing';
+import {
+  CalculationKey,
+  CalculationSlotState,
+  CalculationStatesMap,
+  ManagedLicenseRecord,
+  StandardCalculationKey,
+} from '../types/licensing';
+import {
+  CALCULATION_DEFINITIONS,
+  STANDARD_CALCULATION_KEYS,
+  normalizeCalculationStates,
+} from '../logic/appRegistry';
 import {
   FIELD_VALUE_OPTIONS,
   KNOWN_BASEMENT_FIELDS,
@@ -29,9 +40,12 @@ interface UserCalculationParamsEditorProps {
   onSave: (
     license: ManagedLicenseRecord,
     params: {
+      calcKey?: CalculationKey;
       rawCipherPreview: string;
-      cipherSnapshot: Record<string, unknown> | null;
-      basementOverrides: Record<string, unknown> | null;
+      cipherSnapshot?: Record<string, unknown> | null;
+      basementOverrides?: Record<string, unknown> | null;
+      calculationStates?: CalculationStatesMap;
+      slotSnapshot?: Record<string, unknown> | null;
       locked: boolean;
       actionLabel?: string;
       details?: string;
@@ -120,26 +134,69 @@ function isPlainObject(v: unknown): v is Record<string, unknown> {
   return Boolean(v && typeof v === 'object' && !Array.isArray(v));
 }
 
+function isSecondarySlotKey(calcKey: StandardCalculationKey): boolean {
+  return calcKey === 'thermophysics_2' || calcKey === 'ecology_2';
+}
+
+function getNormalizedSlots(license: ManagedLicenseRecord): CalculationStatesMap {
+  return normalizeCalculationStates(license.calculationStates, {
+    locked: license.locked,
+    lockedAt: license.lockedAt,
+    rawCipherPreview: license.rawCipherPreview,
+    cipherSnapshot: license.cipherSnapshot,
+    basementOverrides: license.basementOverrides,
+    subject: license.subject,
+    lastAppId: license.lastAppId,
+    scope: license.scope,
+  });
+}
+
+function resolveInitialSlotKey(license: ManagedLicenseRecord): StandardCalculationKey {
+  const slots = getNormalizedSlots(license);
+  const lockedWithData = STANDARD_CALCULATION_KEYS.find((k) => Boolean(slots[k]?.locked));
+  if (lockedWithData) return lockedWithData;
+  const anyWithData = STANDARD_CALCULATION_KEYS.find(
+    (k) => Boolean(slots[k]?.snapshot || slots[k]?.rawCipherPreview)
+  );
+  if (anyWithData) return anyWithData;
+  const firstEnabled = STANDARD_CALCULATION_KEYS.find((k) => Boolean(license.enabledCalculations?.[k]));
+  return firstEnabled || 'thermophysics_1';
+}
+
+function readSlotForEdit(license: ManagedLicenseRecord, calcKey: StandardCalculationKey) {
+  const slots = getNormalizedSlots(license);
+  const slot = slots[calcKey];
+  const secondary = isSecondarySlotKey(calcKey);
+  const snapObj = cloneRecord(slot?.snapshot);
+  return {
+    rawPreview: slot?.rawCipherPreview || '',
+    locked: Boolean(slot?.locked),
+    snapshot: secondary ? {} : snapObj,
+    basement: secondary ? snapObj : {},
+  };
+}
+
 export const UserCalculationParamsEditor: React.FC<UserCalculationParamsEditorProps> = ({
   license,
   onSave,
   onCancel,
 }) => {
-  const [rawPreview, setRawPreview] = useState<string>(license.rawCipherPreview || '');
-  const [locked, setLocked] = useState<boolean>(Boolean(license.locked));
-  const [snapshot, setSnapshot] = useState<Record<string, unknown>>(() =>
-    cloneRecord(license.cipherSnapshot)
+  const [selectedCalcKey, setSelectedCalcKey] = useState<StandardCalculationKey>(() =>
+    resolveInitialSlotKey(license)
   );
-  const [basement, setBasement] = useState<Record<string, unknown>>(() =>
-    cloneRecord(license.basementOverrides)
-  );
+  const initialSlotData = readSlotForEdit(license, selectedCalcKey);
+
+  const [rawPreview, setRawPreview] = useState<string>(initialSlotData.rawPreview);
+  const [locked, setLocked] = useState<boolean>(initialSlotData.locked);
+  const [snapshot, setSnapshot] = useState<Record<string, unknown>>(initialSlotData.snapshot);
+  const [basement, setBasement] = useState<Record<string, unknown>>(initialSlotData.basement);
 
   const [jsonMode, setJsonMode] = useState<boolean>(false);
   const [snapshotJsonText, setSnapshotJsonText] = useState<string>(() =>
-    license.cipherSnapshot ? JSON.stringify(license.cipherSnapshot, null, 2) : '{}'
+    JSON.stringify(initialSlotData.snapshot, null, 2)
   );
   const [basementJsonText, setBasementJsonText] = useState<string>(() =>
-    license.basementOverrides ? JSON.stringify(license.basementOverrides, null, 2) : '{}'
+    JSON.stringify(initialSlotData.basement, null, 2)
   );
 
   // Поля добавления нового произвольного параметра
@@ -159,17 +216,27 @@ export const UserCalculationParamsEditor: React.FC<UserCalculationParamsEditorPr
   const [saving, setSaving] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
-  useEffect(() => {
-    setRawPreview(license.rawCipherPreview || '');
-    setLocked(Boolean(license.locked));
-    const snap = cloneRecord(license.cipherSnapshot);
-    const base = cloneRecord(license.basementOverrides);
-    setSnapshot(snap);
-    setBasement(base);
-    setSnapshotJsonText(JSON.stringify(snap, null, 2));
-    setBasementJsonText(JSON.stringify(base, null, 2));
+  const loadSlotState = (targetLic: ManagedLicenseRecord, nextKey: StandardCalculationKey) => {
+    const data = readSlotForEdit(targetLic, nextKey);
+    setRawPreview(data.rawPreview);
+    setLocked(data.locked);
+    setSnapshot(data.snapshot);
+    setBasement(data.basement);
+    setSnapshotJsonText(JSON.stringify(data.snapshot, null, 2));
+    setBasementJsonText(JSON.stringify(data.basement, null, 2));
     setErrorMsg(null);
+  };
+
+  useEffect(() => {
+    const nextKey = resolveInitialSlotKey(license);
+    setSelectedCalcKey(nextKey);
+    loadSlotState(license, nextKey);
   }, [license]);
+
+  const handleSelectSlot = (nextKey: StandardCalculationKey) => {
+    setSelectedCalcKey(nextKey);
+    loadSlotState(license, nextKey);
+  };
 
   const handleToggleJsonMode = (nextJsonMode: boolean) => {
     setErrorMsg(null);
@@ -274,19 +341,40 @@ export const UserCalculationParamsEditor: React.FC<UserCalculationParamsEditorPr
     const nextBasement =
       Object.keys(finalBasementObj).length > 0 ? finalBasementObj : null;
 
+    const isSecondary = isSecondarySlotKey(selectedCalcKey);
+    const slotSnapshot = isSecondary ? nextBasement : nextSnapshot;
+    const prevSlots = getNormalizedSlots(license);
+    const prevSlot = prevSlots[selectedCalcKey];
+    const nowIso = new Date().toISOString();
+
+    const updatedSlot: CalculationSlotState = {
+      locked,
+      lockedAt: locked ? prevSlot?.lockedAt || nowIso : null,
+      rawCipherPreview: rawPreview.trim(),
+      snapshot: slotSnapshot,
+      updatedAt: nowIso,
+      revision: (prevSlot?.revision || 0) + 1,
+    };
+
+    const nextStates: CalculationStatesMap = {
+      ...prevSlots,
+      [selectedCalcKey]: updatedSlot,
+    };
+    const slotLabel = CALCULATION_DEFINITIONS[selectedCalcKey]?.shortLabel || selectedCalcKey;
+
     setSaving(true);
     try {
       await onSave(license, {
+        calcKey: selectedCalcKey,
+        slotSnapshot,
+        calculationStates: nextStates,
         rawCipherPreview: rawPreview.trim(),
-        cipherSnapshot: nextSnapshot,
-        basementOverrides: nextBasement,
+        ...(isSecondary ? { basementOverrides: nextBasement } : { cipherSnapshot: nextSnapshot }),
         locked,
-        actionLabel: 'Изменение параметров расчёта администратором',
-        details: `Превью: ${rawPreview.trim() || '—'}; параметров: ${
-          nextSnapshot ? Object.keys(nextSnapshot).length : 0
-        }; подвал/доп.: ${nextBasement ? Object.keys(nextBasement).length : 0}; фиксация: ${
-          locked ? 'да' : 'нет'
-        }`,
+        actionLabel: `Изменение параметров слота «${slotLabel}» администратором`,
+        details: `Слот: ${slotLabel}; превью: ${rawPreview.trim() || '—'}; полей: ${
+          slotSnapshot ? Object.keys(slotSnapshot).length : 0
+        }; фиксация: ${locked ? 'да' : 'нет'}`,
       });
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Не удалось сохранить параметры.');
@@ -585,11 +673,52 @@ export const UserCalculationParamsEditor: React.FC<UserCalculationParamsEditorPr
         </div>
       </div>
 
+      {/* Выбор редактируемого слота из 5 расчётов (не влияет на остальные 4) */}
+      {(() => {
+        const allSlots = getNormalizedSlots(license);
+        return (
+          <div className="space-y-1.5">
+            <span className="text-[11px] font-semibold text-slate-300 block">
+              Целевой расчёт (изменения сохраняются изолированно только в выбранный слот):
+            </span>
+            <div className="grid grid-cols-2 sm:grid-cols-5 gap-1.5">
+              {STANDARD_CALCULATION_KEYS.map((k) => {
+                const def = CALCULATION_DEFINITIONS[k];
+                const slot = allSlots[k];
+                const active = selectedCalcKey === k;
+                const hasData = Boolean(slot?.snapshot || slot?.rawCipherPreview);
+                return (
+                  <button
+                    key={k}
+                    type="button"
+                    data-testid={`editor-slot-${k}-${license.keyHash}`}
+                    onClick={() => handleSelectSlot(k)}
+                    className={`flex items-center justify-between gap-1 px-2.5 py-1.5 rounded-lg border text-left transition cursor-pointer ${
+                      active
+                        ? 'bg-indigo-600/35 border-indigo-400 text-white shadow'
+                        : 'bg-slate-950 border-slate-800 text-slate-300 hover:border-slate-700'
+                    }`}
+                  >
+                    <span className="text-[11px] font-semibold truncate">{def.shortLabel}</span>
+                    <span className="flex items-center gap-1 shrink-0">
+                      {slot?.locked && <Lock className="w-3 h-3 text-amber-400" />}
+                      {hasData && !slot?.locked && (
+                        <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />
+                      )}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        );
+      })()}
+
       {/* Превью шифра + статус фиксации */}
       <div className="grid grid-cols-1 md:grid-cols-3 gap-3 items-end">
         <div className="md:col-span-2 space-y-1">
           <label className="text-[11px] font-semibold text-sky-300 block">
-            Превью шифра / варианта (rawCipherPreview)
+            Превью шифра / варианта для слота «{CALCULATION_DEFINITIONS[selectedCalcKey].shortLabel}»
           </label>
           <input
             type="text"

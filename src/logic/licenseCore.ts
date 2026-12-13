@@ -12,14 +12,16 @@ import {
   ActivationResult,
   ActiveLicenseSession,
   AppId,
-  BuiltInLicenseSubject,
   CalculationKey,
+  CalculationSlotState,
+  CalculationStatesMap,
   CreateUnifiedLicenseParams,
   EnabledCalculationsMap,
   LicenseScope,
   LicenseStatus,
   LicenseSubject,
   ManagedLicenseRecord,
+  StandardCalculationKey,
 } from '../types/licensing';
 import {
   ALL_CALCULATION_KEYS,
@@ -31,10 +33,14 @@ import {
   getAllAppIds,
   getAllRegisteredApps,
   getAppsCoveredByLicense,
+  getCalculationKeysForSubject,
   hasAnyAccessForApp,
   hasCalculationAccessForAppScope,
+  inferCalculationSlotFromBasementOverrides,
+  inferCalculationSlotFromSnapshot,
   inferEnabledCalculationsFromLegacy,
   isMasterForApp,
+  normalizeCalculationStates,
   normalizeEnabledCalculations,
   normalizeMasterApps,
   resolveCalculationKeyForAppScope,
@@ -325,6 +331,7 @@ export function getAllLocalManagedLicenses(): ManagedLicenseRecord[] {
       rawCipherPreview: '',
       cipherSnapshot: null,
       basementOverrides: null,
+      calculationStates: {},
       isBuiltIn: true,
       archived: false,
       isMaster: masterApps.length > 0,
@@ -357,6 +364,17 @@ export function getAllLocalManagedLicenses(): ManagedLicenseRecord[] {
       pairId: rec.pairId,
     });
 
+    const calculationStates = normalizeCalculationStates(rec.calculationStates, {
+      locked: rec.locked,
+      lockedAt: rec.lockedAt,
+      rawCipherPreview: rec.rawCipherPreview,
+      cipherSnapshot: rec.cipherSnapshot,
+      basementOverrides: rec.basementOverrides,
+      subject: rec.subject,
+      lastAppId: rec.lastAppId,
+      scope: rec.scope,
+    });
+
     merged.set(rec.keyHash, {
       ...rec,
       telegram: rec.telegram ?? '',
@@ -365,6 +383,7 @@ export function getAllLocalManagedLicenses(): ManagedLicenseRecord[] {
       masterApps,
       isMaster: masterApps.length > 0,
       enabledCalculations,
+      calculationStates,
       autoApproveChangeRequests: Boolean(rec.autoApproveChangeRequests),
       source: 'local',
     });
@@ -418,6 +437,7 @@ export async function createUnifiedLicenseLocal(
     rawCipherPreview: '',
     cipherSnapshot: null,
     basementOverrides: null,
+    calculationStates: {},
     notes: cleanNotes,
     isBuiltIn: false,
     archived: false,
@@ -675,14 +695,16 @@ export function updateLocalLicenseOwnerAndContacts(
 }
 
 /**
- * Локальное обновление параметров расчёта, превью шифра и статуса фиксации
+ * Локальное обновление параметров расчёта, превью шифра и статуса фиксации (с поддержкой изолированных слотов)
  */
 export function updateLocalLicenseCalculationParams(
   keyHash: string,
   params: {
+    calcKey?: CalculationKey;
     rawCipherPreview?: string;
     cipherSnapshot?: Record<string, unknown> | null;
     basementOverrides?: Record<string, unknown> | null;
+    calculationStates?: CalculationStatesMap;
     locked: boolean;
     actionLabel?: string;
     details?: string;
@@ -694,6 +716,46 @@ export function updateLocalLicenseCalculationParams(
 
   const now = new Date().toISOString();
   const safePreview = (params.rawCipherPreview ?? existing.rawCipherPreview ?? '').trim().slice(0, 200);
+  const baseStates = normalizeCalculationStates(
+    params.calculationStates ?? existing.calculationStates,
+    {
+      locked: existing.locked,
+      lockedAt: existing.lockedAt,
+      rawCipherPreview: existing.rawCipherPreview,
+      cipherSnapshot: existing.cipherSnapshot,
+      basementOverrides: existing.basementOverrides,
+      subject: existing.subject,
+      lastAppId: existing.lastAppId,
+      scope: existing.scope,
+    }
+  );
+
+  if (params.calcKey) {
+    const isSecondary = params.calcKey === 'thermophysics_2' || params.calcKey === 'ecology_2';
+    const nextSlotSnap = isSecondary
+      ? params.basementOverrides !== undefined
+        ? params.basementOverrides
+        : baseStates[params.calcKey]?.snapshot ?? null
+      : params.cipherSnapshot !== undefined
+      ? params.cipherSnapshot
+      : baseStates[params.calcKey]?.snapshot ?? null;
+    baseStates[params.calcKey] = {
+      locked: Boolean(params.locked),
+      lockedAt: params.locked ? baseStates[params.calcKey]?.lockedAt || now : null,
+      rawCipherPreview:
+        params.rawCipherPreview !== undefined
+          ? safePreview
+          : baseStates[params.calcKey]?.rawCipherPreview || '',
+      snapshot: nextSlotSnap,
+      updatedAt: now,
+      revision: (baseStates[params.calcKey]?.revision ?? 0) + 1,
+    };
+  }
+
+  const anyLocked = params.calcKey
+    ? Object.values(baseStates).some((s) => Boolean(s?.locked))
+    : Boolean(params.locked);
+
   const nextLog = [
     {
       timestamp: now,
@@ -710,9 +772,10 @@ export function updateLocalLicenseCalculationParams(
 
   map[keyHash] = {
     ...existing,
-    locked: Boolean(params.locked),
-    lockedAt: params.locked ? existing.lockedAt || now : null,
+    locked: anyLocked,
+    lockedAt: anyLocked ? existing.lockedAt || now : null,
     rawCipherPreview: safePreview,
+    calculationStates: baseStates,
     ...(params.cipherSnapshot !== undefined ? { cipherSnapshot: params.cipherSnapshot } : {}),
     ...(params.basementOverrides !== undefined
       ? { basementOverrides: params.basementOverrides }
@@ -730,9 +793,13 @@ export function updateLocalLicenseCalculationParams(
 
 const SESSION_STORAGE_PREFIX = 'unified_license_active_session_v2_';
 const SNAPSHOT_STORAGE_PREFIX = 'unified_license_snapshot_v2_';
+const UNIFIED_ACTIVE_KEY_HASH_STORAGE = 'unified_license_active_key_hash_v1';
+const BUILTIN_SUBJECTS: LicenseSubject[] = ['teplofiz', 'ecology', 'tgu'];
 
 export interface CachedLicenseSnapshot {
   keyHash: string;
+  keyCode?: string;
+  ownerName?: string;
   scope: LicenseScope;
   subject: LicenseSubject;
   pairId: string;
@@ -746,10 +813,146 @@ export interface CachedLicenseSnapshot {
   adminRevision: number;
   cipherSnapshot?: Record<string, unknown> | null;
   basementOverrides?: Record<string, unknown> | null;
+  calculationStates?: CalculationStatesMap;
   rawCipherPreview?: string;
   lastAppId?: string | null;
   isCloud?: boolean;
   cachedAt: string;
+}
+
+export function setUnifiedActiveKeyHash(keyHash: string | null): void {
+  const storage = getSafeStorage();
+  if (!storage) return;
+  try {
+    if (keyHash && keyHash.trim()) {
+      storage.setItem(UNIFIED_ACTIVE_KEY_HASH_STORAGE, keyHash.trim());
+    } else {
+      storage.removeItem(UNIFIED_ACTIVE_KEY_HASH_STORAGE);
+    }
+  } catch {
+    // ignore
+  }
+}
+
+export function getUnifiedActiveKeyHash(): string | null {
+  const storage = getSafeStorage();
+  if (!storage) return null;
+  try {
+    const direct = storage.getItem(UNIFIED_ACTIVE_KEY_HASH_STORAGE);
+    if (direct && direct.trim()) return direct.trim();
+  } catch {
+    // ignore
+  }
+  for (const subj of BUILTIN_SUBJECTS) {
+    const s = getAnyActiveSessionForSubject(subj);
+    if (s && s.keyHash) return s.keyHash;
+  }
+  return null;
+}
+
+export function clearAllUnifiedLicenses(): void {
+  const storage = getSafeStorage();
+  if (!storage) return;
+  for (const subj of BUILTIN_SUBJECTS) {
+    storage.removeItem(getSessionStorageKey(subj, 'cipher'));
+    storage.removeItem(getSessionStorageKey(subj, 'basement'));
+  }
+  storage.removeItem(UNIFIED_ACTIVE_KEY_HASH_STORAGE);
+  dispatchLicenseChangeEvent();
+}
+
+export interface UnifiedActiveLicenseOverview {
+  hasActiveKey: boolean;
+  keyHash: string;
+  keyCode?: string;
+  ownerName?: string;
+  active: boolean;
+  isCloud: boolean;
+  masterApps: string[];
+  enabledCalculations: EnabledCalculationsMap;
+  calculationStates: CalculationStatesMap;
+  adminRevision: number;
+}
+
+export function getUnifiedActiveLicenseOverview(): UnifiedActiveLicenseOverview | null {
+  const keyHash = getUnifiedActiveKeyHash();
+  const cached = keyHash ? getCachedLicenseSnapshot(keyHash) : null;
+  const allSessions: ActiveLicenseSession[] = [];
+  for (const subj of BUILTIN_SUBJECTS) {
+    allSessions.push(...getAllActiveSessionsForSubject(subj));
+  }
+  const primarySession =
+    (keyHash ? allSessions.find((s) => s.keyHash === keyHash && s.active) : null) ||
+    allSessions.find((s) => s.active) ||
+    allSessions[0] ||
+    null;
+
+  const resolvedHash = keyHash || primarySession?.keyHash || cached?.keyHash || '';
+  if (!resolvedHash) return null;
+
+  const mergedStates: CalculationStatesMap = {
+    ...(cached
+      ? normalizeCalculationStates(cached.calculationStates, {
+          locked: cached.locked,
+          lockedAt: cached.lockedAt,
+          rawCipherPreview: cached.rawCipherPreview,
+          cipherSnapshot: cached.cipherSnapshot,
+          basementOverrides: cached.basementOverrides,
+          subject: cached.subject,
+          lastAppId: cached.lastAppId,
+          scope: cached.scope,
+        })
+      : {}),
+  };
+
+  for (const s of allSessions) {
+    if (s.keyHash !== resolvedHash) continue;
+    const sStates = normalizeCalculationStates(s.calculationStates, {
+      locked: s.locked,
+      lockedAt: s.lockedAt,
+      rawCipherPreview: s.rawCipherPreview,
+      cipherSnapshot: s.cipherSnapshot,
+      basementOverrides: s.basementOverrides,
+      subject: s.subject,
+      lastAppId: s.lastAppId || s.appId,
+      scope: s.scope,
+    });
+    for (const [k, slot] of Object.entries(sStates)) {
+      if (!slot) continue;
+      const prev = mergedStates[k];
+      if (!prev || (slot.revision ?? 0) >= (prev.revision ?? 0)) {
+        mergedStates[k] = { ...slot };
+      }
+    }
+  }
+
+  const enabledCalculations = normalizeEnabledCalculations(
+    cached?.enabledCalculations ?? primarySession?.enabledCalculations,
+    {
+      subject: cached?.subject ?? primarySession?.subject,
+      scope: cached?.scope ?? primarySession?.scope,
+      keyCode: cached?.keyCode,
+      pairId: cached?.pairId,
+    }
+  );
+  const masterApps = normalizeMasterApps(
+    cached?.masterApps ?? primarySession?.masterApps,
+    cached?.isMaster ?? primarySession?.isMaster,
+    cached?.subject ?? primarySession?.subject
+  );
+
+  return {
+    hasActiveKey: Boolean(cached?.active !== false && (primarySession?.active ?? Boolean(cached))),
+    keyHash: resolvedHash,
+    keyCode: cached?.keyCode,
+    ownerName: cached?.ownerName,
+    active: cached ? cached.active !== false : Boolean(primarySession?.active),
+    isCloud: cached ? cached.isCloud !== false : Boolean(primarySession?.isCloud),
+    masterApps,
+    enabledCalculations,
+    calculationStates: mergedStates,
+    adminRevision: cached?.adminRevision ?? primarySession?.adminRevision ?? 0,
+  };
 }
 
 function getSessionStorageKey(subject: LicenseSubject, scope: LicenseScope): string {
@@ -866,6 +1069,189 @@ export function isMasterLicenseActive(
   );
 }
 
+function getSubjectCalculationStatesFromStorage(
+  subject: LicenseSubject,
+  keyHashOverride?: string
+): {
+  primary: ActiveLicenseSession | null;
+  cached: CachedLicenseSnapshot | null;
+  states: CalculationStatesMap;
+} {
+  const appId = subjectToAppId(subject);
+  const sessions = getAllActiveSessionsForSubject(subject).filter((s) =>
+    keyHashOverride ? s.keyHash === keyHashOverride : true
+  );
+  const primary = sessions.find((s) => s.active) || sessions[0] || null;
+  const resolvedHash = keyHashOverride || primary?.keyHash || '';
+  const cached = resolvedHash ? getCachedLicenseSnapshot(resolvedHash) : null;
+
+  const states: CalculationStatesMap = {};
+  const allowedKeys = new Set<string>(getCalculationKeysForSubject(subject));
+
+  if (cached) {
+    const cachedStates = normalizeCalculationStates(cached.calculationStates, {
+      locked: cached.locked,
+      lockedAt: cached.lockedAt,
+      rawCipherPreview: cached.rawCipherPreview,
+      cipherSnapshot: cached.cipherSnapshot,
+      basementOverrides: cached.basementOverrides,
+      subject: cached.subject,
+      lastAppId: cached.lastAppId,
+      scope: cached.scope,
+    });
+    for (const [k, slot] of Object.entries(cachedStates)) {
+      if (!slot) continue;
+      if (allowedKeys.size === 0 || allowedKeys.has(k)) {
+        states[k] = { ...slot };
+      }
+    }
+  }
+
+  for (const s of sessions) {
+    const sStates = normalizeCalculationStates(s.calculationStates, {
+      locked: s.locked,
+      lockedAt: s.lockedAt,
+      rawCipherPreview: s.rawCipherPreview,
+      cipherSnapshot: s.cipherSnapshot,
+      basementOverrides: s.basementOverrides,
+      subject: s.subject,
+      lastAppId: s.lastAppId || appId,
+      scope: s.scope,
+    });
+    for (const [k, slot] of Object.entries(sStates)) {
+      if (!slot) continue;
+      if (allowedKeys.size === 0 || allowedKeys.has(k)) {
+        const prev = states[k];
+        if (!prev || (slot.revision ?? 0) >= (prev.revision ?? 0) || slot.locked) {
+          states[k] = { ...slot };
+        }
+      }
+    }
+  }
+
+  return { primary, cached, states };
+}
+
+export function getCalculationSlotState(
+  calcKey: CalculationKey,
+  subject: LicenseSubject = CURRENT_APP_SUBJECT,
+  keyHashOverride?: string
+): CalculationSlotState | null {
+  const { states } = getSubjectCalculationStatesFromStorage(subject, keyHashOverride);
+  return states[calcKey] ?? null;
+}
+
+export function saveCalculationSlotLocally(
+  subject: LicenseSubject,
+  calcKey: CalculationKey,
+  slotState: CalculationSlotState,
+  options?: { keyHash?: string; lastAppId?: string }
+): void {
+  const appId = subjectToAppId(subject);
+  const now = new Date().toISOString();
+  const normalizedSlot: CalculationSlotState = {
+    locked: Boolean(slotState.locked),
+    lockedAt: slotState.locked ? slotState.lockedAt || now : null,
+    rawCipherPreview: (slotState.rawCipherPreview || '').trim().slice(0, 200),
+    snapshot:
+      slotState.snapshot && typeof slotState.snapshot === 'object'
+        ? { ...slotState.snapshot }
+        : null,
+    updatedAt: slotState.updatedAt || now,
+    revision: typeof slotState.revision === 'number' ? slotState.revision : 0,
+  };
+
+  const sessions = getAllActiveSessionsForSubject(subject);
+  const targetHash =
+    options?.keyHash || sessions.find((s) => s.active)?.keyHash || getUnifiedActiveKeyHash();
+  const isSecondary = calcKey === 'thermophysics_2' || calcKey === 'ecology_2';
+  const subjectKeys = getCalculationKeysForSubject(subject);
+
+  for (const s of sessions) {
+    if (!s.active) continue;
+    if (targetHash && s.keyHash !== targetHash) continue;
+    const baseStates = normalizeCalculationStates(s.calculationStates, {
+      locked: s.locked,
+      lockedAt: s.lockedAt,
+      rawCipherPreview: s.rawCipherPreview,
+      cipherSnapshot: s.cipherSnapshot,
+      basementOverrides: s.basementOverrides,
+      subject: s.subject,
+      lastAppId: s.lastAppId || appId,
+      scope: s.scope,
+    });
+    baseStates[calcKey] = { ...normalizedSlot };
+
+    const subjectAnyLocked = subjectKeys.some((k) => Boolean(baseStates[k]?.locked));
+    const updatedSession: ActiveLicenseSession = {
+      ...s,
+      calculationStates: baseStates,
+      locked: subjectAnyLocked,
+      lockedAt: subjectAnyLocked ? normalizedSlot.lockedAt || s.lockedAt || now : null,
+      rawCipherPreview:
+        (!isSecondary && normalizedSlot.rawCipherPreview) ||
+        s.rawCipherPreview ||
+        normalizedSlot.rawCipherPreview ||
+        '',
+      ...(isSecondary
+        ? { basementOverrides: normalizedSlot.snapshot ?? null }
+        : { cipherSnapshot: normalizedSlot.snapshot ?? null }),
+      lastAppId: options?.lastAppId || appId,
+    };
+    saveActiveSession(updatedSession);
+  }
+
+  if (targetHash) {
+    const prevCached = getCachedLicenseSnapshot(targetHash);
+    if (prevCached) {
+      const nextStates = normalizeCalculationStates(prevCached.calculationStates, {
+        locked: prevCached.locked,
+        lockedAt: prevCached.lockedAt,
+        rawCipherPreview: prevCached.rawCipherPreview,
+        cipherSnapshot: prevCached.cipherSnapshot,
+        basementOverrides: prevCached.basementOverrides,
+        subject: prevCached.subject,
+        lastAppId: prevCached.lastAppId,
+        scope: prevCached.scope,
+      });
+      nextStates[calcKey] = { ...normalizedSlot };
+      const anyLocked = Object.values(nextStates).some((st) => Boolean(st?.locked));
+      cacheLicenseSnapshot({
+        ...prevCached,
+        calculationStates: nextStates,
+        locked: anyLocked,
+        lockedAt: anyLocked ? normalizedSlot.lockedAt || prevCached.lockedAt || now : null,
+        cachedAt: now,
+      });
+    }
+
+    const localMap = readLocalAdminLicenses();
+    if (localMap[targetHash]) {
+      const rec = localMap[targetHash];
+      const nextStates = normalizeCalculationStates(rec.calculationStates, {
+        locked: rec.locked,
+        lockedAt: rec.lockedAt,
+        rawCipherPreview: rec.rawCipherPreview,
+        cipherSnapshot: rec.cipherSnapshot,
+        basementOverrides: rec.basementOverrides,
+        subject: rec.subject,
+        lastAppId: rec.lastAppId,
+        scope: rec.scope,
+      });
+      nextStates[calcKey] = { ...normalizedSlot };
+      const anyLocked = Object.values(nextStates).some((st) => Boolean(st?.locked));
+      localMap[targetHash] = {
+        ...rec,
+        calculationStates: nextStates,
+        locked: anyLocked,
+        lockedAt: anyLocked ? normalizedSlot.lockedAt || rec.lockedAt || now : null,
+        updatedAt: now,
+      };
+      writeLocalAdminLicenses(localMap);
+    }
+  }
+}
+
 export function getLicenseStatus(
   subject: LicenseSubject = CURRENT_APP_SUBJECT
 ): LicenseStatus {
@@ -934,6 +1320,17 @@ export function getLicenseStatus(
     ? normalizeEnabledCalculations(primary.enabledCalculations)
     : emptyEnabledCalculations();
 
+  const { states } = getSubjectCalculationStatesFromStorage(subject);
+  const calculationLocks: NonNullable<LicenseStatus['calculationLocks']> = {};
+  for (const k of getCalculationKeysForSubject(subject)) {
+    const slot = states[k];
+    calculationLocks[k] = {
+      locked: !isMaster && Boolean(slot?.locked),
+      rawCipherPreview: slot?.rawCipherPreview || '',
+      updatedAt: slot?.updatedAt ?? null,
+    };
+  }
+
   return {
     cipher: cipherValid || unifiedAllowsCipher,
     basement: basementValid || unifiedAllowsBasement,
@@ -941,6 +1338,7 @@ export function getLicenseStatus(
     isMaster,
     masterApps,
     enabledCalculations,
+    calculationLocks,
     adminRevision: primary?.adminRevision ?? 0,
     keyHash: primary?.keyHash,
   };
@@ -967,6 +1365,231 @@ export function hasCalculationAccess(
 export interface ActivateLicenseOptions {
   /** Разрешить ли локальные встроенные демо-ключи (для строгого центрального режима передаётся false) */
   allowBuiltInFallback?: boolean;
+}
+
+export async function activateUnifiedLicenseLocal(
+  rawKey: string,
+  options?: ActivateLicenseOptions
+): Promise<ActivationResult & { activatedApps: string[] }> {
+  const trimmed = rawKey.trim().toUpperCase();
+  if (!trimmed) {
+    return { success: false, message: 'Введите ключ активации.', activatedApps: [] };
+  }
+
+  const allowBuiltInFallback = options?.allowBuiltInFallback !== false;
+  const keyHash = await hashLicenseKey(trimmed);
+
+  const localRecords = allowBuiltInFallback ? getAllLocalManagedLicenses() : [];
+  const localMatch = localRecords.find(
+    (r) => r.keyHash === keyHash || r.keyCode.toUpperCase() === trimmed
+  );
+
+  const rawCachedSnap = getCachedLicenseSnapshot(keyHash);
+  const cachedSnap =
+    rawCachedSnap && (!allowBuiltInFallback ? rawCachedSnap.isCloud !== false : true)
+      ? rawCachedSnap
+      : null;
+
+  const source = localMatch
+    ? {
+        keyHash: localMatch.keyHash,
+        keyCode: localMatch.keyCode,
+        ownerName: localMatch.ownerName,
+        active: localMatch.active,
+        locked: localMatch.locked,
+        lockedAt: localMatch.lockedAt ?? null,
+        rawCipherPreview: localMatch.rawCipherPreview ?? '',
+        cipherSnapshot: localMatch.cipherSnapshot ?? null,
+        basementOverrides: localMatch.basementOverrides ?? null,
+        calculationStates: localMatch.calculationStates,
+        lastAppId: localMatch.lastAppId ?? null,
+        isMaster: Boolean(localMatch.isMaster),
+        masterApps: localMatch.masterApps,
+        enabledCalculations: localMatch.enabledCalculations,
+        adminRevision: localMatch.adminRevision,
+        subject: localMatch.subject,
+        scope: localMatch.scope,
+        pairId: localMatch.pairId,
+        isCloud: localMatch.source === 'cloud',
+      }
+    : cachedSnap
+    ? {
+        keyHash: cachedSnap.keyHash,
+        keyCode: cachedSnap.keyCode,
+        ownerName: cachedSnap.ownerName,
+        active: cachedSnap.active,
+        locked: cachedSnap.locked,
+        lockedAt: cachedSnap.lockedAt ?? null,
+        rawCipherPreview: cachedSnap.rawCipherPreview ?? '',
+        cipherSnapshot: cachedSnap.cipherSnapshot ?? null,
+        basementOverrides: cachedSnap.basementOverrides ?? null,
+        calculationStates: cachedSnap.calculationStates,
+        lastAppId: cachedSnap.lastAppId ?? null,
+        isMaster: cachedSnap.isMaster,
+        masterApps: cachedSnap.masterApps,
+        enabledCalculations: cachedSnap.enabledCalculations,
+        adminRevision: cachedSnap.adminRevision,
+        subject: cachedSnap.subject,
+        scope: cachedSnap.scope,
+        pairId: cachedSnap.pairId,
+        isCloud: cachedSnap.isCloud !== false,
+      }
+    : null;
+
+  if (!source) {
+    return {
+      success: false,
+      activatedApps: [],
+      message: allowBuiltInFallback
+        ? 'Ключ не найден в локальном реестре и кеше. Проверьте правильность ввода или подключение к сети.'
+        : 'Ключ не найден в Едином Центре Лицензий или локальном кеше. Проверьте подключение к сети.',
+    };
+  }
+
+  if (source.active === false) {
+    return {
+      success: false,
+      disabled: true,
+      keyHash: source.keyHash,
+      activatedApps: [],
+      message: 'Этот ключ отключён администратором.',
+    };
+  }
+
+  const enabledCalculations = normalizeEnabledCalculations(source.enabledCalculations, {
+    subject: source.subject,
+    scope: source.scope,
+    keyCode: trimmed,
+    pairId: source.pairId,
+  });
+  const masterApps = normalizeMasterApps(source.masterApps, source.isMaster, source.subject);
+  const calculationStates = normalizeCalculationStates(source.calculationStates, {
+    locked: source.locked,
+    lockedAt: source.lockedAt,
+    rawCipherPreview: source.rawCipherPreview,
+    cipherSnapshot: source.cipherSnapshot,
+    basementOverrides: source.basementOverrides,
+    subject: source.subject,
+    lastAppId: source.lastAppId,
+    scope: source.scope,
+  });
+
+  clearAllUnifiedLicenses();
+  setUnifiedActiveKeyHash(source.keyHash);
+
+  const now = new Date().toISOString();
+  const activatedApps: string[] = [];
+
+  for (const subj of BUILTIN_SUBJECTS) {
+    const appId = subjectToAppId(subj);
+    const hasAccess = hasAnyAccessForApp(
+      enabledCalculations,
+      masterApps,
+      appId,
+      source.isMaster,
+      source.subject
+    );
+    if (!hasAccess) continue;
+    activatedApps.push(appId);
+
+    const masterForThisApp = isMasterForApp(masterApps, appId, source.isMaster, source.subject);
+    const keys = getCalculationKeysForSubject(subj);
+    const primarySlot = calculationStates[keys[0]];
+    const secondarySlot = keys[1] ? calculationStates[keys[1]] : undefined;
+    const subjLocked =
+      !masterForThisApp && Boolean(primarySlot?.locked || secondarySlot?.locked);
+
+    const scopesToSave: LicenseScope[] = [];
+    if (
+      hasCalculationAccessForAppScope(
+        enabledCalculations,
+        masterApps,
+        appId,
+        'cipher',
+        source.isMaster,
+        source.subject
+      )
+    ) {
+      scopesToSave.push('cipher');
+    }
+    if (
+      subj !== 'tgu' &&
+      hasCalculationAccessForAppScope(
+        enabledCalculations,
+        masterApps,
+        appId,
+        'basement',
+        source.isMaster,
+        source.subject
+      )
+    ) {
+      scopesToSave.push('basement');
+    }
+
+    for (const sc of scopesToSave) {
+      saveActiveSession({
+        active: true,
+        keyHash: source.keyHash,
+        scope: sc,
+        subject: subj,
+        appId,
+        activatedAt: now,
+        isCloud: source.isCloud,
+        locked: subjLocked,
+        lockedAt: subjLocked ? primarySlot?.lockedAt || secondarySlot?.lockedAt || now : null,
+        rawCipherPreview: primarySlot?.rawCipherPreview || secondarySlot?.rawCipherPreview || '',
+        cipherSnapshot: primarySlot?.snapshot ?? null,
+        basementOverrides: secondarySlot?.snapshot ?? null,
+        calculationStates,
+        lastAppId: appId,
+        adminRevision: source.adminRevision,
+        isMaster: masterForThisApp,
+        masterApps,
+        enabledCalculations,
+      });
+    }
+  }
+
+  cacheLicenseSnapshot({
+    keyHash: source.keyHash,
+    keyCode: source.keyCode || trimmed,
+    ownerName: source.ownerName,
+    scope: source.scope || 'cipher',
+    subject: source.subject,
+    pairId: source.pairId,
+    active: true,
+    activated: true,
+    locked: Object.values(calculationStates).some((s) => Boolean(s?.locked)),
+    lockedAt: source.lockedAt ?? null,
+    rawCipherPreview: source.rawCipherPreview ?? '',
+    cipherSnapshot: source.cipherSnapshot ?? null,
+    basementOverrides: source.basementOverrides ?? null,
+    calculationStates,
+    lastAppId: source.lastAppId ?? activatedApps[0] ?? 'thermophysics',
+    isMaster: masterApps.length > 0 || Boolean(source.isMaster),
+    masterApps,
+    enabledCalculations,
+    adminRevision: source.adminRevision,
+    isCloud: source.isCloud,
+    cachedAt: now,
+  });
+  dispatchLicenseChangeEvent();
+
+  const anyCalcOpen = Object.values(enabledCalculations).some(Boolean) || masterApps.length > 0;
+  return {
+    success: true,
+    activatedApps,
+    keyHash: source.keyHash,
+    isCloud: source.isCloud,
+    isMaster: masterApps.length > 0 || Boolean(source.isMaster),
+    masterApps,
+    enabledCalculations,
+    calculationStates,
+    adminRevision: source.adminRevision,
+    message: anyCalcOpen
+      ? `Ключ активирован. Открыто расчётов: ${Object.keys(enabledCalculations).filter((k) => enabledCalculations[k]).length}.`
+      : 'Ключ активирован, но по нему не открыто ни одного расчёта.',
+  };
 }
 
 /**
@@ -1004,36 +1627,44 @@ export async function activateLicenseLocal(
   const source = localMatch
     ? {
         keyHash: localMatch.keyHash,
+        keyCode: localMatch.keyCode,
+        ownerName: localMatch.ownerName,
         active: localMatch.active,
         locked: localMatch.locked,
         lockedAt: localMatch.lockedAt ?? null,
         rawCipherPreview: localMatch.rawCipherPreview ?? '',
         cipherSnapshot: localMatch.cipherSnapshot ?? null,
         basementOverrides: localMatch.basementOverrides ?? null,
+        calculationStates: localMatch.calculationStates,
         lastAppId: localMatch.lastAppId ?? null,
         isMaster: Boolean(localMatch.isMaster),
         masterApps: localMatch.masterApps,
         enabledCalculations: localMatch.enabledCalculations,
         adminRevision: localMatch.adminRevision,
         subject: localMatch.subject,
+        scope: localMatch.scope,
         pairId: localMatch.pairId,
         isCloud: localMatch.source === 'cloud',
       }
     : cachedSnap
     ? {
         keyHash: cachedSnap.keyHash,
+        keyCode: cachedSnap.keyCode,
+        ownerName: cachedSnap.ownerName,
         active: cachedSnap.active,
         locked: cachedSnap.locked,
         lockedAt: cachedSnap.lockedAt ?? null,
         rawCipherPreview: cachedSnap.rawCipherPreview ?? '',
         cipherSnapshot: cachedSnap.cipherSnapshot ?? null,
         basementOverrides: cachedSnap.basementOverrides ?? null,
+        calculationStates: cachedSnap.calculationStates,
         lastAppId: cachedSnap.lastAppId ?? null,
         isMaster: cachedSnap.isMaster,
         masterApps: cachedSnap.masterApps,
         enabledCalculations: cachedSnap.enabledCalculations,
         adminRevision: cachedSnap.adminRevision,
         subject: cachedSnap.subject,
+        scope: cachedSnap.scope,
         pairId: cachedSnap.pairId,
         isCloud: cachedSnap.isCloud !== false,
       }
@@ -1093,6 +1724,23 @@ export async function activateLicenseLocal(
     };
   }
 
+  const calculationStates = normalizeCalculationStates(source.calculationStates, {
+    locked: source.locked,
+    lockedAt: source.lockedAt,
+    rawCipherPreview: source.rawCipherPreview,
+    cipherSnapshot: source.cipherSnapshot,
+    basementOverrides: source.basementOverrides,
+    subject: source.subject,
+    lastAppId: source.lastAppId,
+    scope: source.scope,
+  });
+  const subjKeys = getCalculationKeysForSubject(subject);
+  const primarySlot = calculationStates[subjKeys[0]];
+  const secondarySlot = subjKeys[1] ? calculationStates[subjKeys[1]] : undefined;
+  const subjLocked = !masterForThisApp && Boolean(primarySlot?.locked || secondarySlot?.locked);
+
+  setUnifiedActiveKeyHash(source.keyHash);
+
   const session: ActiveLicenseSession = {
     active: true,
     keyHash: source.keyHash,
@@ -1101,12 +1749,13 @@ export async function activateLicenseLocal(
     appId,
     activatedAt: new Date().toISOString(),
     isCloud: source.isCloud,
-    locked: Boolean(source.locked),
-    lockedAt: source.lockedAt ?? null,
-    rawCipherPreview: source.rawCipherPreview ?? '',
-    cipherSnapshot: source.cipherSnapshot ?? null,
-    basementOverrides: source.basementOverrides ?? null,
-    lastAppId: source.lastAppId ?? appId,
+    locked: subjLocked,
+    lockedAt: subjLocked ? primarySlot?.lockedAt || secondarySlot?.lockedAt || source.lockedAt || null : null,
+    rawCipherPreview: primarySlot?.rawCipherPreview || secondarySlot?.rawCipherPreview || '',
+    cipherSnapshot: primarySlot?.snapshot ?? null,
+    basementOverrides: secondarySlot?.snapshot ?? null,
+    calculationStates,
+    lastAppId: appId,
     adminRevision: source.adminRevision,
     isMaster: masterForThisApp,
     masterApps: source.masterApps,
@@ -1116,8 +1765,10 @@ export async function activateLicenseLocal(
   saveActiveSession(session);
   cacheLicenseSnapshot({
     keyHash: source.keyHash,
-    scope,
-    subject,
+    keyCode: source.keyCode || trimmed,
+    ownerName: source.ownerName,
+    scope: source.scope ?? scope,
+    subject: source.subject ?? subject,
     pairId: source.pairId,
     active: true,
     activated: true,
@@ -1126,6 +1777,7 @@ export async function activateLicenseLocal(
     rawCipherPreview: source.rawCipherPreview ?? '',
     cipherSnapshot: source.cipherSnapshot ?? null,
     basementOverrides: source.basementOverrides ?? null,
+    calculationStates,
     lastAppId: source.lastAppId ?? appId,
     isMaster: masterForThisApp,
     masterApps: source.masterApps,
@@ -1145,11 +1797,12 @@ export async function activateLicenseLocal(
     subject,
     appId,
     isCloud: source.isCloud,
-    locked: Boolean(source.locked),
-    rawCipherPreview: source.rawCipherPreview ?? '',
-    cipherSnapshot: source.cipherSnapshot ?? null,
-    basementOverrides: source.basementOverrides ?? null,
-    lastAppId: source.lastAppId ?? appId,
+    locked: subjLocked,
+    rawCipherPreview: primarySlot?.rawCipherPreview || secondarySlot?.rawCipherPreview || '',
+    cipherSnapshot: primarySlot?.snapshot ?? null,
+    basementOverrides: secondarySlot?.snapshot ?? null,
+    calculationStates,
+    lastAppId: appId,
     isMaster: masterForThisApp,
     masterApps: source.masterApps,
     enabledCalculations: source.enabledCalculations,
@@ -1167,14 +1820,13 @@ export function getLockedStateForSubject(
   rawCipherPreview: string;
   cipherSnapshot: Record<string, unknown> | null;
   basementOverrides: Record<string, unknown> | null;
+  calculationStates: CalculationStatesMap;
   lastAppId: string | null;
   keyHash: string | null;
 } {
   const appId = subjectToAppId(subject);
-  const sessions = getAllActiveSessionsForSubject(subject);
-  const activeSessions = sessions.filter((s) => s.active);
+  const { primary, cached, states } = getSubjectCalculationStatesFromStorage(subject);
   const master = isMasterLicenseActive(subject);
-  const primary = activeSessions[0] || null;
   if (!primary) {
     return {
       locked: false,
@@ -1184,52 +1836,31 @@ export function getLockedStateForSubject(
       rawCipherPreview: '',
       cipherSnapshot: null,
       basementOverrides: null,
+      calculationStates: {},
       lastAppId: null,
       keyHash: null,
     };
   }
-  const cached = getCachedLicenseSnapshot(primary.keyHash);
-  const locked = master
-    ? false
-    : Boolean(activeSessions.some((s) => s.locked) || cached?.locked);
-  const cipherSnapshot =
-    activeSessions
-      .map((s) => s.cipherSnapshot)
-      .find((v) => Boolean(v && typeof v === 'object' && Object.keys(v).length > 0)) ??
-    activeSessions.map((s) => s.cipherSnapshot).find((v) => v !== undefined && v !== null) ??
-    cached?.cipherSnapshot ??
-    null;
-  const basementOverrides =
-    activeSessions
-      .map((s) => s.basementOverrides)
-      .find((v) => Boolean(v && typeof v === 'object' && Object.keys(v).length > 0)) ??
-    activeSessions.map((s) => s.basementOverrides).find((v) => v !== undefined && v !== null) ??
-    cached?.basementOverrides ??
-    null;
+
+  const subjectKeys = getCalculationKeysForSubject(subject);
+  const primaryKey = subjectKeys[0];
+  const secondaryKey = subjectKeys[1];
+  const primarySlot = primaryKey ? states[primaryKey] : undefined;
+  const secondarySlot = secondaryKey ? states[secondaryKey] : undefined;
+
+  const cipherSnapshot = primarySlot?.snapshot ?? null;
+  const basementOverrides = secondarySlot?.snapshot ?? null;
+
+  const cipherLocked = !master && Boolean(primarySlot?.locked);
+  const basementLocked = !master && Boolean(secondarySlot?.locked);
+  const locked = !master && (cipherLocked || basementLocked);
+
   const rawCipherPreview =
-    activeSessions.map((s) => s.rawCipherPreview).find((v) => Boolean(v && v.trim())) ||
-    cached?.rawCipherPreview ||
+    primarySlot?.rawCipherPreview?.trim() ||
+    secondarySlot?.rawCipherPreview?.trim() ||
     '';
-  const lastAppId = activeSessions.map((s) => s.lastAppId).find(Boolean) || cached?.lastAppId || appId;
 
-  const hasCipherData = Boolean(
-    cipherSnapshot && typeof cipherSnapshot === 'object' && Object.keys(cipherSnapshot).length > 0
-  );
-  const hasBasementData = Boolean(
-    basementOverrides && typeof basementOverrides === 'object' && Object.keys(basementOverrides).length > 0
-  );
-
-  const hasExplicitCipherSession = activeSessions.some((s) => s.scope === 'cipher');
-  const hasExplicitBasementSession = activeSessions.some((s) => s.scope === 'basement');
-
-  const cipherLocked =
-    !master &&
-    locked &&
-    (hasCipherData || (!hasBasementData && (appId === 'tgu' || hasExplicitCipherSession)));
-  const basementLocked =
-    !master &&
-    locked &&
-    (hasBasementData || (!hasCipherData && hasExplicitBasementSession));
+  const lastAppId = primary.lastAppId || cached?.lastAppId || appId;
 
   return {
     locked,
@@ -1239,8 +1870,10 @@ export function getLockedStateForSubject(
     rawCipherPreview,
     cipherSnapshot,
     basementOverrides,
+    calculationStates: states,
     lastAppId,
     keyHash: primary.keyHash,
   };
 }
+
 

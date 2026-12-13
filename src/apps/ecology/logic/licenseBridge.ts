@@ -2,25 +2,25 @@
  * @license
  * SPDX-License-Identifier: Apache-2.0
  * Мост лицензирования для модуля «Инженерная экология»
- * поверх единого облачного сервиса Cloudflare Workers + D1.
+ * поверх единого облачного сервиса Cloudflare Workers + D1 (строго изолированные слоты).
  */
 
 import {
   ActivationResult,
-  ActiveLicenseSession,
   LicenseScope,
   LicenseStatus,
   ManagedLicenseRecord,
+  StandardCalculationKey,
 } from '../../../types/licensing';
 import {
   clearLicense,
   getActiveSession,
   getAllActiveSessionsForSubject,
   getCachedLicenseSnapshot,
+  getCalculationSlotState,
   getLicenseStatus as coreGetLicenseStatus,
-  getLockedStateForSubject,
   isMasterLicenseActive as coreIsMasterLicenseActive,
-  saveActiveSession,
+  saveCalculationSlotLocally,
   subscribeLicenseChanges as coreSubscribeLicenseChanges,
 } from '../../../logic/licenseCore';
 import {
@@ -32,6 +32,10 @@ export type { ActivationResult, LicenseScope, LicenseStatus, ManagedLicenseRecor
 
 const SUBJECT = 'ecology' as const;
 const APP_ID = 'ecology' as const;
+
+function scopeToCalcKey(scope: LicenseScope): StandardCalculationKey {
+  return scope === 'basement' ? 'ecology_2' : 'ecology_1';
+}
 
 export function getLicenseStatus(): LicenseStatus {
   return coreGetLicenseStatus(SUBJECT);
@@ -59,31 +63,24 @@ export function subscribeLicenseChanges(callback: () => void): () => void {
 }
 
 export function isCalculationLocked(scope: LicenseScope): boolean {
-  const state = getLockedStateForSubject(SUBJECT);
-  if (state.isMaster) return false;
-  return scope === 'basement' ? state.basementLocked : state.cipherLocked;
+  if (isMasterLicenseActive()) return false;
+  const slot = getCalculationSlotState(scopeToCalcKey(scope), SUBJECT);
+  return Boolean(slot?.locked);
 }
 
 export function getLockedSnapshot<T = unknown>(scope: LicenseScope): T | null {
-  const state = getLockedStateForSubject(SUBJECT);
-  const raw = scope === 'basement' ? state.basementOverrides : state.cipherSnapshot;
-  return (raw as T | null) ?? null;
+  const slot = getCalculationSlotState(scopeToCalcKey(scope), SUBJECT);
+  return (slot?.snapshot as T | null) ?? null;
 }
 
 export function clearCalculationLock(scope: LicenseScope): void {
-  const sessions = getAllActiveSessionsForSubject(SUBJECT);
-  for (const s of sessions) {
-    const next: ActiveLicenseSession = {
-      ...s,
-      ...(scope === 'basement' ? { basementOverrides: null } : { cipherSnapshot: null }),
-    };
-    const stillHasOther = Boolean(
-      (next.cipherSnapshot && Object.keys(next.cipherSnapshot).length > 0) ||
-        (next.basementOverrides && Object.keys(next.basementOverrides).length > 0)
-    );
-    next.locked = stillHasOther;
-    saveActiveSession(next);
-  }
+  const calcKey = scopeToCalcKey(scope);
+  saveCalculationSlotLocally(SUBJECT, calcKey, {
+    locked: false,
+    lockedAt: null,
+    rawCipherPreview: '',
+    snapshot: null,
+  });
 }
 
 export function lockCalculation(
@@ -92,22 +89,20 @@ export function lockCalculation(
   rawPreview?: string
 ): void {
   if (isMasterLicenseActive()) return;
-  const sessions = getAllActiveSessionsForSubject(SUBJECT);
+  const calcKey = scopeToCalcKey(scope);
+  const prevSlot = getCalculationSlotState(calcKey, SUBJECT);
   const obj = snapshot && typeof snapshot === 'object' ? (snapshot as Record<string, unknown>) : null;
-  for (const s of sessions) {
-    if (!s.active) continue;
-    const updated: ActiveLicenseSession = {
-      ...s,
-      locked: true,
-      lockedAt: s.lockedAt || new Date().toISOString(),
-      rawCipherPreview:
-        rawPreview && rawPreview.trim()
-          ? rawPreview.trim().slice(0, 200)
-          : s.rawCipherPreview || '',
-      ...(scope === 'basement' ? { basementOverrides: obj } : { cipherSnapshot: obj }),
-    };
-    saveActiveSession(updated);
-  }
+  saveCalculationSlotLocally(SUBJECT, calcKey, {
+    locked: true,
+    lockedAt: prevSlot?.lockedAt || new Date().toISOString(),
+    rawCipherPreview:
+      rawPreview && rawPreview.trim()
+        ? rawPreview.trim().slice(0, 200)
+        : prevSlot?.rawCipherPreview || '',
+    snapshot: obj,
+    updatedAt: new Date().toISOString(),
+    revision: prevSlot?.revision ?? 0,
+  });
 }
 
 export function formatBasementPreview(ov: Record<string, unknown> | undefined | null): string {
@@ -126,10 +121,12 @@ export async function syncLockToCloud(
   _isInitialLock = false
 ): Promise<void> {
   const obj = snapshot && typeof snapshot === 'object' ? (snapshot as Record<string, unknown>) : null;
+  const calcKey = scopeToCalcKey(scope);
   await syncCalculationLockToCloud({
     subject: SUBJECT,
     appId: APP_ID,
     scope,
+    calcKey,
     rawCipherPreview: rawPreview,
     ...(scope === 'basement' ? { basementOverrides: obj } : { cipherSnapshot: obj }),
   });
@@ -151,6 +148,7 @@ export function subscribeToActiveLicenseCloud(
     onRemoteUpdate?: (payload: CloudSyncPayload, isAdminPush: boolean) => void;
   }
 ): () => void {
+  const calcKey = scopeToCalcKey(scope);
   const cached = getCachedLicenseSnapshot(keyHash);
   let lastRev = cached?.adminRevision ?? 0;
 
@@ -166,20 +164,19 @@ export function subscribeToActiveLicenseCloud(
         return;
       }
       const master = Boolean(session.isMaster || isMasterLicenseActive());
-      const state = getLockedStateForSubject(SUBJECT);
-      const scopeLocked = master
-        ? false
-        : scope === 'basement'
-        ? state.basementLocked
-        : state.cipherLocked;
+      const slot =
+        session.calculationStates?.[calcKey] ??
+        getCalculationSlotState(calcKey, SUBJECT, keyHash);
+      const scopeLocked = master ? false : Boolean(slot?.locked);
+      const snap = (slot?.snapshot ?? null) as Record<string, unknown> | null;
 
       handlers.onRemoteUpdate?.(
         {
           isMaster: master,
           locked: scopeLocked,
-          rawCipherPreview: session.rawCipherPreview || state.rawCipherPreview,
-          cipherSnapshot: (session.cipherSnapshot ?? state.cipherSnapshot) as Record<string, unknown> | null,
-          basementOverrides: (session.basementOverrides ?? state.basementOverrides) as Record<string, unknown> | null,
+          rawCipherPreview: slot?.rawCipherPreview || '',
+          cipherSnapshot: scope === 'cipher' ? snap : null,
+          basementOverrides: scope === 'basement' ? snap : null,
         },
         isPush
       );

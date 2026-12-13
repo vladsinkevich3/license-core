@@ -15,7 +15,7 @@ interface ExcelPasswordModalProps {
   target?: ExportPasswordTarget;
   onClose: () => void;
   onAuthorizedExport: () => Promise<void> | void;
-  onOpenLicenseModal?: () => void;
+  onBackToLauncher?: () => void;
 }
 
 const MAX_FAILED_ATTEMPTS = 5;
@@ -26,7 +26,7 @@ export const ExcelPasswordModal: React.FC<ExcelPasswordModalProps> = ({
   target = 'excel',
   onClose,
   onAuthorizedExport,
-  onOpenLicenseModal,
+  onBackToLauncher,
 }) => {
   const isWord = target === 'word';
   const [password, setPassword] = useState('');
@@ -233,18 +233,18 @@ export const ExcelPasswordModal: React.FC<ExcelPasswordModalProps> = ({
               <span>
                 Отчёт Word можно скачать <b>по паролю</b> (без второго ключа) либо открыть без пароля, активировав оба ключа: <b>Вариант + Экономика</b>.
               </span>
-              {onOpenLicenseModal && (
+              {onBackToLauncher && (
                 <button
                   type="button"
                   disabled={isSubmitting}
                   onClick={() => {
                     onClose();
-                    onOpenLicenseModal();
+                    onBackToLauncher();
                   }}
-                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-indigo-600/25 hover:bg-indigo-600/40 border border-indigo-400/40 text-indigo-200 font-semibold shrink-0 self-start sm:self-center cursor-pointer transition disabled:opacity-50"
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-indigo-600/25 hover:bg-indigo-600/40 border border-indigo-400/40 text-indigo-200 font-semibold shrink-0 self-start sm:self-center cursor-pointer transition disabled:opacity-50 whitespace-nowrap"
                 >
                   <KeyRound className="w-3 h-3" />
-                  <span>Ввести ключи</span>
+                  <span>Ключ на главной</span>
                 </button>
               )}
             </div>

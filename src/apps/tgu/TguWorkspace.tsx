@@ -6,13 +6,11 @@
  */
 
 import React, { useState, useMemo, useEffect, useRef, useCallback } from 'react';
-import confetti from 'canvas-confetti';
 import { Shield, Save, RotateCcw } from 'lucide-react';
 import { Header, TguNavTab } from './components/Header';
 import { TguCalculator } from './components/TguCalculator';
 import { TguProjectsModal } from './components/TguProjectsModal';
 import { InstructionModal } from './components/InstructionModal';
-import { LicenseModal } from '../../components/LicenseModal';
 import { ChangeRequestModal } from '../../components/ChangeRequestModal';
 import {
   TguCourseworkInput,
@@ -22,8 +20,6 @@ import {
 import { TGU_BOILERS_CATALOG } from './data/tguBoilers';
 import { TGU_FUEL_VARIANTS } from './data/tguFuels';
 import {
-  ActivationResult,
-  LicenseScope,
   LicenseStatus,
   ManagedLicenseRecord,
   getLicenseStatus,
@@ -85,6 +81,7 @@ export interface TguWorkspaceProps {
   onAdminInspectSaved?: (license: ManagedLicenseRecord) => void;
   instructionOpenSignal?: number;
   onSecretAdminTrigger?: () => void;
+  onBackToLauncher?: () => void;
 }
 
 interface AdminEditState {
@@ -96,12 +93,12 @@ interface AdminEditState {
   prevLocked: boolean;
 }
 
-function isTguSnapshot(val: unknown): val is TguCourseworkInput {
-  return (
-    Boolean(val) &&
-    typeof val === 'object' &&
-    typeof (val as TguCourseworkInput).fuelCode === 'string' &&
-    typeof (val as TguCourseworkInput).boilerId === 'string'
+function hasTguSnapshotData(val: unknown): val is Partial<TguCourseworkInput> {
+  return Boolean(
+    val &&
+      typeof val === 'object' &&
+      !Array.isArray(val) &&
+      Object.keys(val as Record<string, unknown>).length > 0
   );
 }
 
@@ -119,7 +116,7 @@ function getInitialTguState(): {
   const isLicensed = isMaster || isModuleAllowed('calc_5') || status.cipher || status.basement;
   if (isLicensed && !isMaster && isCalculationLocked('cipher')) {
     const snap = getLockedSnapshot<unknown>('cipher');
-    if (isTguSnapshot(snap)) {
+    if (hasTguSnapshotData(snap)) {
       return {
         input: { ...DEFAULT_TGU_SARATOV_MOSCOW_INPUT, ...snap },
         locked: true,
@@ -135,6 +132,7 @@ export const TguWorkspace: React.FC<TguWorkspaceProps> = ({
   onAdminInspectSaved,
   instructionOpenSignal,
   onSecretAdminTrigger,
+  onBackToLauncher,
 }) => {
   const initialTgu = useMemo(() => getInitialTguState(), []);
   const [draftInput, setDraftInput] = useState<TguCourseworkInput>(() => initialTgu.input);
@@ -152,7 +150,6 @@ export const TguWorkspace: React.FC<TguWorkspaceProps> = ({
 
   const [activeTab, setActiveTab] = useState<string>('overview');
   const [isProjectsModalOpen, setIsProjectsModalOpen] = useState<boolean>(false);
-  const [isLicenseModalOpen, setIsLicenseModalOpen] = useState<boolean>(false);
   const [isChangeRequestModalOpen, setIsChangeRequestModalOpen] = useState<boolean>(false);
   const [isInstructionModalOpen, setIsInstructionModalOpen] = useState<boolean>(() => {
     try {
@@ -175,7 +172,9 @@ export const TguWorkspace: React.FC<TguWorkspaceProps> = ({
   const toastTimerRef = useRef<number | null>(null);
   const lastInspectKeyRef = useRef<string | null>(null);
   const isAdminEditModeRef = useRef(false);
+  const committedInputRef = useRef(committedInput);
   isAdminEditModeRef.current = adminEditState !== null;
+  committedInputRef.current = committedInput;
 
   const showToast = useCallback((msg: string) => {
     setToastMessage(msg);
@@ -206,13 +205,16 @@ export const TguWorkspace: React.FC<TguWorkspaceProps> = ({
     }
     lastInspectKeyRef.current = inspectSignature;
 
-    const loadedInput = isTguSnapshot(adminInspectTarget.license.cipherSnapshot)
-      ? { ...DEFAULT_TGU_SARATOV_MOSCOW_INPUT, ...adminInspectTarget.license.cipherSnapshot }
+    const rec = adminInspectTarget.license;
+    const slotTgu = rec.calculationStates?.tgu_1;
+    const rawSnap = hasTguSnapshotData(slotTgu?.snapshot) ? slotTgu?.snapshot : rec.cipherSnapshot;
+    const loadedInput = hasTguSnapshotData(rawSnap)
+      ? { ...DEFAULT_TGU_SARATOV_MOSCOW_INPUT, ...rawSnap }
       : { ...DEFAULT_TGU_SARATOV_MOSCOW_INPUT };
 
     setAdminEditState((prev) => ({
       target: adminInspectTarget,
-      keepLocked: adminInspectTarget.license.locked,
+      keepLocked: Boolean(slotTgu ? slotTgu.locked : rec.locked),
       saving: false,
       prevDraftInput: prev ? prev.prevDraftInput : draftInput,
       prevCommittedInput: prev ? prev.prevCommittedInput : committedInput,
@@ -225,7 +227,7 @@ export const TguWorkspace: React.FC<TguWorkspaceProps> = ({
     setIsInstructionModalOpen(false);
     setActiveTab('overview');
     showToast(
-      `Загружен расчёт ТГУ пользователя «${adminInspectTarget.license.ownerName}» (${adminInspectTarget.license.keyCode}) для редактирования.`
+      `Загружен расчёт ТГУ пользователя «${rec.ownerName}» (${rec.keyCode}) для редактирования.`
     );
   }, [adminInspectTarget, adminEditState, draftInput, committedInput, isVariantLocked, showToast]);
 
@@ -247,10 +249,16 @@ export const TguWorkspace: React.FC<TguWorkspaceProps> = ({
       setIsVariantLocked(nextLocked);
       if (nextLocked) {
         const snap = getLockedSnapshot<unknown>('cipher');
-        if (isTguSnapshot(snap)) {
-          const restored = { ...DEFAULT_TGU_SARATOV_MOSCOW_INPUT, ...snap };
-          setDraftInput(restored);
-          setCommittedInput(restored);
+        if (hasTguSnapshotData(snap)) {
+          const restored: TguCourseworkInput = {
+            ...DEFAULT_TGU_SARATOV_MOSCOW_INPUT,
+            ...committedInputRef.current,
+            ...snap,
+          };
+          if (JSON.stringify(restored) !== JSON.stringify(committedInputRef.current)) {
+            setDraftInput(restored);
+            setCommittedInput(restored);
+          }
         }
       }
       setTguLicenseStatus((prev) => {
@@ -273,7 +281,7 @@ export const TguWorkspace: React.FC<TguWorkspaceProps> = ({
     return unsubscribe;
   }, []);
 
-  // Облачная синхронизация активного ключа предмета 'tgu' через Cloudflare D1
+  // Облачная синхронизация активного слота tgu_1 через Cloudflare D1
   useEffect(() => {
     const activeHash = tguCipherKeyHash || tguBasementKeyHash;
     if (
@@ -313,14 +321,19 @@ export const TguWorkspace: React.FC<TguWorkspaceProps> = ({
           }
           return;
         }
-        if (payload.locked && isTguSnapshot(payload.cipherSnapshot)) {
-          const restored = { ...DEFAULT_TGU_SARATOV_MOSCOW_INPUT, ...payload.cipherSnapshot };
-          lockCalculation('cipher', restored, payload.rawCipherPreview);
+        if (payload.locked && hasTguSnapshotData(payload.cipherSnapshot)) {
+          const restored: TguCourseworkInput = {
+            ...DEFAULT_TGU_SARATOV_MOSCOW_INPUT,
+            ...committedInputRef.current,
+            ...payload.cipherSnapshot,
+          };
+          const preview = payload.rawCipherPreview || formatTguVariantPreview(restored);
+          lockCalculation('cipher', restored, preview);
           setDraftInput(restored);
           setCommittedInput(restored);
           setIsVariantLocked(true);
           if (isAdminPush) {
-            showToast('Параметры варианта или права ТГУ обновлены администратором.');
+            showToast('Параметры ТГУ обновлены, расчёт пересчитан и зафиксирован.');
           }
         } else if (!payload.locked && isAdminPush) {
           clearCalculationLock('cipher');
@@ -355,9 +368,9 @@ export const TguWorkspace: React.FC<TguWorkspaceProps> = ({
   const requireTguLicense = useCallback(
     (message?: string) => {
       showToast(
-        message || 'Для выбора другого варианта топлива и расчёта в ТГУ требуется единый ключ «ТГУ».'
+        message ||
+          'Для расчёта других вариантов перейдите на главный экран (кнопка «Главный экран») и активируйте ключ с доступом к ТГУ.'
       );
-      setIsLicenseModalOpen(true);
     },
     [showToast]
   );
@@ -410,9 +423,11 @@ export const TguWorkspace: React.FC<TguWorkspaceProps> = ({
       const preview = formatTguVariantPreview(nextInput);
 
       const nowIso = new Date().toISOString();
+      const slotSnapshotObj = nextInput as unknown as Record<string, unknown>;
       if (isCloud) {
         await updateLicenseCalculationParamsCloudflare(target.license.keyHash, {
-          cipherSnapshot: nextInput as unknown as Record<string, unknown>,
+          calcKey: 'tgu_1',
+          slotSnapshot: slotSnapshotObj,
           locked: keepLocked,
           rawCipherPreview: preview,
           lastAppId: 'tgu',
@@ -422,7 +437,8 @@ export const TguWorkspace: React.FC<TguWorkspaceProps> = ({
         });
       } else {
         updateLocalLicenseCalculationParams(target.license.keyHash, {
-          cipherSnapshot: nextInput as unknown as Record<string, unknown>,
+          calcKey: 'tgu_1',
+          cipherSnapshot: slotSnapshotObj,
           locked: keepLocked,
           rawCipherPreview: preview,
           actionLabel: 'Обновление расчёта ТГУ',
@@ -430,12 +446,34 @@ export const TguWorkspace: React.FC<TguWorkspaceProps> = ({
         });
       }
 
+      const activeKey = tguCipherKeyHash || tguBasementKeyHash;
+      if (activeKey === target.license.keyHash) {
+        if (keepLocked) {
+          lockCalculation('cipher', nextInput, preview);
+          setIsVariantLocked(true);
+        } else {
+          clearCalculationLock('cipher');
+          setIsVariantLocked(false);
+        }
+      }
+
+      const nextCalcStates = {
+        ...(target.license.calculationStates || {}),
+        tgu_1: {
+          locked: keepLocked,
+          lockedAt: keepLocked ? target.license.calculationStates?.tgu_1?.lockedAt || nowIso : null,
+          rawCipherPreview: preview,
+          snapshot: slotSnapshotObj,
+          updatedAt: nowIso,
+          revision: (target.license.calculationStates?.tgu_1?.revision ?? 0) + 1,
+        },
+      };
+
       const updatedLicense: ManagedLicenseRecord = {
         ...target.license,
-        locked: keepLocked,
-        lockedAt: keepLocked ? target.license.lockedAt || nowIso : null,
+        calculationStates: nextCalcStates,
+        locked: Object.values(nextCalcStates).some((s) => Boolean(s?.locked)),
         rawCipherPreview: preview,
-        cipherSnapshot: nextInput as unknown as Record<string, unknown>,
         lastAppId: 'tgu',
         adminRevision: (target.license.adminRevision || 0) + 1,
         updatedAt: nowIso,
@@ -449,7 +487,7 @@ export const TguWorkspace: React.FC<TguWorkspaceProps> = ({
       setAdminEditState((prev) => (prev ? { ...prev, saving: false } : null));
       showToast(err instanceof Error ? err.message : 'Ошибка сохранения параметров расчёта.');
     }
-  }, [adminEditState, draftInput, onAdminInspectSaved, showToast]);
+  }, [adminEditState, draftInput, onAdminInspectSaved, showToast, tguBasementKeyHash, tguCipherKeyHash]);
 
   const handleCalculate = useCallback(() => {
     if (isVariantLocked && effectiveTguLicensed && !effectiveTguMaster) {
@@ -473,7 +511,7 @@ export const TguWorkspace: React.FC<TguWorkspaceProps> = ({
     } else if (effectiveTguMaster) {
       showToast(`Расчёт выполнен: ${formatTguVariantPreview(nextInput)} (мастер-режим).`);
     } else {
-      showToast('Демо-расчёт Варианта 31 выполнен. Для расчёта других вариантов активируйте ключ ТГУ.');
+      showToast('Демо-расчёт Варианта 31 выполнен. Для расчёта других вариантов активируйте ключ на главном экране.');
     }
   }, [
     draftInput,
@@ -483,32 +521,6 @@ export const TguWorkspace: React.FC<TguWorkspaceProps> = ({
     effectiveTguMaster,
     showToast,
   ]);
-
-  const handleLicenseActivated = (_scope: LicenseScope, result: ActivationResult) => {
-    const nextTguMaster = isMasterLicenseActive() || Boolean(result.isMaster);
-    const nextTguStatus = getLicenseStatus();
-    setIsTguMasterMode(nextTguMaster);
-    setTguLicenseStatus(nextTguStatus);
-    setTguCipherKeyHash(getActiveKeyHash('cipher'));
-    setTguBasementKeyHash(getActiveKeyHash('basement'));
-
-    if (!nextTguMaster && result.locked && isTguSnapshot(result.cipherSnapshot)) {
-      const restored = { ...DEFAULT_TGU_SARATOV_MOSCOW_INPUT, ...result.cipherSnapshot };
-      setDraftInput(restored);
-      setCommittedInput(restored);
-      setIsVariantLocked(true);
-      showToast(`Ключ ТГУ активирован! Восстановлен зафиксированный вариант (${restored.fuelCode}).`);
-    } else {
-      const lockedAfter = !nextTguMaster && isCalculationLocked('cipher');
-      setIsVariantLocked(lockedAfter);
-      showToast(
-        nextTguMaster
-          ? 'Мастер-лицензия ТГУ активирована! Доступны все 47 вариантов и параметры без ограничений.'
-          : 'Единый ключ ТГУ активирован! Выберите вариант, параметры и нажмите «Рассчитать».'
-      );
-    }
-    confetti({ particleCount: 60, spread: 70, origin: { y: 0.2 } });
-  };
 
   const handlePrintReport = useCallback(() => {
     setActiveTab('report');
@@ -551,7 +563,7 @@ export const TguWorkspace: React.FC<TguWorkspaceProps> = ({
         isTguLicensed={effectiveTguLicensed}
         isTguMasterMode={effectiveTguMaster}
         isBothTguKeysActive={isBothTguKeysActive}
-        onOpenLicenseModal={() => setIsLicenseModalOpen(true)}
+        onBackToLauncher={isAdminEditMode ? undefined : onBackToLauncher}
         onOpenChangeRequest={() => setIsChangeRequestModalOpen(true)}
         onSecretAdminTrigger={onSecretAdminTrigger}
       />
@@ -627,7 +639,7 @@ export const TguWorkspace: React.FC<TguWorkspaceProps> = ({
           isLicensed={effectiveTguLicensed}
           isMaster={effectiveTguMaster}
           onRequireLicense={requireTguLicense}
-          onOpenLicenseModal={() => setIsLicenseModalOpen(true)}
+          onBackToLauncher={isAdminEditMode ? undefined : onBackToLauncher}
           onOpenChangeRequest={() => setIsChangeRequestModalOpen(true)}
           onOpenProjects={() => setIsProjectsModalOpen(true)}
           onPrintReport={handlePrintReport}
@@ -756,30 +768,35 @@ export const TguWorkspace: React.FC<TguWorkspaceProps> = ({
         </div>
       )}
 
-      <LicenseModal
-        isOpen={isLicenseModalOpen}
-        subject="tgu"
-        initialScope="cipher"
-        onClose={() => setIsLicenseModalOpen(false)}
-        onSuccess={handleLicenseActivated}
-        onOpenChangeRequest={() => setIsChangeRequestModalOpen(true)}
-      />
-
       <ChangeRequestModal
         isOpen={isChangeRequestModalOpen}
         appId="tgu"
+        scope="cipher"
         activeKeyHash={resolvedActiveKeyHash}
         activeKeyPreview={
-          resolvedActiveKeyHash
-            ? `Ключ ${resolvedActiveKeyHash.slice(0, 8).toUpperCase()}…`
-            : undefined
+          tguState.rawCipherPreview || formatTguVariantPreview(committedInput)
         }
         currentTguInput={committedInput}
         fuelOptions={TGU_FUEL_OPTIONS}
         boilerOptions={TGU_BOILER_OPTIONS}
         adminTelegram={creatorInfo.telegram}
         onClose={() => setIsChangeRequestModalOpen(false)}
-        onSubmitted={showToast}
+        onSubmitted={(msg, rec) => {
+          showToast(msg);
+          if (rec?.status === 'approved') {
+            const snap = getLockedSnapshot<unknown>('cipher');
+            if (hasTguSnapshotData(snap)) {
+              const restored: TguCourseworkInput = {
+                ...DEFAULT_TGU_SARATOV_MOSCOW_INPUT,
+                ...committedInputRef.current,
+                ...snap,
+              };
+              setDraftInput(restored);
+              setCommittedInput(restored);
+              setIsVariantLocked(isCalculationLocked('cipher'));
+            }
+          }
+        }}
       />
 
       <InstructionModal

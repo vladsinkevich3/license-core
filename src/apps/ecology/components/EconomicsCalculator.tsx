@@ -56,7 +56,7 @@ interface EconomicsCalculatorProps {
   isEconomicsLicensed: boolean;
   isEconomicsLocked: boolean;
   onRequireEconomicsLicense: (msg?: string) => void;
-  onOpenLicenseModal: () => void;
+  onBackToLauncher?: () => void;
   onOpenChangeRequest?: (scope?: LicenseScope) => void;
 }
 
@@ -72,7 +72,7 @@ export const EconomicsCalculator: React.FC<EconomicsCalculatorProps> = ({
   isEconomicsLicensed,
   isEconomicsLocked,
   onRequireEconomicsLicense,
-  onOpenLicenseModal,
+  onBackToLauncher,
   onOpenChangeRequest,
 }) => {
   const { section6, section7, collector } = calc;
@@ -148,14 +148,20 @@ export const EconomicsCalculator: React.FC<EconomicsCalculatorProps> = ({
           </div>
         </div>
 
-        <button
-          type="button"
-          onClick={onOpenLicenseModal}
-          className="px-5 py-2.5 rounded-xl bg-blue-600 hover:bg-blue-500 text-white text-xs font-bold inline-flex items-center gap-2 transition cursor-pointer shadow-lg"
-        >
-          <KeyRound className="w-4 h-4" />
-          <span>Активировать ключ раздела 6–7</span>
-        </button>
+        {onBackToLauncher ? (
+          <button
+            type="button"
+            onClick={onBackToLauncher}
+            className="px-5 py-2.5 rounded-xl bg-blue-600 hover:bg-blue-500 text-white text-xs font-bold inline-flex items-center gap-2 transition cursor-pointer shadow-lg whitespace-nowrap"
+          >
+            <KeyRound className="w-4 h-4" />
+            <span>Ввести ключ на главной</span>
+          </button>
+        ) : (
+          <div className="text-xs text-slate-400">
+            Активируйте лицензионный ключ с доступом к разделу «Экономика» на главном экране комплекса.
+          </div>
+        )}
       </div>
     );
   }

@@ -21,6 +21,7 @@ import {
   RotateCcw,
   FileText,
   MessageSquarePlus,
+  ArrowLeft,
 } from 'lucide-react';
 import { TguCourseworkCalculation } from '../logic/tguCalculations';
 
@@ -45,7 +46,7 @@ interface HeaderProps {
   isTguLicensed: boolean;
   isTguMasterMode: boolean;
   isBothTguKeysActive: boolean;
-  onOpenLicenseModal: () => void;
+  onBackToLauncher?: () => void;
   onOpenChangeRequest?: () => void;
   onSecretAdminTrigger?: () => void;
 }
@@ -72,7 +73,7 @@ export const Header: React.FC<HeaderProps> = ({
   isTguLicensed,
   isTguMasterMode,
   isBothTguKeysActive,
-  onOpenLicenseModal,
+  onBackToLauncher,
   onOpenChangeRequest,
   onSecretAdminTrigger,
 }) => {
@@ -142,39 +143,63 @@ export const Header: React.FC<HeaderProps> = ({
             </div>
 
             <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
-              <button
-                type="button"
-                onClick={onOpenLicenseModal}
-                data-testid="header-license-btn"
-                className={`inline-flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 rounded-lg text-xs font-semibold border transition cursor-pointer whitespace-nowrap ${
-                  isTguMasterMode
-                    ? 'bg-amber-500/20 text-amber-200 border-amber-400/60 hover:bg-amber-500/30'
-                    : isTguLicensed
-                    ? 'bg-emerald-600/20 text-emerald-300 border-emerald-500/40 hover:bg-emerald-600/30'
-                    : 'bg-amber-600/20 text-amber-300 border-amber-500/40 hover:bg-amber-600/30'
-                }`}
-                title={
-                  isTguMasterMode
-                    ? 'Активен мастер-ключ ТГУ'
-                    : isTguLicensed
-                    ? 'Лицензия ТГУ активна'
-                    : 'Демо-режим (Вариант 31). Нажмите для ввода ключа ТГУ.'
-                }
-              >
-                {isTguMasterMode ? (
-                  <Crown className="w-3.5 h-3.5 shrink-0 text-amber-300" />
-                ) : isTguLicensed ? (
-                  <ShieldCheck className="w-3.5 h-3.5 shrink-0" />
-                ) : (
-                  <Lock className="w-3.5 h-3.5 shrink-0 text-amber-400" />
-                )}
-                <span className="hidden sm:inline">
-                  {isTguMasterMode ? 'Мастер ТГУ' : isTguLicensed ? 'ТГУ: Активен' : 'Демо ТГУ'}
-                </span>
-                <span className="sm:hidden">
-                  {isTguMasterMode ? 'Мастер' : isTguLicensed ? 'Ключ' : 'Демо'}
-                </span>
-              </button>
+              {onBackToLauncher ? (
+                <button
+                  type="button"
+                  onClick={onBackToLauncher}
+                  data-testid="header-license-btn"
+                  className={`inline-flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 rounded-lg text-xs font-semibold border transition cursor-pointer whitespace-nowrap ${
+                    isTguMasterMode
+                      ? 'bg-amber-500/20 text-amber-200 border-amber-400/60 hover:bg-amber-500/30'
+                      : isTguLicensed
+                      ? 'bg-emerald-600/20 text-emerald-300 border-emerald-500/40 hover:bg-emerald-600/30'
+                      : 'bg-amber-600/20 text-amber-300 border-amber-500/40 hover:bg-amber-600/30'
+                  }`}
+                  title={
+                    isTguMasterMode
+                      ? 'Активен мастер-ключ ТГУ. Ввод и смена ключа — на главном экране.'
+                      : isTguLicensed
+                      ? 'Лицензия ТГУ активна. Нажмите для перехода к статусу на главном экране.'
+                      : 'Демо-режим (Вариант 31). Нажмите для ввода ключа на главном экране.'
+                  }
+                >
+                  {isTguMasterMode ? (
+                    <Crown className="w-3.5 h-3.5 shrink-0 text-amber-300" />
+                  ) : isTguLicensed ? (
+                    <ShieldCheck className="w-3.5 h-3.5 shrink-0" />
+                  ) : (
+                    <Lock className="w-3.5 h-3.5 shrink-0 text-amber-400" />
+                  )}
+                  <span className="hidden sm:inline">
+                    {isTguMasterMode ? 'Мастер ТГУ' : isTguLicensed ? 'ТГУ: Активен' : 'Демо · Ключ на главной'}
+                  </span>
+                  <span className="sm:hidden">
+                    {isTguMasterMode ? 'Мастер' : isTguLicensed ? 'Ключ' : 'Демо'}
+                  </span>
+                </button>
+              ) : (
+                <div
+                  data-testid="header-license-status"
+                  className={`inline-flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 rounded-lg text-xs font-semibold border whitespace-nowrap ${
+                    isTguMasterMode
+                      ? 'bg-amber-500/20 text-amber-200 border-amber-400/60'
+                      : isTguLicensed
+                      ? 'bg-emerald-600/20 text-emerald-300 border-emerald-500/40'
+                      : 'bg-amber-600/20 text-amber-300 border-amber-500/40'
+                  }`}
+                >
+                  {isTguMasterMode ? (
+                    <Crown className="w-3.5 h-3.5 shrink-0 text-amber-300" />
+                  ) : isTguLicensed ? (
+                    <ShieldCheck className="w-3.5 h-3.5 shrink-0" />
+                  ) : (
+                    <Lock className="w-3.5 h-3.5 shrink-0 text-amber-400" />
+                  )}
+                  <span className="hidden sm:inline">
+                    {isTguMasterMode ? 'Мастер ТГУ' : isTguLicensed ? 'ТГУ: Активен' : 'Демо ТГУ'}
+                  </span>
+                </div>
+              )}
 
               <button
                 type="button"
@@ -299,14 +324,17 @@ export const Header: React.FC<HeaderProps> = ({
                         : 'Демо (Вар. 31)'}
                     </span>
                   </div>
-                  <button
-                    type="button"
-                    onClick={() => runAndClose(onOpenLicenseModal)}
-                    className="w-full mt-1 flex items-center justify-center gap-2 py-2 px-3 rounded-lg text-xs font-semibold bg-orange-600/20 hover:bg-orange-600/30 text-orange-300 border border-orange-500/40 transition cursor-pointer"
-                  >
-                    <KeyRound className="w-3.5 h-3.5" />
-                    <span>{isTguLicensed ? 'Управление ключом ТГУ' : 'Активировать ключ ТГУ'}</span>
-                  </button>
+                  {onBackToLauncher && (
+                    <button
+                      type="button"
+                      onClick={() => runAndClose(onBackToLauncher)}
+                      data-testid="drawer-back-to-launcher-license"
+                      className="w-full mt-1 flex items-center justify-center gap-2 py-2 px-3 rounded-lg text-xs font-semibold bg-orange-600/20 hover:bg-orange-600/30 text-orange-300 border border-orange-500/40 transition cursor-pointer"
+                    >
+                      <ArrowLeft className="w-3.5 h-3.5" />
+                      <span>Ввод ключа на главном экране</span>
+                    </button>
+                  )}
                   {onOpenChangeRequest && (
                     <button
                       type="button"

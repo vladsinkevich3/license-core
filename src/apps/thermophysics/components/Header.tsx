@@ -24,6 +24,7 @@ import {
   ShieldCheck,
   Crown,
   Send,
+  ArrowLeft,
 } from 'lucide-react';
 import { FullCourseworkCalculation } from '../logic/calculations';
 import { LicenseScope } from '../logic/licenseBridge';
@@ -46,7 +47,7 @@ interface HeaderProps {
   isBasementLicensed?: boolean;
   isMasterMode?: boolean;
   isExcelUnlocked?: boolean;
-  onOpenLicenseModal?: (scope?: LicenseScope) => void;
+  onBackToLauncher?: () => void;
   onOpenChangeRequest?: (scope?: LicenseScope) => void;
   onRequireCipherLicense?: (message?: string) => void;
   onSecretAdminTrigger?: () => void;
@@ -70,7 +71,7 @@ export const Header: React.FC<HeaderProps> = ({
   isBasementLicensed = false,
   isMasterMode = false,
   isExcelUnlocked = false,
-  onOpenLicenseModal,
+  onBackToLauncher,
   onOpenChangeRequest,
   onRequireCipherLicense,
   onSecretAdminTrigger,
@@ -140,14 +141,14 @@ export const Header: React.FC<HeaderProps> = ({
               </div>
             </div>
 
-            {/* Кнопка Лицензии, «Параметры» + кнопка открытия бокового меню */}
+            {/* Статус лицензии и ссылка на главный экран, «Параметры» + кнопка открытия бокового меню */}
             <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
-              {onOpenLicenseModal && (
+              {onBackToLauncher ? (
                 <button
                   type="button"
-                  onClick={() => onOpenLicenseModal(isCipherLicensed ? 'basement' : 'cipher')}
+                  onClick={onBackToLauncher}
                   data-testid="header-license-btn"
-                  className={`inline-flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 rounded-lg text-xs font-semibold border transition cursor-pointer ${
+                  className={`inline-flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 rounded-lg text-xs font-semibold border transition cursor-pointer whitespace-nowrap ${
                     isMasterMode
                       ? 'bg-amber-500/20 text-amber-200 border-amber-400/60 hover:bg-amber-500/30 shadow-sm shadow-amber-900/40'
                       : isCipherLicensed && isBasementLicensed
@@ -158,12 +159,12 @@ export const Header: React.FC<HeaderProps> = ({
                   }`}
                   title={
                     isMasterMode
-                      ? 'Активна мастер-лицензия: полный доступ без фиксации и без паролей'
+                      ? 'Активна мастер-лицензия. Нажмите, чтобы перейти к управлению ключом на главном экране.'
                       : isCipherLicensed && isBasementLicensed
-                      ? 'Все лицензии активны (Шифр и Подвал)'
+                      ? 'Доступны шифр и подвал. Ввод и смена ключа — на главном экране.'
                       : isCipherLicensed
-                      ? 'Лицензия на шифр активна. Подвал заблокирован.'
-                      : 'Режим примера (демо). Нажмите для активации ключа.'
+                      ? 'Шифр активен, подвал не открыт. Ввод ключа — на главном экране.'
+                      : 'Демо-режим. Нажмите для перехода на главный экран и ввода ключа.'
                   }
                 >
                   {isMasterMode ? (
@@ -177,15 +178,45 @@ export const Header: React.FC<HeaderProps> = ({
                     {isMasterMode
                       ? 'Мастер-доступ'
                       : isCipherLicensed && isBasementLicensed
-                      ? 'Лицензии: Полные'
+                      ? 'Шифр + Подвал'
                       : isCipherLicensed
                       ? 'Шифр: Активен'
-                      : 'Режим примера'}
+                      : 'Демо · Ключ на главной'}
                   </span>
                   <span className="sm:hidden">
                     {isMasterMode ? 'Мастер' : isCipherLicensed ? 'Ключ' : 'Демо'}
                   </span>
                 </button>
+              ) : (
+                <div
+                  data-testid="header-license-status"
+                  className={`inline-flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 rounded-lg text-xs font-semibold border whitespace-nowrap ${
+                    isMasterMode
+                      ? 'bg-amber-500/20 text-amber-200 border-amber-400/60'
+                      : isCipherLicensed && isBasementLicensed
+                      ? 'bg-emerald-600/20 text-emerald-300 border-emerald-500/40'
+                      : isCipherLicensed
+                      ? 'bg-blue-600/20 text-blue-300 border-blue-500/40'
+                      : 'bg-amber-600/20 text-amber-300 border-amber-500/40'
+                  }`}
+                >
+                  {isMasterMode ? (
+                    <Crown className="w-3.5 h-3.5 shrink-0 text-amber-300" />
+                  ) : isCipherLicensed ? (
+                    <ShieldCheck className="w-3.5 h-3.5 shrink-0" />
+                  ) : (
+                    <Lock className="w-3.5 h-3.5 shrink-0 text-amber-400" />
+                  )}
+                  <span className="hidden sm:inline">
+                    {isMasterMode
+                      ? 'Мастер-доступ'
+                      : isCipherLicensed && isBasementLicensed
+                      ? 'Шифр + Подвал'
+                      : isCipherLicensed
+                      ? 'Шифр: Активен'
+                      : 'Демо'}
+                  </span>
+                </div>
               )}
 
               {onOpenOverridesEditor && (
@@ -203,7 +234,7 @@ export const Header: React.FC<HeaderProps> = ({
                   <Sliders className="w-3.5 h-3.5 shrink-0" />
                   <span>Параметры</span>
                   {hasOverrides && (
-                    <span className="w-1.5 h-1.5 rounded-full bg-amber-400 animate-pulse" />
+                    <span className="w-1.5 h-1.5 rounded-full bg-amber-400" />
                   )}
                 </button>
               )}
@@ -327,86 +358,87 @@ export const Header: React.FC<HeaderProps> = ({
                 )}
               </div>
 
-              {/* Управление лицензиями */}
-              {onOpenLicenseModal && (
-                <div className="space-y-2">
-                  <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-400 px-1">
-                    Лицензия и доступ
+              {/* Статус лицензии и ссылка на главный экран */}
+              <div className="space-y-2">
+                <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-400 px-1">
+                  Лицензия и доступ
+                </div>
+                <div className="bg-slate-950/70 border border-slate-800 rounded-xl p-3 space-y-2">
+                  {isMasterMode && (
+                    <div className="flex items-center justify-between text-xs pb-1.5 mb-1 border-b border-amber-500/25">
+                      <span className="text-amber-200 font-semibold flex items-center gap-1.5">
+                        <Crown className="w-3.5 h-3.5 text-amber-300" />
+                        <span>Режим:</span>
+                      </span>
+                      <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-amber-500/20 text-amber-200 border border-amber-400/40">
+                        МАСТЕР · БЕЗ ЛИМИТОВ
+                      </span>
+                    </div>
+                  )}
+                  <div className="flex items-center justify-between text-xs">
+                    <span className="text-slate-300">Расчет по шифру:</span>
+                    <span
+                      className={`px-2 py-0.5 rounded text-[10px] font-bold ${
+                        isCipherLicensed
+                          ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/30'
+                          : 'bg-amber-500/20 text-amber-300 border border-amber-500/30'
+                      }`}
+                    >
+                      {isCipherLicensed ? 'АКТИВЕН' : 'ДЕМО-РЕЖИМ'}
+                    </span>
                   </div>
-                  <div className="bg-slate-950/70 border border-slate-800 rounded-xl p-3 space-y-2">
-                    {isMasterMode && (
-                      <div className="flex items-center justify-between text-xs pb-1.5 mb-1 border-b border-amber-500/25">
-                        <span className="text-amber-200 font-semibold flex items-center gap-1.5">
-                          <Crown className="w-3.5 h-3.5 text-amber-300" />
-                          <span>Режим:</span>
-                        </span>
-                        <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-amber-500/20 text-amber-200 border border-amber-400/40">
-                          МАСТЕР · БЕЗ ЛИМИТОВ
-                        </span>
-                      </div>
-                    )}
-                    <div className="flex items-center justify-between text-xs">
-                      <span className="text-slate-300">Расчет по шифру:</span>
-                      <span
-                        className={`px-2 py-0.5 rounded text-[10px] font-bold ${
-                          isCipherLicensed
-                            ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/30'
-                            : 'bg-amber-500/20 text-amber-300 border border-amber-500/30'
-                        }`}
-                      >
-                        {isCipherLicensed ? 'АКТИВЕН' : 'ДЕМО-РЕЖИМ'}
-                      </span>
-                    </div>
-                    <div className="flex items-center justify-between text-xs">
-                      <span className="text-slate-300">Расчет подвала:</span>
-                      <span
-                        className={`px-2 py-0.5 rounded text-[10px] font-bold ${
-                          isBasementLicensed
-                            ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/30'
-                            : 'bg-rose-500/20 text-rose-300 border border-rose-500/30'
-                        }`}
-                      >
-                        {isBasementLicensed ? 'АКТИВЕН' : 'ЗАБЛОКИРОВАН'}
-                      </span>
-                    </div>
-                    <div className="flex items-center justify-between text-xs">
-                      <span className="text-slate-300">Отчёт Word (.docx):</span>
-                      <span
-                        className={`px-2 py-0.5 rounded text-[10px] font-bold ${
-                          isWordLicensed
-                            ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/30'
-                            : 'bg-slate-800 text-slate-300 border border-slate-700'
-                        }`}
-                      >
-                        {isWordLicensed ? 'ОТКРЫТ' : 'ОБА КЛЮЧА / ПАРОЛЬ'}
-                      </span>
-                    </div>
+                  <div className="flex items-center justify-between text-xs">
+                    <span className="text-slate-300">Расчет подвала:</span>
+                    <span
+                      className={`px-2 py-0.5 rounded text-[10px] font-bold ${
+                        isBasementLicensed
+                          ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/30'
+                          : 'bg-rose-500/20 text-rose-300 border border-rose-500/30'
+                      }`}
+                    >
+                      {isBasementLicensed ? 'АКТИВЕН' : 'ЗАБЛОКИРОВАН'}
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between text-xs">
+                    <span className="text-slate-300">Отчёт Word (.docx):</span>
+                    <span
+                      className={`px-2 py-0.5 rounded text-[10px] font-bold ${
+                        isWordLicensed
+                          ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/30'
+                          : 'bg-slate-800 text-slate-300 border border-slate-700'
+                      }`}
+                    >
+                      {isWordLicensed ? 'ОТКРЫТ' : 'ОБА КЛЮЧА / ПАРОЛЬ'}
+                    </span>
+                  </div>
+                  {onBackToLauncher && (
                     <button
                       type="button"
-                      onClick={() => runAndClose(() => onOpenLicenseModal())}
+                      onClick={() => runAndClose(onBackToLauncher)}
+                      data-testid="drawer-back-to-launcher-license"
                       className="w-full mt-1 flex items-center justify-center gap-2 py-2 px-3 rounded-lg text-xs font-semibold bg-blue-600/20 hover:bg-blue-600/30 text-blue-300 border border-blue-500/40 transition cursor-pointer"
                     >
-                      <KeyRound className="w-3.5 h-3.5" />
-                      <span>Управление ключами доступа</span>
+                      <ArrowLeft className="w-3.5 h-3.5" />
+                      <span>Ввод ключа на главном экране</span>
                     </button>
-                    {onOpenChangeRequest && !isMasterMode && (
-                      <button
-                        type="button"
-                        data-testid="header-drawer-change-request"
-                        onClick={() =>
-                          runAndClose(() =>
-                            onOpenChangeRequest(activeTab === 'basement' ? 'basement' : 'cipher')
-                          )
-                        }
-                        className="w-full flex items-center justify-center gap-2 py-2 px-3 rounded-lg text-xs font-semibold bg-amber-600/15 hover:bg-amber-600/25 text-amber-200 border border-amber-500/40 transition cursor-pointer"
-                      >
-                        <Send className="w-3.5 h-3.5 text-amber-300" />
-                        <span>Запрос на изменение</span>
-                      </button>
-                    )}
-                  </div>
+                  )}
+                  {onOpenChangeRequest && !isMasterMode && (
+                    <button
+                      type="button"
+                      data-testid="header-drawer-change-request"
+                      onClick={() =>
+                        runAndClose(() =>
+                          onOpenChangeRequest(activeTab === 'basement' ? 'basement' : 'cipher')
+                        )
+                      }
+                      className="w-full flex items-center justify-center gap-2 py-2 px-3 rounded-lg text-xs font-semibold bg-amber-600/15 hover:bg-amber-600/25 text-amber-200 border border-amber-500/40 transition cursor-pointer"
+                    >
+                      <Send className="w-3.5 h-3.5 text-amber-300" />
+                      <span>Запрос на изменение</span>
+                    </button>
+                  )}
                 </div>
-              )}
+              </div>
 
               {/* Экспорт и печать */}
               <div className="space-y-2">

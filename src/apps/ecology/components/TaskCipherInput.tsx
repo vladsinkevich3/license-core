@@ -78,7 +78,7 @@ interface TaskCipherInputProps {
   isCipherLicensed: boolean;
   isBasementLicensed: boolean;
   onRequireCipherLicense: (msg?: string) => void;
-  onOpenLicenseModal: () => void;
+  onBackToLauncher?: () => void;
   onOpenChangeRequest?: (scope?: LicenseScope) => void;
 }
 
@@ -99,7 +99,7 @@ export const TaskCipherInput: React.FC<TaskCipherInputProps> = ({
   isCipherLicensed,
   isBasementLicensed,
   onRequireCipherLicense,
-  onOpenLicenseModal,
+  onBackToLauncher,
   onOpenChangeRequest,
 }) => {
   const activeCipher = isCipherLocked ? cipher : draftCipher;
@@ -305,14 +305,14 @@ export const TaskCipherInput: React.FC<TaskCipherInputProps> = ({
         </div>
 
         <div className="flex flex-wrap items-center gap-2 shrink-0">
-          {!isCipherLicensed && (
+          {!isCipherLicensed && onBackToLauncher && (
             <button
               type="button"
-              onClick={onOpenLicenseModal}
-              className="px-3.5 py-2 rounded-xl bg-amber-600 hover:bg-amber-500 text-white text-xs font-bold flex items-center gap-1.5 transition cursor-pointer shadow"
+              onClick={onBackToLauncher}
+              className="px-3.5 py-2 rounded-xl bg-amber-600 hover:bg-amber-500 text-white text-xs font-bold flex items-center gap-1.5 transition cursor-pointer shadow whitespace-nowrap"
             >
               <KeyRound className="w-3.5 h-3.5" />
-              <span>Активировать ключ</span>
+              <span>Ввести ключ на главной</span>
             </button>
           )}
           {isDirty && !isCipherLocked && isCipherLicensed && (

@@ -6,6 +6,17 @@
  */
 
 import React, { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  CalculationKey,
+  CalculationStatesMap,
+  ChangeRequestItem,
+  ChangeRequestRecord,
+  ChangeRequestStatus,
+  CreateUnifiedLicenseParams,
+  EnabledCalculationsMap,
+  ManagedLicenseRecord,
+  RegisteredApp,
+} from '../types/licensing';
 import { Navbar, NavTabId } from './Navbar';
 import { LicensesView, LicenseInspectTarget } from './LicensesView';
 import { MasterLicensesView } from './MasterLicensesView';
@@ -45,14 +56,6 @@ import {
   updateLicenseCalculationsCloudflare,
   updateLicensePermissionsAndContactsCloudflare,
 } from '../logic/cloudflareHubService';
-import {
-  ChangeRequestItem,
-  ChangeRequestRecord,
-  ChangeRequestStatus,
-  CreateUnifiedLicenseParams,
-  EnabledCalculationsMap,
-  ManagedLicenseRecord,
-} from '../types/licensing';
 import { applyChangeRequestToLicense } from '../logic/applyChangeRequest';
 import { getAllRegisteredApps, subscribeConnectedApps } from '../logic/appRegistry';
 import {
@@ -307,9 +310,12 @@ export const EculAdminWorkspace: React.FC<EculAdminWorkspaceProps> = ({
   const handleSaveCalculationParams = async (
     license: ManagedLicenseRecord,
     params: {
+      calcKey?: CalculationKey;
       rawCipherPreview?: string;
       cipherSnapshot?: Record<string, unknown> | null;
       basementOverrides?: Record<string, unknown> | null;
+      calculationStates?: CalculationStatesMap;
+      slotSnapshot?: Record<string, unknown> | null;
       locked: boolean;
       actionLabel?: string;
       details?: string;
@@ -393,10 +399,19 @@ export const EculAdminWorkspace: React.FC<EculAdminWorkspaceProps> = ({
           );
 
           await updateLicenseCalculationParamsCloudflare(lic.keyHash, {
-            rawCipherPreview: patch.rawCipherPreview,
-            cipherSnapshot: patch.cipherSnapshot,
-            basementOverrides: patch.basementOverrides,
-            locked: patch.locked,
+            calcKey: patch.targetCalcKey,
+            slotSnapshot: patch.slotSnapshot,
+            calculationStates: patch.calculationStates,
+            rawCipherPreview: patch.slotPreview,
+            cipherSnapshot:
+              patch.targetCalcKey !== 'thermophysics_2' && patch.targetCalcKey !== 'ecology_2'
+                ? patch.cipherSnapshot
+                : undefined,
+            basementOverrides:
+              patch.targetCalcKey === 'thermophysics_2' || patch.targetCalcKey === 'ecology_2'
+                ? patch.basementOverrides
+                : undefined,
+            locked: patch.slotLocked,
             actionLabel: patch.auditEntry.action,
             details: patch.auditEntry.details,
             existingAuditLog: lic.auditLog,
@@ -446,10 +461,19 @@ export const EculAdminWorkspace: React.FC<EculAdminWorkspaceProps> = ({
         if (lic) {
           const patch = applyChangeRequestToLicense(lic, effectiveReq, { isAutoApprove: false });
           await updateLicenseCalculationParamsCloudflare(lic.keyHash, {
-            rawCipherPreview: patch.rawCipherPreview,
-            cipherSnapshot: patch.cipherSnapshot,
-            basementOverrides: patch.basementOverrides,
-            locked: patch.locked,
+            calcKey: patch.targetCalcKey,
+            slotSnapshot: patch.slotSnapshot,
+            calculationStates: patch.calculationStates,
+            rawCipherPreview: patch.slotPreview,
+            cipherSnapshot:
+              patch.targetCalcKey !== 'thermophysics_2' && patch.targetCalcKey !== 'ecology_2'
+                ? patch.cipherSnapshot
+                : undefined,
+            basementOverrides:
+              patch.targetCalcKey === 'thermophysics_2' || patch.targetCalcKey === 'ecology_2'
+                ? patch.basementOverrides
+                : undefined,
+            locked: patch.slotLocked,
             actionLabel: patch.auditEntry.action,
             details: patch.auditEntry.details,
             existingAuditLog: lic.auditLog,

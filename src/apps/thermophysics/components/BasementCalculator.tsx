@@ -69,10 +69,10 @@ export function extractBasementOverrides(ov?: CalculationOverrides): Partial<Cal
 }
 
 /**
- * При зафиксированном подвале сохраняет неизменными ТОЛЬКО:
- * - геометрию прямоугольника (Fпол, L, B, Hпод), отметки углов (h₁..h₄, hцок) и активные наружные стены;
- * - технические характеристики сетей (enabled, dвн, δиз, λиз, tпод, tобр),
- * оставляя редактируемыми длину контура lобщ и переключение «Подача + обратка / Одиночный контур»,
+ * При зафиксированном подвале сохраняет неизменными:
+ * - весь блок «План подвала» (габариты Fпол, L, B, Hпод, отметки углов h₁..h₄, наружные стены, h₁.ст, αп);
+ * - все характеристики инженерных сетей (enabled, схема подача+обратка/одиночный, dвн, δиз, λиз, tпод, tобр),
+ * оставляя редактируемыми Rцок (2,5 / 1,5), кратность воздухообмена nа, длину контура lобщ,
  * а также δут, λут, пароизоляцию и остальные расчётные коэффициенты.
  */
 export function preserveLockedBasementOverrides(
@@ -83,9 +83,16 @@ export function preserveLockedBasementOverrides(
   const prevPlan = prevOv?.basementPlan;
   const nextPlan = nextOv.basementPlan;
 
-  let mergedPlan: BasementPlanOverride | undefined = nextPlan ? { ...nextPlan } : prevPlan ? { ...prevPlan } : undefined;
+  const nextResult: CalculationOverrides = { ...nextOv };
+  if (prevOv && prevOv.alpha_n_basement !== undefined) {
+    nextResult.alpha_n_basement = prevOv.alpha_n_basement;
+  } else {
+    delete nextResult.alpha_n_basement;
+  }
+
+  const mergedPlan: BasementPlanOverride | undefined = nextPlan ? { ...nextPlan } : prevPlan ? { ...prevPlan } : undefined;
   if (mergedPlan) {
-    // Сохраняем заблокированный блок геометрии, отметок и наружных стен
+    // Сохраняем заблокированный блок плана подвала целиком (оставляем R_plinth, airExchangeRate и totalLength сетей)
     const lockedPlanKeys: Array<keyof BasementPlanOverride> = [
       'dimensionInputMode',
       'floorArea',
@@ -95,6 +102,8 @@ export function preserveLockedBasementOverrides(
       'cornerHeights',
       'plinthHeightOverride',
       'activeWalls',
+      'zone1WallHeightMode',
+      'zone1WallHeightCustom',
     ];
     for (const k of lockedPlanKeys) {
       if (prevPlan && prevPlan[k] !== undefined) {
@@ -104,24 +113,21 @@ export function preserveLockedBasementOverrides(
       }
     }
 
-    // Сохраняем характеристики труб, но разрешаем обновлять totalLength и contourMode
+    // Сохраняем характеристики и схему труб, разрешаем менять ТОЛЬКО длину контура totalLength
     if (prevPlan?.networks && nextPlan?.networks) {
       mergedPlan.networks = prevPlan.networks.map((prevNet) => {
         const candidate = nextPlan.networks?.find((n) => n.id === prevNet.id);
         if (!candidate) return prevNet;
-        const nextMode = candidate.contourMode ?? prevNet.contourMode;
         return {
           ...prevNet,
           totalLength: candidate.totalLength,
-          contourMode: nextMode,
-          t_return: nextMode === 'single' ? prevNet.t_supply : prevNet.t_return,
         };
       });
     }
   }
 
   return {
-    ...nextOv,
+    ...nextResult,
     ...(mergedPlan !== undefined ? { basementPlan: mergedPlan } : {}),
   };
 }
@@ -137,7 +143,7 @@ interface BasementCalculatorProps {
   isBasementLicensed?: boolean;
   isBasementLocked?: boolean;
   onRequireBasementLicense?: (message?: string) => void;
-  onOpenLicenseModal?: () => void;
+  onBackToLauncher?: () => void;
   onOpenOverridesEditor?: () => void;
   onViewMoistureChart?: () => void;
   onOpenAutoCad?: () => void;
@@ -154,7 +160,7 @@ export const BasementCalculator: React.FC<BasementCalculatorProps> = ({
   isBasementLicensed = true,
   isBasementLocked = false,
   onRequireBasementLicense,
-  onOpenLicenseModal,
+  onBackToLauncher,
   onOpenOverridesEditor,
   onViewMoistureChart,
   onOpenAutoCad,
@@ -187,11 +193,11 @@ export const BasementCalculator: React.FC<BasementCalculatorProps> = ({
   }, [isBasementLicensed, isBasementLocked, draftOverrides, committedBasementOv]);
 
   const hasHandlers = Boolean(cipher && (onChangeCipher || onChangeDraftOverrides));
-  /** Блок геометрии, отметок цоколя и наружных стен — блокируется после «Рассчитать» */
+  /** Блок «План подвала» (геометрия, отметки, стены, h₁.ст, αп) — блокируется после «Рассчитать» */
   const isGeometryEditable = hasHandlers && isBasementLicensed && !isBasementLocked;
-  /** Параметры труб (кроме длины и режима подача/обратка) — блокируются после «Рассчитать» */
+  /** Параметры и схема труб (включая подача/обратка; кроме длины lобщ) — блокируются после «Рассчитать» */
   const isNetworkSpecEditable = hasHandlers && isBasementLicensed && !isBasementLocked;
-  /** Все остальные параметры (δут, λут, пароизоляция, коэффициенты, h₁.ст, Rцок, φп, lобщ, схема контура) */
+  /** Параметры, доступные и после «Рассчитать» (Rцок 2,5/1,5, воздухообмен nа, длина контура lобщ, δут, λут, пароизоляция) */
   const isGeneralEditable = hasHandlers && isBasementLicensed;
   const isInsulationEditable = isGeneralEditable;
 
@@ -374,15 +380,18 @@ export const BasementCalculator: React.FC<BasementCalculatorProps> = ({
     val: number | undefined,
     minVal = 0.1
   ) => {
-    applyBasementOverrideUpdate((prev) => {
-      const next = { ...prev };
-      if (val === undefined || val < minVal) {
-        delete next[key];
-      } else {
-        next[key] = val;
-      }
-      return next;
-    }, true);
+    applyBasementOverrideUpdate(
+      (prev) => {
+        const next = { ...prev };
+        if (val === undefined || val < minVal) {
+          delete next[key];
+        } else {
+          next[key] = val;
+        }
+        return next;
+      },
+      key !== 'alpha_n_basement'
+    );
   };
 
   const handleCrawlSpacePipeField = (
@@ -443,9 +452,9 @@ export const BasementCalculator: React.FC<BasementCalculatorProps> = ({
     patch: Partial<BasementNetworkConfig>
   ) => {
     const patchKeys = Object.keys(patch) as Array<keyof BasementNetworkConfig>;
-    const isOnlyLengthOrMode =
+    const isOnlyLength =
       patchKeys.length > 0 &&
-      patchKeys.every((k) => k === 'totalLength' || k === 'contourMode');
+      patchKeys.every((k) => k === 'totalLength');
 
     const nextNetworks = tb.networks.map((item) => {
       const current = getDraftNetworkCfg(item.config);
@@ -456,7 +465,7 @@ export const BasementCalculator: React.FC<BasementCalculatorProps> = ({
       }
       return updated;
     });
-    updateBasementPlan({ networks: nextNetworks }, isOnlyLengthOrMode);
+    updateBasementPlan({ networks: nextNetworks }, isOnlyLength);
   };
 
   const handleCalculateBasementClick = () => {
@@ -546,14 +555,14 @@ export const BasementCalculator: React.FC<BasementCalculatorProps> = ({
             type="button"
             data-testid="basement-unlock-btn"
             onClick={() =>
-              onRequireBasementLicense
-                ? onRequireBasementLicense('Для расчёта подвала по вашим данным введите ключ доступа к разделу подвала.')
-                : onOpenLicenseModal?.()
+              onBackToLauncher
+                ? onBackToLauncher()
+                : onRequireBasementLicense?.('Для расчёта подвала по вашим данным активируйте единый ключ на главном экране.')
             }
-            className="px-4 py-2.5 rounded-xl bg-teal-600 hover:bg-teal-500 text-white font-semibold text-xs shadow-md shadow-teal-950/50 transition flex items-center justify-center space-x-2 shrink-0 cursor-pointer"
+            className="px-4 py-2.5 rounded-xl bg-teal-600 hover:bg-teal-500 text-white font-semibold text-xs shadow-md shadow-teal-950/50 transition flex items-center justify-center space-x-2 shrink-0 cursor-pointer whitespace-nowrap"
           >
             <KeyRound className="w-4 h-4" />
-            <span>Ввести ключ для подвала</span>
+            <span>Ввести ключ на главном экране</span>
           </button>
         </div>
       )}
@@ -573,21 +582,21 @@ export const BasementCalculator: React.FC<BasementCalculatorProps> = ({
                 <div className="space-y-0.5">
                   <span className="text-xs font-bold text-emerald-300 flex items-center gap-1">
                     <CheckCircle2 className="w-3.5 h-3.5" />
-                    Расчёт подвала выполнен — план и характеристики труб зафиксированы
+                    Расчёт подвала выполнен — план подвала и параметры труб зафиксированы
                   </span>
                   <p className="text-[11px] text-slate-300">
-                    Зафиксированы размеры плана (F<sub>пол</sub>, L, B, H<sub>под</sub>), отметки углов цоколя (h₁–h₄), наружные стены и параметры труб (d<sub>вн</sub>, δ<sub>из</sub>, λ, t). По-прежнему можно изменять длины контуров l<sub>общ</sub>, режим «Подача + обратка / Одиночный», толщину утеплителя δ<sub>ут</sub>, пароизоляцию и расчётные коэффициенты.
+                    Зафиксированы блок плана подвала (F<sub>пол</sub>, L, B, H<sub>под</sub>, углы h₁–h₄, наружные стены, h₁.ст, α<sub>п</sub>) и параметры/схема сетей (d<sub>вн</sub>, δ<sub>из</sub>, λ, подача/обратка, t). Можно изменять R<sub>цок</sub> (2,5 / 1,5), воздухообмен n<sub>а</sub>, длины контуров l<sub>общ</sub>, утеплитель δ<sub>ут</sub> и пароизоляцию.
                   </p>
                 </div>
               </div>
-              {onOpenLicenseModal && (
+              {onBackToLauncher && (
                 <button
                   type="button"
-                  onClick={onOpenLicenseModal}
-                  className="px-3 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 text-xs font-medium transition flex items-center justify-center gap-1.5 shrink-0 cursor-pointer"
+                  onClick={onBackToLauncher}
+                  className="px-3 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 text-xs font-medium transition flex items-center justify-center gap-1.5 shrink-0 cursor-pointer whitespace-nowrap"
                 >
                   <KeyRound className="w-3.5 h-3.5 text-slate-400" />
-                  <span>Управление ключом</span>
+                  <span>К ключу на главную</span>
                 </button>
               )}
             </div>
@@ -615,7 +624,7 @@ export const BasementCalculator: React.FC<BasementCalculatorProps> = ({
                 <p className="text-[11px] text-slate-400">
                   Без нажатия кнопки «Рассчитать» результаты теплового баланса и формулы не изменятся.{' '}
                   <span className="text-amber-300/90 font-medium">
-                    После нажатия «Рассчитать» будут зафиксированы габариты плана, отметки углов, наружные стены и характеристики труб (длины контуров, подача/обратка, утеплитель и пароизоляция останутся открыты).
+                    После нажатия «Рассчитать» будут зафиксированы блок плана подвала (включая h₁.ст и αп) и параметры сетей, кроме длины контуров lобщ; Rцок (2,5/1,5), воздухообмен nа, утеплитель и пароизоляция останутся открыты.
                   </span>
                 </p>
               </div>
@@ -1144,17 +1153,20 @@ export const BasementCalculator: React.FC<BasementCalculatorProps> = ({
                     />
                   </div>
                   <div>
-                    <label className="text-[10px] text-blue-300 block mb-1">α<sub>п</sub> (подполье):</label>
+                    <label className="text-[10px] text-blue-300 flex items-center gap-1 mb-1">
+                      <span>α<sub>п</sub> (подполье):</span>
+                      {!isGeometryEditable && <Lock className="w-2.5 h-2.5 text-amber-400" />}
+                    </label>
                     <NumericInput
                       aria-label="Коэффициент теплоотдачи нижней поверхности перекрытия αп"
                       data-testid="basement-alpha-n-top-input"
                       min={1}
                       max={50}
                       step={0.5}
-                      disabled={!isGeneralEditable}
+                      disabled={!isGeometryEditable}
                       value={inputAlphaN}
                       onChange={(v) => handleNumericOverride('alpha_n_basement', v, 1)}
-                      className="w-full bg-slate-900 border border-blue-500/60 rounded-lg px-2 py-1 text-blue-200 font-mono font-bold text-xs outline-none text-center disabled:cursor-not-allowed"
+                      className="w-full bg-slate-900 border border-blue-500/60 rounded-lg px-2 py-1 text-blue-200 font-mono font-bold text-xs outline-none text-center disabled:cursor-not-allowed disabled:opacity-65"
                     />
                   </div>
                   <div>
@@ -1196,9 +1208,10 @@ export const BasementCalculator: React.FC<BasementCalculatorProps> = ({
                     <button
                       key={val}
                       type="button"
+                      disabled={!isGeometryEditable}
                       data-testid={`basement-alpha-n-preset-${val}`}
                       onClick={() => handleNumericOverride('alpha_n_basement', Number(val), 1)}
-                      className={`px-2 py-1 rounded-lg font-medium border transition cursor-pointer ${
+                      className={`px-2 py-1 rounded-lg font-medium border transition cursor-pointer disabled:opacity-55 disabled:cursor-not-allowed ${
                         Math.abs(inputAlphaN - Number(val)) < 0.05
                           ? 'bg-blue-600 text-white border-blue-400'
                           : 'bg-slate-900 text-slate-300 border-slate-700 hover:bg-slate-800'
@@ -1561,11 +1574,12 @@ export const BasementCalculator: React.FC<BasementCalculatorProps> = ({
               </div>
             </div>
 
-            {/* Выбор высоты 1-й зоны по стене / цоколю (остается доступным после «Рассчитать») */}
-            <div className={`bg-slate-950/60 p-4 rounded-xl border border-teal-800/50 space-y-2.5 ${!isGeneralEditable ? 'opacity-75' : ''}`}>
+            {/* Выбор высоты 1-й зоны по стене / цоколю (блокируется вместе с блоком плана подвала после «Рассчитать») */}
+            <div className={`bg-slate-950/60 p-4 rounded-xl border border-teal-800/50 space-y-2.5 ${!isGeometryEditable ? 'opacity-75' : ''}`}>
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <span className="text-xs font-semibold text-slate-200">
-                  Высота 1-й зоны по стене / цоколю h₁.ст (ширина каждой зоны 2,0 м → по полу w₁ = 2,0 − h₁.ст):
+                <span className="text-xs font-semibold text-slate-200 flex items-center gap-1.5">
+                  <span>Высота 1-й зоны по стене / цоколю h₁.ст (ширина каждой зоны 2,0 м → по полу w₁ = 2,0 − h₁.ст):</span>
+                  {isBasementLocked && <Lock className="w-3.5 h-3.5 text-emerald-400 shrink-0" />}
                 </span>
                 <span
                   data-testid="zone1-width-readout"
@@ -1587,6 +1601,7 @@ export const BasementCalculator: React.FC<BasementCalculatorProps> = ({
                   <button
                     key={mode}
                     type="button"
+                    disabled={!isGeometryEditable}
                     onClick={() =>
                       updateBasementPlan(
                         {
@@ -1595,10 +1610,10 @@ export const BasementCalculator: React.FC<BasementCalculatorProps> = ({
                             ? { zone1WallHeightCustom: tb.zone1WallHeight }
                             : {}),
                         },
-                        true
+                        false
                       )
                     }
-                    className={`px-2.5 py-1.5 rounded-lg font-medium border transition cursor-pointer ${
+                    className={`px-2.5 py-1.5 rounded-lg font-medium border transition cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed ${
                       inputZone1Mode === mode
                         ? 'bg-teal-600 text-white border-teal-400 shadow'
                         : 'bg-slate-900 text-slate-300 border-slate-700 hover:bg-slate-800'
@@ -1616,7 +1631,7 @@ export const BasementCalculator: React.FC<BasementCalculatorProps> = ({
                     aria-label="Высота 1-й зоны по стене h1.ст"
                     data-testid="zone1-wall-height-input"
                     value={inputZone1Height}
-                    disabled={!isGeneralEditable}
+                    disabled={!isGeometryEditable}
                     onChange={(v) => {
                       if (v !== undefined) {
                         updateBasementPlan(
@@ -1624,7 +1639,7 @@ export const BasementCalculator: React.FC<BasementCalculatorProps> = ({
                             zone1WallHeightMode: 'custom',
                             zone1WallHeightCustom: Math.max(0, v),
                           },
-                          true
+                          false
                         );
                       }
                     }}
@@ -1637,7 +1652,7 @@ export const BasementCalculator: React.FC<BasementCalculatorProps> = ({
               </p>
             </div>
 
-            {/* Выбор Rцок (много труб 2.5 / мало труб 1.5 / свое) и кратности воздухообмена */}
+            {/* Выбор Rцок (много труб 2.5 / мало труб 1.5 / свое) и кратности воздухообмена (остаются открыты после «Рассчитать») */}
             <div className={`grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs ${!isGeneralEditable ? 'opacity-75' : ''}`}>
               <div className="bg-slate-950/60 p-3.5 rounded-xl border border-slate-800 space-y-2">
                 <span className="text-[11px] font-semibold text-slate-300 block">
@@ -1646,8 +1661,9 @@ export const BasementCalculator: React.FC<BasementCalculatorProps> = ({
                 <div className="flex flex-wrap items-center gap-1.5">
                   <button
                     type="button"
+                    disabled={!isGeneralEditable}
                     onClick={() => updateBasementPlan({ R_plinth: 2.5 }, true)}
-                    className={`px-2.5 py-1.5 rounded-lg text-[11px] font-semibold border transition cursor-pointer ${
+                    className={`px-2.5 py-1.5 rounded-lg text-[11px] font-semibold border transition cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed ${
                       Math.abs(inputRPlinth - 2.5) < 0.001
                         ? 'bg-teal-600 text-white border-teal-400'
                         : 'bg-slate-900 text-slate-300 border-slate-700 hover:bg-slate-800'
@@ -1657,8 +1673,9 @@ export const BasementCalculator: React.FC<BasementCalculatorProps> = ({
                   </button>
                   <button
                     type="button"
+                    disabled={!isGeneralEditable}
                     onClick={() => updateBasementPlan({ R_plinth: 1.5 }, true)}
-                    className={`px-2.5 py-1.5 rounded-lg text-[11px] font-semibold border transition cursor-pointer ${
+                    className={`px-2.5 py-1.5 rounded-lg text-[11px] font-semibold border transition cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed ${
                       Math.abs(inputRPlinth - 1.5) < 0.001
                         ? 'bg-amber-600 text-white border-amber-400'
                         : 'bg-slate-900 text-slate-300 border-slate-700 hover:bg-slate-800'
@@ -1731,22 +1748,25 @@ export const BasementCalculator: React.FC<BasementCalculatorProps> = ({
                       className="w-16 bg-slate-900 border border-slate-700 rounded-lg px-2 py-1 text-white font-mono text-xs outline-none focus:border-teal-500 disabled:cursor-not-allowed"
                     />
                   </div>
-                  <div className="flex items-center gap-1.5">
-                    <span className="text-[11px] text-slate-400">αп =</span>
+                  <div className={`flex items-center gap-1.5 ${!isGeometryEditable ? 'opacity-65' : ''}`}>
+                    <span className="text-[11px] text-slate-400 flex items-center gap-1">
+                      <span>αп =</span>
+                      {isBasementLocked && <Lock className="w-2.5 h-2.5 text-emerald-400" />}
+                    </span>
                     <NumericInput
                       min={1}
                       max={50}
                       aria-label="Коэффициент теплоотдачи со стороны подполья αп"
                       data-testid="basement-alpha-n-input"
                       value={inputAlphaN}
-                      disabled={!isGeneralEditable}
+                      disabled={!isGeometryEditable}
                       onChange={(v) => {
                         if (v !== undefined) handleNumericOverride('alpha_n_basement', Math.max(1, v), 1);
                       }}
                       className="w-16 bg-slate-900 border border-blue-600/60 rounded-lg px-2 py-1 text-blue-200 font-mono text-xs outline-none focus:border-blue-400 disabled:cursor-not-allowed"
                     />
                   </div>
-                  <div className="flex flex-wrap items-center gap-1">
+                  <div className={`flex flex-wrap items-center gap-1 ${!isGeometryEditable ? 'opacity-65' : ''}`}>
                     {(
                       [
                         [17, '17 (схема)'],
@@ -1757,8 +1777,9 @@ export const BasementCalculator: React.FC<BasementCalculatorProps> = ({
                       <button
                         key={aVal}
                         type="button"
+                        disabled={!isGeometryEditable}
                         onClick={() => handleNumericOverride('alpha_n_basement', aVal, 1)}
-                        className={`px-2 py-1 rounded-lg text-[10px] font-medium border cursor-pointer ${
+                        className={`px-2 py-1 rounded-lg text-[10px] font-medium border cursor-pointer disabled:cursor-not-allowed ${
                           Math.abs(inputAlphaN - aVal) < 0.01
                             ? 'bg-blue-600 text-white border-blue-400'
                             : 'bg-slate-900 text-slate-300 border-slate-700 hover:text-white'
@@ -2057,13 +2078,16 @@ export const BasementCalculator: React.FC<BasementCalculatorProps> = ({
                       </span>
                     </div>
 
-                    {/* Одиночный контур или разделенный на подачу и обратку (ДОСТУПНО и после «Рассчитать») */}
-                    <div className="space-y-1">
-                      <span className="text-[11px] text-slate-400 block">Схема контура:</span>
+                    {/* Одиночный контур или разделенный на подачу и обратку (блокируется после «Рассчитать») */}
+                    <div className={`space-y-1 ${isBasementLocked ? 'opacity-65' : ''}`}>
+                      <span className="text-[11px] text-slate-400 flex items-center gap-1">
+                        <span>Схема контура:</span>
+                        {isBasementLocked && <Lock className="w-2.5 h-2.5 text-slate-500" />}
+                      </span>
                       <div className="grid grid-cols-2 gap-1.5 text-[11px]">
                         <button
                           type="button"
-                          disabled={!cfg.enabled || !isGeneralEditable}
+                          disabled={!cfg.enabled || !isNetworkSpecEditable}
                           onClick={() => updateNetwork(cfg.id, { contourMode: 'split' })}
                           className={`px-2 py-1.5 rounded-lg border font-medium transition cursor-pointer disabled:cursor-not-allowed ${
                             cfg.contourMode === 'split'
@@ -2075,7 +2099,7 @@ export const BasementCalculator: React.FC<BasementCalculatorProps> = ({
                         </button>
                         <button
                           type="button"
-                          disabled={!cfg.enabled || !isGeneralEditable}
+                          disabled={!cfg.enabled || !isNetworkSpecEditable}
                           onClick={() => updateNetwork(cfg.id, { contourMode: 'single' })}
                           className={`px-2 py-1.5 rounded-lg border font-medium transition cursor-pointer disabled:cursor-not-allowed ${
                             cfg.contourMode === 'single'
@@ -2088,7 +2112,7 @@ export const BasementCalculator: React.FC<BasementCalculatorProps> = ({
                       </div>
                     </div>
 
-                    {/* Длина контура целиком (ДОСТУПНА после «Рассчитать») и характеристики трубы (ЗАФИКСИРОВАНЫ) */}
+                    {/* Только длина контура lобщ остается доступной после «Рассчитать»; остальные характеристики трубы зафиксированы */}
                     <div className="grid grid-cols-2 gap-2.5 text-xs">
                       <div>
                         <label className="text-[10px] text-blue-300 font-medium block mb-1">
